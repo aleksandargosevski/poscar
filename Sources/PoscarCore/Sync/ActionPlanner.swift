@@ -62,7 +62,8 @@ public struct ActionPlan: Sendable {
 public enum ActionPlanner {
     /// `messages` must be newest first, as returned by `MailQueries.threadMessages`.
     public static func plan(_ action: MailAction, messages: [MessageRecord], folders: AccountFolders, mailbox: MailboxKind) -> ActionPlan {
-        var builder = PlanBuilder(messages: messages)
+        // Replies still being sent are not on the server yet.
+        var builder = PlanBuilder(messages: messages.filter { $0.folder != PendingMessages.folder })
         if folders.isGmail {
             planGmail(action, folders: folders, mailbox: mailbox, builder: &builder)
         } else {

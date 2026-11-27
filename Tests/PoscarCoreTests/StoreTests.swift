@@ -76,6 +76,53 @@ import Testing
         #expect(threads[0].participants.map(\.email) == ["s1@x.com", "s2@x.com", "me@x.com"])
     }
 
+    @Test func sentReplyShowsInItsThreadUntilTheServerCopyArrives() throws {
+        let database = try MailDatabase()
+        try seed(database)
+        let account = Account(
+            id: "g", kind: .gmail, name: "Me", email: "me@x.com", username: "me@x.com",
+            imap: ServerEndpoint(host: "imap", port: 993, security: .tls), smtp: ServerEndpoint(host: "smtp", port: 465, security: .tls)
+        )
+        let reply = OutgoingMessage(
+            from: EmailAddress(name: "Me", email: "me@x.com"), to: [EmailAddress(email: "s2@x.com")],
+            subject: "Re: Subject t1", body: "Hvala!", inReplyTo: "m2@x", references: ["m1@x", "m2@x"]
+        )
+        let original = try database.writer.read { db in
+            try MessageRecord.filter(Column("uid") == 2).fetchOne(db)
+        }
+        try database.writer.write { db in
+            var outbox = OutboxRecord(
+                accountId: "g", sendAt: Date(), message: try JSONEncoder().encode(reply),
+                raw: MessageBuilder.build(reply, messageID: "reply@x"), messageId: "reply@x", replyToMessageRowId: original?.id
+            )
+            try outbox.insert(db)
+            try PendingMessages.add(outbox, gmail: true, db: db)
+        }
+
+        func thread() throws -> [MessageRecord] {
+            try database.writer.read { db in
+                try MailQueries.threadMessages(db, thread: ThreadID(accountId: "g", threadKey: "t1"), folders: gmailFolders(), mailbox: .inbox)
+            }
+        }
+        let shown = try thread()
+        #expect(shown.map(\.messageId) == ["reply@x", "m2@x", "m1@x"])
+        #expect(try database.writer.read { db in try MailQueries.body(db, messageRowId: shown[0].id!) } != nil)
+        let inbox = try database.writer.read { db in
+            try MailQueries.threads(db, mailbox: .unifiedInbox, accounts: [gmailFolders()], limit: 50)
+        }
+        #expect(inbox.first?.latest.messageId == "reply@x")
+
+        let plan = ActionPlanner.plan(.star, messages: shown, folders: gmailFolders(), mailbox: .inbox)
+        #expect(plan.operations == [.store(folder: allMail, uids: [2], operation: "+FLAGS.SILENT (\\Flagged)")])
+
+        try database.writer.write { db in
+            var synced = message(uid: 9, thread: "t1", labels: ["\\Sent"])
+            synced.messageId = "reply@x"
+            _ = try AccountSync.insert(synced, db: db, account: account)
+        }
+        #expect(try thread().map(\.uid) == [9, 2, 1])
+    }
+
     /// Regression: the OR between accounts once escaped the per-thread filter and repeated one thread.
     @Test func unifiedMailboxKeepsThreadsOfSeveralAccountsApart() throws {
         let database = try MailDatabase()

@@ -93,7 +93,8 @@ public struct AccountFolders: Sendable, Hashable {
         switch kind {
         case .inbox, .starred, .label, .archive:
             let notDraft = Column("draft") == false && (isGmail ? !hasLabel("\\Draft") : Column("folder") != (path(for: .drafts) ?? "\u{0}"))
-            return condition(for: .archive) && notDraft
+            let pending = Column("accountId") == accountId && Column("folder") == PendingMessages.folder
+            return (condition(for: .archive) && notDraft) || pending
         case .sent, .drafts, .spam, .trash, .everywhere:
             return condition(for: kind)
         }

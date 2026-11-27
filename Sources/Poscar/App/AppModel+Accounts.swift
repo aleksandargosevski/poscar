@@ -222,6 +222,8 @@ extension AppModel {
         let record = try await database.writer.write { db -> OutboxRecord in
             var record = unsaved
             try record.insert(db)
+            // Scheduled mail joins its thread only when it is actually sent.
+            if sendAt == nil { Self.showInThread(record, gmail: account.isGmail, db: db) }
             return record
         }
 
@@ -242,6 +244,7 @@ extension AppModel {
                 let record = try await database.writer.write { db -> OutboxRecord? in
                     guard let record = try OutboxRecord.fetchOne(db, key: outboxID) else { return nil }
                     try record.delete(db)
+                    try PendingMessages.remove(messageId: record.messageId, accountId: record.accountId, db: db)
                     return record
                 }
                 guard let record else {
@@ -284,7 +287,9 @@ extension AppModel {
             do {
                 // Claim the row first so undo can no longer take it back mid-send.
                 let claimed = try await database.writer.write { db -> Bool in
-                    try OutboxRecord.deleteOne(db, key: id)
+                    guard try OutboxRecord.deleteOne(db, key: id) else { return false }
+                    Self.showInThread(item, gmail: account.isGmail, db: db)
+                    return true
                 }
                 guard claimed else { continue }
                 undoStack.removeAll { entry in
@@ -294,9 +299,28 @@ extension AppModel {
                 try await send(item, account: account)
                 if toast?.text == "Sending…" { showToast("Message sent") }
             } catch {
+                do {
+                    try await database.writer.write { db in
+                        try PendingMessages.remove(messageId: item.messageId, accountId: item.accountId, db: db)
+                    }
+                } catch {
+                    showError("Could not remove the unsent reply from its thread: \(error.localizedDescription)")
+                }
                 composers.reopen(item, error: "Not sent: \(error.localizedDescription)")
                 showError("Message to \((try? item.decodedMessage().to.first?.displayName) ?? "recipient") was not sent")
             }
+        }
+    }
+
+    /// Showing the reply early is a nicety; failing at it must not stop the mail from going out.
+    private nonisolated static func showInThread(_ item: OutboxRecord, gmail: Bool, db: Database) {
+        do {
+            try db.inSavepoint {
+                try PendingMessages.add(item, gmail: gmail, db: db)
+                return .commit
+            }
+        } catch {
+            AppLog.write("Could not show reply \(item.messageId) in its thread: \(error.localizedDescription)")
         }
     }
 

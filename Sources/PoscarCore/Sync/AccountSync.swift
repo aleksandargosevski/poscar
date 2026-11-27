@@ -572,10 +572,12 @@ public actor AccountSync {
                         record.accountId, record.folder, record.uid])
     }
 
-    private static func insert(_ record: MessageRecord, db: Database, account: Account) throws -> MessageRecord? {
+    static func insert(_ record: MessageRecord, db: Database, account: Account) throws -> MessageRecord? {
         var saved = record
         try saved.insert(db, onConflict: .ignore)
         guard db.changesCount > 0, let id = saved.id else { return nil }
+        // The server's copy of a reply replaces the one shown while it was sent.
+        try PendingMessages.remove(messageId: record.messageId, accountId: record.accountId, db: db)
 
         let participants = [record.fromName, record.fromEmail, record.toAddresses, record.ccAddresses].joined(separator: " ")
         try db.execute(
