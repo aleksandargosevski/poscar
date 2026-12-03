@@ -54,6 +54,16 @@ import Testing
         #expect(label.map(\.latest.threadKey) == ["t3"])
     }
 
+    @Test func countsInboxThreadsPerAccount() throws {
+        let database = try MailDatabase()
+        try seed(database)
+        let counts = try database.writer.read { db in
+            try MailQueries.inboxCounts(db, accounts: [gmailFolders()])
+        }
+        // t1 and t3 are in the Inbox, and only t1 has an unread message; the Sent-only t2 is left out.
+        #expect(counts == ["g": InboxCount(total: 2, unread: 1)])
+    }
+
     @Test func inboxThreadsIncludeRepliesFromSent() throws {
         let database = try MailDatabase()
         try seed(database)

@@ -112,7 +112,8 @@ final class AppModel {
     var attachmentCounts: [AttachmentKind: Int] = [:]
     var searchSuggestions: [SearchSuggestion] = []
     var searchSuggestionIndex = 0
-    var unreadCount = 0
+    var inboxCounts: [String: InboxCount] = [:]
+    var unreadCount: Int { inboxCounts.values.reduce(0) { $0 + $1.unread } }
     var fatalError: String?
     var threadLimit = 300
     var searchFocusRequest = 0
@@ -487,10 +488,10 @@ final class AppModel {
         guard let database else { return }
         let accountFolders = accounts.compactMap { folders[$0.id] }
         badgeObservation = ValueObservation
-            .tracking { db in try MailQueries.unreadInboxThreads(db, accounts: accountFolders) }
+            .tracking { db in try MailQueries.inboxCounts(db, accounts: accountFolders) }
             .removeDuplicates()
-            .start(in: database.writer, scheduling: .immediate) { _ in } onChange: { [weak self] count in
-                self?.unreadCount = count
+            .start(in: database.writer, scheduling: .immediate) { _ in } onChange: { [weak self] counts in
+                self?.inboxCounts = counts
                 self?.updateBadges()
             }
     }

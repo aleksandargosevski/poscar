@@ -57,13 +57,13 @@ extension AppModel {
         case .goAttachments:
             showingAttachments = true
         case .goUnified:
-            setMailbox(Mailbox(kind: mailbox.kind.isLabel ? .inbox : mailbox.kind))
+            focusScope(nil)
         case .goAccount1, .goAccount2, .goAccount3, .goAccount4, .goAccount5:
             guard let index = command.accountIndex, accounts.indices.contains(index) else {
                 showToast("There is no account \((command.accountIndex ?? 0) + 1)")
                 return
             }
-            setMailbox(Mailbox(accountId: accounts[index].id, kind: mailbox.kind.isLabel ? .inbox : mailbox.kind))
+            focusScope(accounts[index].id)
 
         case .search:
             showingScheduled = false
@@ -79,6 +79,11 @@ extension AppModel {
         case .send, .sendLater, .attachFile, .toggleCcBcc, .togglePreview, .discardDraft, .closeComposer:
             break
         }
+    }
+
+    /// Switches to an account, or to all accounts when nil, staying in the same kind of mailbox.
+    func focusScope(_ accountId: String?) {
+        setMailbox(Mailbox(accountId: accountId, kind: mailbox.kind.isLabel ? .inbox : mailbox.kind))
     }
 
     private func go(_ kind: MailboxKind) {

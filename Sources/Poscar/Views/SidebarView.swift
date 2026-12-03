@@ -3,8 +3,18 @@ import SwiftUI
 
 enum SidebarItem: Hashable {
     case mailbox(Mailbox)
+    /// A collapsed account, or all accounts when nil.
+    case scope(String?)
     case scheduled
     case attachments
+}
+
+/// All accounts (nil `account`) or one of them, as listed in the sidebar.
+private struct Scope: Identifiable {
+    var account: Account?
+    var command: CommandID?
+
+    var id: String? { account?.id }
 }
 
 struct SidebarView: View {
@@ -12,16 +22,17 @@ struct SidebarView: View {
 
     private static let unifiedKinds: [MailboxKind] = [.inbox, .starred, .sent, .drafts, .archive]
 
+    /// Only the focused scope lists its mailboxes; the others collapse to one line each.
     var body: some View {
+        let scopes = scopes
+        let focusedIndex = scopes.firstIndex { isFocused($0) }
         List(selection: selection) {
-            if model.accounts.count > 1 {
-                Section {
-                    ForEach(Self.unifiedKinds, id: \.self) { kind in
-                        row(Mailbox(kind: kind))
-                    }
-                } header: {
-                    sectionHeader("All Accounts", color: nil, command: .goUnified)
-                }
+            if let focusedIndex {
+                collapsedSection(scopes[..<focusedIndex])
+                expandedSection(scopes[focusedIndex])
+                collapsedSection(scopes[(focusedIndex + 1)...])
+            } else {
+                collapsedSection(scopes[...])
             }
 
             Section {
@@ -32,17 +43,6 @@ struct SidebarView: View {
             } header: {
                 sectionHeader("Library", color: nil, command: nil)
             }
-            ForEach(Array(model.accounts.enumerated()), id: \.element.id) { index, account in
-                Section {
-                    ForEach(MailboxKind.standard, id: \.self) { kind in
-                        row(Mailbox(accountId: account.id, kind: kind))
-                    }
-                    labels(for: account)
-                } header: {
-                    sectionHeader(label(for: account), color: account.color, command: accountCommand(index), error: model.accountErrors[account.id])
-                }
-            }
-
         }
         .listStyle(.sidebar)
         .scrollContentBackground(.hidden)
@@ -60,6 +60,7 @@ struct SidebarView: View {
         } set: { item in
             switch item {
             case .mailbox(let mailbox): model.setMailbox(mailbox)
+            case .scope(let accountId): model.focusScope(accountId)
             case .scheduled: model.showingScheduled = true
             case .attachments: model.showingAttachments = true
             case nil: break
@@ -67,17 +68,107 @@ struct SidebarView: View {
         }
     }
 
-    /// The `g …` hint is shown only where it leads: in the scope that is currently active.
+    private var scopes: [Scope] {
+        let accounts = model.accounts.enumerated().map { index, account in
+            Scope(account: account, command: accountCommand(index))
+        }
+        return model.accounts.count > 1 ? [Scope(account: nil, command: .goUnified)] + accounts : accounts
+    }
+
+    /// With a single account there is no "All Accounts", so that account is always the focused one.
+    private func isFocused(_ scope: Scope) -> Bool {
+        model.accounts.count == 1 || scope.id == model.mailbox.accountId
+    }
+
+    @ViewBuilder
+    private func collapsedSection(_ scopes: ArraySlice<Scope>) -> some View {
+        if !scopes.isEmpty {
+            Section {
+                ForEach(scopes) { scope in
+                    collapsedRow(scope)
+                }
+            }
+        }
+    }
+
+    private func expandedSection(_ scope: Scope) -> some View {
+        Section {
+            if let account = scope.account {
+                ForEach(MailboxKind.standard, id: \.self) { kind in
+                    row(Mailbox(accountId: account.id, kind: kind))
+                }
+                labels(for: account)
+            } else {
+                ForEach(Self.unifiedKinds, id: \.self) { kind in
+                    row(Mailbox(kind: kind))
+                }
+            }
+        } header: {
+            sectionHeader(title(for: scope), color: scope.account?.color, command: scope.command, error: error(for: scope))
+        }
+    }
+
+    private func collapsedRow(_ scope: Scope) -> some View {
+        Label {
+            HStack(spacing: 6) {
+                Text(title(for: scope))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if let error = error(for: scope) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.yellow)
+                        .help(error)
+                }
+                Spacer()
+                countBadge(inboxCount(for: scope))
+                KeyHint(sequence: scope.command.flatMap { model.keymap.primary(for: $0) })
+            }
+        } icon: {
+            if let account = scope.account {
+                Circle().fill(account.color).frame(width: 8, height: 8)
+            } else {
+                Image(systemName: "tray.2")
+            }
+        }
+        .tag(SidebarItem.scope(scope.id))
+    }
+
+    /// Inbox conversations, on a blue pill while any of them is unread.
+    @ViewBuilder
+    private func countBadge(_ count: InboxCount) -> some View {
+        if count.total > 0 {
+            Text("\(count.total)")
+                .font(.caption.weight(.semibold))
+                .monospacedDigit()
+                .foregroundStyle(count.unread > 0 ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1)
+                .background(Capsule().fill(count.unread > 0 ? AnyShapeStyle(Theme.unread) : AnyShapeStyle(.quaternary)))
+                .help(count.unread > 0 ? "\(count.unread) unread" : "All read")
+        }
+    }
+
+    private func inboxCount(for scope: Scope) -> InboxCount {
+        if let id = scope.id { return model.inboxCounts[id] ?? InboxCount() }
+        return model.inboxCounts.values.reduce(InboxCount(), +)
+    }
+
+    private func title(for scope: Scope) -> String {
+        scope.account.map(label(for:)) ?? "All Accounts"
+    }
+
+    private func error(for scope: Scope) -> String? {
+        scope.id.flatMap { model.accountErrors[$0] }
+    }
+
     private func row(_ mailbox: Mailbox) -> some View {
-        let inScope = mailbox.accountId == model.mailbox.accountId
-        let isInbox = mailbox.kind == .inbox
-        let showsUnread = isInbox && (mailbox.accountId == nil || model.accounts.count == 1)
+        let unread = mailbox.kind == .inbox ? inboxCount(for: Scope(account: model.accounts.first { $0.id == mailbox.accountId })).unread : 0
         return Label {
             HStack {
                 Text(mailbox.kind.title)
                 Spacer()
-                if showsUnread, model.unreadCount > 0 {
-                    Text("\(model.unreadCount)")
+                if unread > 0 {
+                    Text("\(unread)")
                         .font(.caption.weight(.semibold))
                         .monospacedDigit()
                         .foregroundStyle(.white)
@@ -85,7 +176,7 @@ struct SidebarView: View {
                         .padding(.vertical, 1)
                         .background(Capsule().fill(Theme.unread))
                 }
-                if inScope, let command = goCommand(mailbox.kind) {
+                if let command = goCommand(mailbox.kind) {
                     KeyHint(sequence: model.keymap.primary(for: command))
                 }
             }

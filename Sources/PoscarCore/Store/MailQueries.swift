@@ -37,6 +37,20 @@ public struct ThreadID: Hashable, Codable, Sendable {
     }
 }
 
+public struct InboxCount: Hashable, Sendable {
+    public var total: Int
+    public var unread: Int
+
+    public init(total: Int = 0, unread: Int = 0) {
+        self.total = total
+        self.unread = unread
+    }
+
+    public static func + (lhs: InboxCount, rhs: InboxCount) -> InboxCount {
+        InboxCount(total: lhs.total + rhs.total, unread: lhs.unread + rhs.unread)
+    }
+}
+
 public enum MailQueries {
     /// Threads of a mailbox, newest first. `restrictTo` limits the result to search hits.
     /// A thread is listed when one of its messages is in the mailbox, but its count, latest message
@@ -114,14 +128,22 @@ public enum MailQueries {
         }
     }
 
-    public static func unreadInboxThreads(_ db: Database, accounts: [AccountFolders]) throws -> Int {
-        guard !accounts.isEmpty else { return 0 }
+    /// Inbox threads per account: all of them, and those with an unread message in the Inbox.
+    public static func inboxCounts(_ db: Database, accounts: [AccountFolders]) throws -> [String: InboxCount] {
+        guard !accounts.isEmpty else { return [:] }
         let condition = accounts.map { $0.condition(for: .inbox) }.joined(operator: .or)
-        let request = SQLRequest<Int>(literal: """
-            SELECT COUNT(DISTINCT accountId || ':' || threadKey) FROM message
-            WHERE hidden = 0 AND seen = 0 AND (\(condition))
+        let request = SQLRequest<Row>(literal: """
+            SELECT accountId, COUNT(DISTINCT threadKey) AS total,
+                   COUNT(DISTINCT CASE WHEN seen THEN NULL ELSE threadKey END) AS unread
+            FROM message
+            WHERE hidden = 0 AND (\(condition))
+            GROUP BY accountId
             """)
-        return try request.fetchOne(db) ?? 0
+        var counts: [String: InboxCount] = [:]
+        for row in try request.fetchAll(db) {
+            counts[row["accountId"]] = InboxCount(total: row["total"], unread: row["unread"])
+        }
+        return counts
     }
 
     public static func folders(_ db: Database, accountId: String) throws -> [FolderRecord] {
