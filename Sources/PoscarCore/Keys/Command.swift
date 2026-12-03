@@ -28,7 +28,7 @@ public enum CommandID: String, CaseIterable, Codable, Sendable {
     case compose, reply, replyAll, forward
     // Go to
     case goInbox, goStarred, goSent, goDrafts, goAllMail, goSpam, goTrash, goLabel, goScheduled, goAttachments
-    case goUnified, goAccount1, goAccount2, goAccount3, goAccount4, goAccount5
+    case goUnified, goAccount1, goAccount2, goAccount3, goAccount4, goAccount5, goAccount6, goAccount7, goAccount8, goAccount9
     // App
     case search, showActions, commandPalette, showShortcuts, refresh, toggleSidebar, escape
     // Composer
@@ -82,6 +82,10 @@ public enum CommandID: String, CaseIterable, Codable, Sendable {
         case .goAccount3: "Account 3"
         case .goAccount4: "Account 4"
         case .goAccount5: "Account 5"
+        case .goAccount6: "Account 6"
+        case .goAccount7: "Account 7"
+        case .goAccount8: "Account 8"
+        case .goAccount9: "Account 9"
         case .search: "Search"
         case .toggleSidebar: "Toggle sidebar"
         case .showActions: "Actions"
@@ -110,7 +114,8 @@ public enum CommandID: String, CaseIterable, Codable, Sendable {
         case .compose, .reply, .replyAll, .forward:
             .compose
         case .goInbox, .goStarred, .goSent, .goDrafts, .goAllMail, .goSpam, .goTrash, .goLabel, .goScheduled, .goAttachments,
-             .goUnified, .goAccount1, .goAccount2, .goAccount3, .goAccount4, .goAccount5:
+             .goUnified, .goAccount1, .goAccount2, .goAccount3, .goAccount4, .goAccount5,
+             .goAccount6, .goAccount7, .goAccount8, .goAccount9:
             .goTo
         case .search, .showActions, .commandPalette, .showShortcuts, .refresh, .toggleSidebar, .escape:
             .app
@@ -135,6 +140,10 @@ public enum CommandID: String, CaseIterable, Codable, Sendable {
         case .goAccount3: 2
         case .goAccount4: 3
         case .goAccount5: 4
+        case .goAccount6: 5
+        case .goAccount7: 6
+        case .goAccount8: 7
+        case .goAccount9: 8
         default: nil
         }
     }

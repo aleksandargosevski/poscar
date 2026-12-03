@@ -291,7 +291,8 @@ extension AppModel {
         case .goTrash: "trash"
         case .goScheduled: "clock"
         case .goAttachments: "paperclip.circle"
-        case .goUnified, .goAccount1, .goAccount2, .goAccount3, .goAccount4, .goAccount5: "person.crop.circle"
+        case .goUnified, .goAccount1, .goAccount2, .goAccount3, .goAccount4, .goAccount5,
+             .goAccount6, .goAccount7, .goAccount8, .goAccount9: "person.crop.circle"
         default: "command"
         }
     }

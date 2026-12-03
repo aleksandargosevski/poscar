@@ -58,7 +58,7 @@ extension AppModel {
             showingAttachments = true
         case .goUnified:
             focusScope(nil)
-        case .goAccount1, .goAccount2, .goAccount3, .goAccount4, .goAccount5:
+        case .goAccount1, .goAccount2, .goAccount3, .goAccount4, .goAccount5, .goAccount6, .goAccount7, .goAccount8, .goAccount9:
             guard let index = command.accountIndex, accounts.indices.contains(index) else {
                 showToast("There is no account \((command.accountIndex ?? 0) + 1)")
                 return

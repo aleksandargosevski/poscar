@@ -242,7 +242,7 @@ struct SidebarView: View {
     }
 
     private func accountCommand(_ index: Int) -> CommandID? {
-        [.goAccount1, .goAccount2, .goAccount3, .goAccount4, .goAccount5].dropFirst(index).first
+        CommandID.allCases.first { $0.accountIndex == index }
     }
 
     private func goCommand(_ kind: MailboxKind) -> CommandID? {
