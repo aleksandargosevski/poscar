@@ -54,10 +54,13 @@ public struct Account: Codable, Identifiable, Hashable, Sendable {
     /// Missing in accounts saved before HTML signatures existed, which were all Markdown.
     public var signatureFormat: Signature.Format?
     public var notificationsEnabled: Bool
+    /// Leaves the account out of the All Accounts mailboxes; missing means it is shown.
+    public var hiddenFromUnified: Bool?
     /// Missing in accounts saved before Google sign-in existed, which all used passwords.
     public var authMethod: AuthMethod?
 
     public var usesGoogleOAuth: Bool { authMethod == .googleOAuth }
+    public var showsInUnified: Bool { hiddenFromUnified != true }
 
     public init(
         id: String = UUID().uuidString,

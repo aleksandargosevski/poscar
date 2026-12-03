@@ -113,7 +113,9 @@ final class AppModel {
     var searchSuggestions: [SearchSuggestion] = []
     var searchSuggestionIndex = 0
     var inboxCounts: [String: InboxCount] = [:]
-    var unreadCount: Int { inboxCounts.values.reduce(0) { $0 + $1.unread } }
+    /// Unread inbox conversations of the accounts shown in All Accounts; drives the Dock and menu bar badges.
+    var unreadCount: Int { unifiedAccounts.reduce(0) { $0 + (inboxCounts[$1.id]?.unread ?? 0) } }
+    var unifiedAccounts: [Account] { accounts.filter(\.showsInUnified) }
     var fatalError: String?
     var threadLimit = 300
     var searchFocusRequest = 0
@@ -273,7 +275,7 @@ final class AppModel {
         updateBadges()
     }
 
-    private func updateBadges() {
+    func updateBadges() {
         NSApp.dockTile.badgeLabel = showInDock && unreadCount > 0 ? "\(unreadCount)" : nil
         menuBar.update(unread: unreadCount)
     }
@@ -440,7 +442,9 @@ final class AppModel {
     func observeThreads() {
         guard let database else { return }
         let mailbox = viewedMailbox
-        let accountFolders = accounts.compactMap { folders[$0.id] }
+        // Searching everywhere still covers accounts left out of All Accounts.
+        let listed = mailbox.accountId == nil && mailbox.kind != .everywhere ? unifiedAccounts : accounts
+        let accountFolders = listed.compactMap { folders[$0.id] }
         let restrictTo = searchResultIDs
         let limit = threadLimit
 

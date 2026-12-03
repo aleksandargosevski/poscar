@@ -123,6 +123,21 @@ extension AppModel {
         }
     }
 
+    func toggleUnified(_ account: Account) {
+        guard let index = accounts.firstIndex(where: { $0.id == account.id }) else { return }
+        var updated = accounts
+        updated[index].hiddenFromUnified = account.showsInUnified ? true : nil
+        do {
+            try accountStore.save(updated)
+        } catch {
+            showError("Could not save the account: \(error.localizedDescription)")
+            return
+        }
+        accounts = updated
+        updateBadges()
+        if viewedMailbox.accountId == nil { observeThreads() }
+    }
+
     /// Runs every step a sync needs and reports each one; a healthy account is (re)started.
     func checkConnection(_ account: Account) async -> [ConnectionStep] {
         var steps: [ConnectionStep] = []

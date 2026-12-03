@@ -19,6 +19,7 @@ private struct Scope: Identifiable {
 
 struct SidebarView: View {
     @Environment(AppModel.self) private var model
+    @State private var hoveredAccountID: String?
 
     private static let unifiedKinds: [MailboxKind] = [.inbox, .starred, .sent, .drafts, .archive]
 
@@ -104,7 +105,7 @@ struct SidebarView: View {
                 }
             }
         } header: {
-            sectionHeader(title(for: scope), color: scope.account?.color, command: scope.command, error: error(for: scope))
+            sectionHeader(title(for: scope), color: scope.account?.color, command: scope.command, error: error(for: scope), account: scope.account)
         }
     }
 
@@ -120,9 +121,13 @@ struct SidebarView: View {
                         .help(error)
                 }
                 Spacer()
+                if let account = scope.account {
+                    unifiedToggle(account, hovered: hoveredAccountID == account.id)
+                }
                 countBadge(inboxCount(for: scope))
                 KeyHint(sequence: scope.command.flatMap { model.keymap.primary(for: $0) })
             }
+            .foregroundStyle(scope.account?.showsInUnified == false ? .secondary : .primary)
         } icon: {
             if let account = scope.account {
                 Circle().fill(account.color).frame(width: 8, height: 8)
@@ -130,7 +135,36 @@ struct SidebarView: View {
                 Image(systemName: "tray.2")
             }
         }
+        .onHover { hovering in
+            if hovering {
+                hoveredAccountID = scope.id
+            } else if hoveredAccountID == scope.id {
+                hoveredAccountID = nil
+            }
+        }
         .tag(SidebarItem.scope(scope.id))
+    }
+
+    /// Shows or hides an account in All Accounts. Hidden accounts keep the crossed eye visible;
+    /// shown ones reveal the eye on hover, so the sidebar stays quiet.
+    @ViewBuilder
+    private func unifiedToggle(_ account: Account, hovered: Bool) -> some View {
+        if model.accounts.count > 1 {
+            let shown = account.showsInUnified
+            Button {
+                model.toggleUnified(account)
+            } label: {
+                Image(systemName: shown ? "eye" : "eye.slash")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18, height: 16)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .opacity(shown && !hovered ? 0 : 1)
+            .help(shown ? "Hide from All Accounts" : "Show in All Accounts")
+            .accessibilityLabel(shown ? "Hide \(account.email) from All Accounts" : "Show \(account.email) in All Accounts")
+        }
     }
 
     /// Inbox conversations, on a blue pill while any of them is unread.
@@ -150,7 +184,7 @@ struct SidebarView: View {
 
     private func inboxCount(for scope: Scope) -> InboxCount {
         if let id = scope.id { return model.inboxCounts[id] ?? InboxCount() }
-        return model.inboxCounts.values.reduce(InboxCount(), +)
+        return model.unifiedAccounts.reduce(InboxCount()) { $0 + (model.inboxCounts[$1.id] ?? InboxCount()) }
     }
 
     private func title(for scope: Scope) -> String {
@@ -214,7 +248,7 @@ struct SidebarView: View {
         }
     }
 
-    private func sectionHeader(_ title: String, color: Color?, command: CommandID?, error: String? = nil) -> some View {
+    private func sectionHeader(_ title: String, color: Color?, command: CommandID?, error: String? = nil, account: Account? = nil) -> some View {
         HStack(spacing: 6) {
             if let color {
                 Circle().fill(color).frame(width: 7, height: 7)
@@ -226,6 +260,9 @@ struct SidebarView: View {
                     .help(error)
             }
             Spacer()
+            if let account {
+                unifiedToggle(account, hovered: hoveredAccountID == account.id)
+            }
             if let command {
                 KeyHint(sequence: model.keymap.primary(for: command))
             }
@@ -234,6 +271,15 @@ struct SidebarView: View {
         .padding(.trailing, 14)
         .padding(.top, 6)
         .padding(.bottom, 6)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            guard let account else { return }
+            if hovering {
+                hoveredAccountID = account.id
+            } else if hoveredAccountID == account.id {
+                hoveredAccountID = nil
+            }
+        }
     }
 
     /// Accounts often share the owner's name; then the address tells them apart.
