@@ -218,6 +218,17 @@ extension AppModel {
         }
 
         var items: [PaletteItem] = []
+        if purpose == .move, mailbox.kind != .inbox {
+            items.append(PaletteItem(
+                id: "label.inbox",
+                title: MailboxKind.inbox.title,
+                subtitle: nil,
+                icon: icon(for: .moveToInbox),
+                shortcut: keymap.primary(for: .moveToInbox),
+                section: nil,
+                run: { [weak self] in self?.apply(.moveToInbox) }
+            ))
+        }
         for accountID in accountIDs {
             guard let accountFolders = folders[accountID], let account = account(accountID) else { continue }
             let showAccount = accounts.count > 1
@@ -226,7 +237,7 @@ extension AppModel {
             }
             if purpose == .move, !accountFolders.isGmail {
                 candidates += accountFolders.folders
-                    .filter { [.inbox, .archive].contains($0.role) }
+                    .filter { $0.role == .archive }
                     .map { (key: $0.path, name: $0.name) }
             }
             for candidate in candidates {
