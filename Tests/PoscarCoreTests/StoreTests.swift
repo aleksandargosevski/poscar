@@ -221,6 +221,35 @@ import Testing
         #expect(plan.updated.allSatisfy { $0.hidden })
     }
 
+    @Test func restoresGmailMessagesFromTrash() throws {
+        var trashed = message(uid: 7, thread: "t", labels: [])
+        trashed.id = 1
+        trashed.folder = trash
+        var folders = gmailFolders()
+        folders.folders.append(FolderRecord(accountId: "g", folder: IMAPFolder(path: "Posao", delimiter: "/", attributes: []), role: nil, synced: false))
+
+        let inbox = ActionPlanner.plan(.moveToInbox, messages: [trashed], folders: folders, mailbox: .trash)
+        #expect(inbox.operations == [.move(folder: trash, uids: [7], destination: "INBOX")])
+
+        let label = ActionPlanner.plan(.moveTo("Posao"), messages: [trashed], folders: folders, mailbox: .trash)
+        #expect(label.operations == [.move(folder: trash, uids: [7], destination: "Posao")])
+        #expect(label.updated.allSatisfy { $0.hidden })
+    }
+
+    @Test func restoresImapMessagesFromTrash() throws {
+        func folder(_ path: String, _ role: FolderRole?) -> FolderRecord {
+            FolderRecord(accountId: "i", folder: IMAPFolder(path: path, delimiter: "/", attributes: []), role: role, synced: true)
+        }
+        let folders = AccountFolders(accountId: "i", isGmail: false, folders: [folder("INBOX", .inbox), folder("Trash", .trash)])
+        var trashed = message(uid: 3, thread: "t", labels: [])
+        trashed.id = 1
+        trashed.accountId = "i"
+        trashed.folder = "Trash"
+
+        let plan = ActionPlanner.plan(.moveToInbox, messages: [trashed], folders: folders, mailbox: .trash)
+        #expect(plan.operations == [.move(folder: "Trash", uids: [3], destination: "INBOX")])
+    }
+
     /// Regression: a search hit that lives only in Trash opened as an empty thread and spun forever.
     @Test func searchOpensThreadsThatAreOnlyInTrash() throws {
         let database = try MailDatabase()

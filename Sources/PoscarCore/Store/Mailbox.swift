@@ -71,6 +71,11 @@ public struct AccountFolders: Sendable, Hashable {
 
     public var allMailPath: String? { path(for: .all) }
 
+    /// Gmail labels are keyed by name; this finds the folder to move messages into.
+    public func labelPath(named label: String) -> String {
+        userLabels.first { $0.name == label }?.path ?? label
+    }
+
     /// Labels (Gmail) or folders (IMAP) the user created.
     public var userLabels: [FolderRecord] {
         folders.filter { folder in

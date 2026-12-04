@@ -104,6 +104,8 @@ public enum ActionPlanner {
             builder.changeLabels(inAllMail.filter { $0.hasLabel(label) }, folder: allMail, add: false, labels: [label])
         case .moveTo(let label):
             builder.changeLabels(inAllMail.filter { !$0.hasLabel(label) }, folder: allMail, add: true, labels: [label])
+            // Trashed copies are not in All Mail; moving them into the label's folder restores and labels them.
+            builder.move(inTrashOrSpam, to: folders.labelPath(named: label))
             if mailbox == .inbox {
                 builder.changeLabels(inAllMail.filter { $0.hasLabel("\\Inbox") }, folder: allMail, add: false, labels: ["\\Inbox"])
             } else if case .label(let current) = mailbox, current != label {
