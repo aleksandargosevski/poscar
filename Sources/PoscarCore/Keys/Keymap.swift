@@ -60,7 +60,7 @@ public enum KeymapPreset: String, Codable, CaseIterable, Sendable {
         .label: ["l"],
         .moveTo: ["v"],
         .removeLabel: ["y"],
-        .moveToInbox: ["m i"],
+        .moveToInbox: [],
         .undo: ["z", "cmd+z"],
         .loadImages: ["i"],
         .openAttachments: ["shift+o"],
