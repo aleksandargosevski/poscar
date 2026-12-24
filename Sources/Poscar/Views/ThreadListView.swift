@@ -31,7 +31,10 @@ struct ThreadListView: View {
         .onChange(of: model.searchFocusRequest) {
             searchFocused = true
         }
-        .onChange(of: model.searchText) { model.updateSearchSuggestions() }
+        .onChange(of: model.searchText) {
+            model.updateSearchSuggestions()
+            model.searchWhileTyping()
+        }
     }
 
     /// Addresses for the `from:`/`to:` filter being typed; ↑↓ choose, ⇥ or ↩ complete.

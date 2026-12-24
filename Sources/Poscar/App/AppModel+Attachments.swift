@@ -141,7 +141,7 @@ extension AppModel {
     // MARK: - Search suggestions for from:, to: and in:
 
     /// The filter token being typed at the end of the search text, if any.
-    private var filterToken: (prefix: String, value: String)? {
+    var filterToken: (prefix: String, value: String)? {
         guard let last = searchText.split(separator: " ", omittingEmptySubsequences: false).last else { return nil }
         for prefix in ["from:", "to:", "in:"] where last.lowercased().hasPrefix(prefix) {
             return (prefix, String(last.dropFirst(prefix.count)))

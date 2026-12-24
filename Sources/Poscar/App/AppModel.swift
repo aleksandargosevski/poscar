@@ -195,6 +195,9 @@ final class AppModel {
     /// The mailbox `queriedThreads` belongs to, nil for search results.
     @ObservationIgnored private var listedMailbox: Mailbox?
     @ObservationIgnored private var dateGroupCache: (day: Date, groups: [DateGroup])?
+    @ObservationIgnored private var typingSearchTask: Task<Void, Never>?
+    /// Identifies the latest search, so that answers to earlier ones are ignored.
+    @ObservationIgnored private var searchRun = UUID()
     @ObservationIgnored private var threadObservation: AnyDatabaseCancellable?
     @ObservationIgnored private var detailObservation: AnyDatabaseCancellable?
     @ObservationIgnored private var folderObservation: AnyDatabaseCancellable?
@@ -857,44 +860,83 @@ final class AppModel {
 
     // MARK: - Search
 
+    /// Shows matches in local mail with every key; the servers are asked on ↩.
+    func searchWhileTyping() {
+        typingSearchTask?.cancel()
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            clearSearch()
+            return
+        }
+        let parsed = SearchQuery(query)
+        // Half a folder name would match nothing.
+        guard query != activeSearch, !parsed.isEmpty, filterToken?.prefix != "in:", let database else { return }
+        typingSearchTask = Task {
+            do {
+                let ids = try await database.writer.read { db in try MailQueries.search(db, query: parsed) }
+                guard !Task.isCancelled else { return }
+                searchRun = UUID()
+                isSearching = false
+                showSearch(query, parsed, results: ids)
+            } catch {
+                if !Task.isCancelled { showError("Search failed: \(error.localizedDescription)") }
+            }
+        }
+    }
+
     /// Searches all accounts and folders; `in:` narrows it to one mailbox, as in Gmail.
     func submitSearch() {
+        typingSearchTask?.cancel()
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty, let database else {
             clearSearch()
             return
         }
         let parsed = SearchQuery(query)
-        showingScheduled = false
-        showingAttachments = false
         searchSuggestions = []
-        searchScope = parsed.folders.last.map(mailbox(forSearchFolder:)) ?? Mailbox(kind: .everywhere)
-        activeSearch = query
-        searchResultIDs = nil
+        if query != activeSearch { showSearch(query, parsed, results: nil) }
         isSearching = true
-        resetListPosition()
-        observeThreads()
+        let run = UUID()
+        searchRun = run
 
         let allEngines = Array(engines.values)
         Task {
-            var ids = Set<Int64>()
-            ids.formUnion((try? await database.writer.read { db in try MailQueries.search(db, query: parsed) }) ?? [])
-            guard activeSearch == query else { return }
+            var ids = Set((try? await database.writer.read { db in try MailQueries.search(db, query: parsed) }) ?? [])
+            guard searchRun == run else { return }
             searchResultIDs = Array(ids)
             observeThreads()
 
-            for engine in allEngines {
-                do {
-                    ids.formUnion(try await engine.search(query))
-                } catch {
-                    showError("Search failed for \(engine.account.name): \(error.localizedDescription)")
+            await withTaskGroup(of: (String, Result<[Int64], Error>).self) { group in
+                for engine in allEngines {
+                    group.addTask {
+                        do { return (engine.account.name, .success(try await engine.search(query))) } catch { return (engine.account.name, .failure(error)) }
+                    }
                 }
-                guard activeSearch == query else { return }
-                searchResultIDs = Array(ids)
-                observeThreads()
+                for await (name, result) in group {
+                    guard searchRun == run else { return }
+                    switch result {
+                    case .success(let found):
+                        guard !ids.isSuperset(of: found) else { continue }
+                        ids.formUnion(found)
+                        searchResultIDs = Array(ids)
+                        observeThreads()
+                    case .failure(let error):
+                        showError("Search failed for \(name): \(error.localizedDescription)")
+                    }
+                }
             }
-            isSearching = false
+            if searchRun == run { isSearching = false }
         }
+    }
+
+    private func showSearch(_ query: String, _ parsed: SearchQuery, results: [Int64]?) {
+        showingScheduled = false
+        showingAttachments = false
+        searchScope = parsed.folders.last.map(mailbox(forSearchFolder:)) ?? Mailbox(kind: .everywhere)
+        activeSearch = query
+        searchResultIDs = results
+        resetListPosition()
+        observeThreads()
     }
 
     /// `in:sent` → Sent of every account; `in:Posao` → that label or folder wherever it exists.
@@ -923,6 +965,7 @@ final class AppModel {
         activeSearch = nil
         searchResultIDs = nil
         isSearching = false
+        searchRun = UUID()
     }
 
     // MARK: - Messages to the user
