@@ -61,7 +61,11 @@ final class AppModel {
     var accounts: [Account] = []
     var folders: [String: AccountFolders] = [:]
     var mailbox: Mailbox = .unifiedInbox
-    var threads: [ThreadSummary] = []
+    var threads: [ThreadSummary] = [] {
+        didSet { dateGroupCache = nil }
+    }
+    /// True while a list that was never shown before is being queried.
+    var isLoadingThreads = false
     var selectedThreadID: ThreadID? {
         didSet {
             guard oldValue != selectedThreadID else { return }
@@ -125,7 +129,8 @@ final class AppModel {
     var unreadCount: Int { unifiedAccounts.reduce(0) { $0 + (inboxCounts[$1.id]?.unread ?? 0) } }
     var unifiedAccounts: [Account] { accounts.filter(\.showsInUnified) }
     var fatalError: String?
-    var threadLimit = 300
+    nonisolated static let threadPage = 300
+    var threadLimit = AppModel.threadPage
     var searchFocusRequest = 0
     /// Where the active search looks: everywhere, or the mailbox named by `in:`.
     var searchScope = Mailbox(kind: .everywhere)
@@ -184,6 +189,12 @@ final class AppModel {
     @ObservationIgnored private var queriedThreads: [ThreadSummary] = []
     @ObservationIgnored private var queriedRevision: Int64 = 0
     @ObservationIgnored private var threadEdits: [ThreadEdit] = []
+    /// First page of the lists seen or likely to be opened next, shown until their query returns.
+    @ObservationIgnored private var listCache: [Mailbox: [ThreadSummary]] = [:]
+    @ObservationIgnored private var cacheTask: Task<Void, Never>?
+    /// The mailbox `queriedThreads` belongs to, nil for search results.
+    @ObservationIgnored private var listedMailbox: Mailbox?
+    @ObservationIgnored private var dateGroupCache: (day: Date, groups: [DateGroup])?
     @ObservationIgnored private var threadObservation: AnyDatabaseCancellable?
     @ObservationIgnored private var detailObservation: AnyDatabaseCancellable?
     @ObservationIgnored private var folderObservation: AnyDatabaseCancellable?
@@ -430,7 +441,7 @@ final class AppModel {
     func observeFolders() {
         guard let database else { return }
         folderObservation = ValueObservation
-            .tracking { db in try FolderRecord.fetchAll(db) }
+            .tracking { db in try FolderRecord.fetchAll(db).map(\.layout) }
             .removeDuplicates()
             .start(in: database.writer, scheduling: .immediate) { [weak self] error in
                 self?.showError(error.localizedDescription)
@@ -447,6 +458,7 @@ final class AppModel {
         }
         guard result != folders else { return }
         folders = result
+        forgetCachedLists()
         observeThreads()
         observeBadge()
         if detail != nil { loadDetail() }
@@ -455,21 +467,31 @@ final class AppModel {
     /// The mailbox the list shows: the search scope while searching, otherwise the selected mailbox.
     var viewedMailbox: Mailbox { activeSearch != nil ? searchScope : mailbox }
 
+    /// Shows the last known list at once and replaces it when the query, run off the main thread, returns.
     func observeThreads() {
         guard let database else { return }
         let mailbox = viewedMailbox
-        // Searching everywhere still covers accounts left out of All Accounts.
-        let listed = mailbox.accountId == nil && mailbox.kind != .everywhere ? unifiedAccounts : accounts
-        let accountFolders = listed.compactMap { folders[$0.id] }
+        let accountFolders = listedFolders(of: mailbox)
         let restrictTo = searchResultIDs
         let limit = threadLimit
 
         if activeSearch != nil, restrictTo == nil {
             threadObservation = nil
+            listedMailbox = nil
+            isLoadingThreads = false
             queriedThreads = []
             threads = []
             return
         }
+        // Search results are not cached; until they arrive the previous list stays.
+        let cacheKey = activeSearch == nil ? mailbox : nil
+        isLoadingThreads = false
+        if let cacheKey, cacheKey != listedMailbox {
+            isLoadingThreads = listCache[cacheKey] == nil
+            queriedThreads = listCache[cacheKey] ?? []
+            showEditedThreads()
+        }
+        listedMailbox = cacheKey
         threadObservation = ValueObservation
             .tracking { db in
                 ThreadList(
@@ -478,13 +500,49 @@ final class AppModel {
                 )
             }
             .removeDuplicates()
-            .start(in: database.writer, scheduling: .immediate) { [weak self] error in
+            .start(in: database.writer, scheduling: .mainActor) { [weak self] error in
+                self?.isLoadingThreads = false
                 self?.showError(error.localizedDescription)
             } onChange: { [weak self] list in
-                self?.queriedThreads = list.threads
-                self?.queriedRevision = list.revision
-                self?.showEditedThreads()
+                guard let self else { return }
+                isLoadingThreads = false
+                queriedThreads = list.threads
+                queriedRevision = list.revision
+                showEditedThreads()
+                if let cacheKey {
+                    listCache[cacheKey] = Array(list.threads.prefix(Self.threadPage))
+                    cacheLists(near: cacheKey)
+                }
             }
+    }
+
+    private func listedFolders(of mailbox: Mailbox) -> [AccountFolders] {
+        // Searching everywhere still covers accounts left out of All Accounts.
+        let listed = mailbox.accountId == nil && mailbox.kind != .everywhere ? unifiedAccounts : accounts
+        return listed.compactMap { folders[$0.id] }
+    }
+
+    /// Queries the lists one key press away, so that the first visit is as quick as the next.
+    private func cacheLists(near mailbox: Mailbox) {
+        guard let database, cacheTask == nil else { return }
+        let siblings = MailboxKind.standard.map { Mailbox(accountId: mailbox.accountId, kind: $0) }
+        let otherAccounts = mailbox.kind.isLabel ? [] : ([nil] + accounts.map(\.id)).map { Mailbox(accountId: $0, kind: mailbox.kind) }
+        let missing = (siblings + otherAccounts).filter { listCache[$0] == nil }
+        guard !missing.isEmpty else { return }
+        cacheTask = Task(priority: .utility) {
+            defer { cacheTask = nil }
+            for mailbox in missing {
+                let accountFolders = listedFolders(of: mailbox)
+                let list = try? await database.writer.read { db in
+                    try MailQueries.threads(db, mailbox: mailbox, accounts: accountFolders, limit: Self.threadPage)
+                }
+                if listCache[mailbox] == nil { listCache[mailbox] = list }
+            }
+        }
+    }
+
+    func forgetCachedLists() {
+        listCache = [:]
     }
 
     private struct ThreadList: Equatable {
@@ -549,7 +607,7 @@ final class AppModel {
         badgeObservation = ValueObservation
             .tracking { db in try MailQueries.inboxCounts(db, accounts: accountFolders) }
             .removeDuplicates()
-            .start(in: database.writer, scheduling: .immediate) { _ in } onChange: { [weak self] counts in
+            .start(in: database.writer, scheduling: .mainActor) { _ in } onChange: { [weak self] counts in
                 self?.inboxCounts = counts
                 self?.updateBadges()
             }
@@ -565,6 +623,16 @@ final class AppModel {
     }
 
     // MARK: - Mailbox and selection
+
+    /// `threads` under their date headings, kept until the list or the day changes.
+    var dateGroups: [DateGroup] {
+        let threads = threads
+        let day = Calendar.current.startOfDay(for: Date())
+        if let dateGroupCache, dateGroupCache.day == day { return dateGroupCache.groups }
+        let groups = DateGroup.group(threads)
+        dateGroupCache = (day, groups)
+        return groups
+    }
 
     func setMailbox(_ newMailbox: Mailbox) {
         showingScheduled = false
@@ -585,7 +653,7 @@ final class AppModel {
     func resetListPosition() {
         checked = []
         lastSelectedIndex = 0
-        threadLimit = 300
+        threadLimit = Self.threadPage
         selectedThreadID = nil
         selectFirstWhenLoaded = true
         if focus == .reader { closeThread() }
@@ -603,14 +671,14 @@ final class AppModel {
         lastSelectedIndex = clamped
         listScrollTarget = threads[clamped].id
         if clamped >= threads.count - 20, threads.count >= threadLimit {
-            threadLimit += 300
+            threadLimit += Self.threadPage
             observeThreads()
         }
     }
 
     func loadMoreIfNeeded(_ thread: ThreadSummary) {
         guard threads.count >= threadLimit, thread.id == threads.last?.id else { return }
-        threadLimit += 300
+        threadLimit += Self.threadPage
         observeThreads()
     }
 

@@ -135,6 +135,7 @@ extension AppModel {
         }
         accounts = updated
         updateBadges()
+        forgetCachedLists()
         if viewedMailbox.accountId == nil { observeThreads() }
     }
 

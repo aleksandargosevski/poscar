@@ -129,7 +129,7 @@ struct ThreadListView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(DateGroup.group(model.threads), id: \.title) { group in
+                    ForEach(model.dateGroups, id: \.title) { group in
                         Text(group.title)
                             .font(.callout.weight(.medium))
                             .foregroundStyle(.secondary)
@@ -168,7 +168,9 @@ struct ThreadListView: View {
     private var emptyState: some View {
         VStack(spacing: 12) {
             Spacer()
-            if model.activeSearch != nil {
+            if model.isLoadingThreads {
+                EmptyView()
+            } else if model.activeSearch != nil {
                 Text(model.isSearching ? "Searching…" : "No results").foregroundStyle(.secondary)
             } else {
                 Image(systemName: syncing ? "tray.and.arrow.down" : "tray")

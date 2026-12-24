@@ -12,7 +12,7 @@ extension AppModel {
             .tracking { db in
                 (try AttachmentIndex.fetch(db, filter: filter), try AttachmentIndex.counts(db, accountId: filter.accountId))
             }
-            .start(in: database.writer, scheduling: .immediate) { [weak self] error in
+            .start(in: database.writer, scheduling: .mainActor) { [weak self] error in
                 self?.showError(error.localizedDescription)
             } onChange: { [weak self] result in
                 guard let self else { return }

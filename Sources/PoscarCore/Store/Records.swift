@@ -81,10 +81,21 @@ public struct FolderRecord: Codable, FetchableRecord, PersistableRecord, Hashabl
     public var highestModSeq: Int64
 
     public init(accountId: String, folder: IMAPFolder, role: FolderRole?, synced: Bool) {
+        self.init(
+            accountId: accountId, path: folder.path, name: folder.displayName, delimiter: folder.delimiter, role: role, synced: synced
+        )
+    }
+
+    /// The folder without its sync progress, which changes with every message and matters only to sync.
+    public var layout: FolderRecord {
+        FolderRecord(accountId: accountId, path: path, name: name, delimiter: delimiter, role: role, synced: synced)
+    }
+
+    private init(accountId: String, path: String, name: String, delimiter: String?, role: FolderRole?, synced: Bool) {
         self.accountId = accountId
-        path = folder.path
-        name = folder.displayName
-        delimiter = folder.delimiter
+        self.path = path
+        self.name = name
+        self.delimiter = delimiter
         self.role = role
         self.synced = synced
         uidValidity = 0

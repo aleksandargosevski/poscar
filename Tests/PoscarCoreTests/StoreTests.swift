@@ -54,6 +54,17 @@ import Testing
         #expect(label.map(\.latest.threadKey) == ["t3"])
     }
 
+    @Test func folderLayoutIgnoresSyncProgress() {
+        let folder = gmailFolders().folders[0]
+        var synced = folder
+        synced.maxUid = 42
+        synced.highestModSeq = 7
+        #expect(synced != folder)
+        #expect(synced.layout == folder.layout)
+        synced.role = .archive
+        #expect(synced.layout != folder.layout)
+    }
+
     @Test func countsInboxThreadsPerAccount() throws {
         let database = try MailDatabase()
         try seed(database)
