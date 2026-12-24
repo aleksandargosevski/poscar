@@ -169,8 +169,10 @@ swift scripts/make-icon.swift Resources/AppIcon.icns   # regenerate the app icon
 - keymaps and key sequences (`Keys/`), and conversation HTML (`Render/`)
 
 `Sources/Poscar` is the SwiftUI/AppKit app. `KeyboardRouter` sends key presses to commands, and
-`ActionQueue` applies actions locally at once and commits them to the server 5 seconds later,
-which is what makes `z` instant.
+`ActionQueue` sends actions to the server 5 seconds after they were made, which is what makes `z`
+instant. The list shows an action at once (`ThreadEdit`), before it is even stored. Until the server
+confirms, the action waits in the database (`PendingActions`), so it survives a crash or a lost
+connection; only when the server refuses it are its messages put back.
 
 ## Releasing
 

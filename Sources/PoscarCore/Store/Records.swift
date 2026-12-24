@@ -41,9 +41,7 @@ public struct MessageRecord: Codable, FetchableRecord, MutablePersistableRecord,
     public var cc: [EmailAddress] { AddressParser.parse(ccAddresses) }
     public var referenceIDs: [String] { references.split(separator: " ").map(String.init) }
 
-    public var labelList: [String] {
-        labels.split(separator: LabelSet.separator).map(String.init)
-    }
+    public var labelList: [String] { LabelSet.decode(labels) }
 
     public func hasLabel(_ label: String) -> Bool {
         labels.contains(LabelSet.token(label))
@@ -55,6 +53,10 @@ public enum LabelSet {
 
     public static func token(_ label: String) -> String {
         "\(separator)\(label)\(separator)"
+    }
+
+    public static func decode(_ labels: String) -> [String] {
+        labels.split(separator: separator).map(String.init)
     }
 
     public static func encode(_ labels: [String]) -> String {

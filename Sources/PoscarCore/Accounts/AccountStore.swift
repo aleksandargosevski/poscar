@@ -60,6 +60,14 @@ public enum PoscarError: LocalizedError, Equatable {
         }
     }
 
+    /// The server answered and will not do it, so trying again would not help.
+    public var isRefusal: Bool {
+        switch self {
+        case .command, .protocolViolation, .invalidInput: true
+        default: false
+        }
+    }
+
     public var errorDescription: String? {
         switch self {
         case .storage(let message): message

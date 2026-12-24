@@ -145,10 +145,8 @@ extension AppModel {
 
     func apply(_ action: MailAction) {
         let targets = targetThreads
-        guard !targets.isEmpty, let database else { return }
-        let mailboxKind = mailbox.kind
-        let viewedKind = viewedMailbox.kind
-        let removes = action.removesThread(from: mailboxKind) && !showingScheduled
+        guard !targets.isEmpty else { return }
+        let removes = action.removesThread(from: mailbox.kind) && !showingScheduled
 
         if removes {
             // Leaving a conversation that just went away returns to its folder's list, not the next thread.
@@ -157,48 +155,36 @@ extension AppModel {
         }
         checked = []
 
-        let foldersByAccount = folders
+        let id = UUID()
+        let viewed = viewedMailbox
+        let subjects = Dictionary(uniqueKeysWithValues: targets.map { ($0.id, $0.latest.subject) })
+        let write = actions.enqueue(action, id: id, subjects: subjects, mailbox: mailbox.kind, viewed: viewed.kind)
+        undoStack.append(.action(id, threads: targets, mailbox: viewed))
+        let suffix = targets.count > 1 ? " · \(targets.count) conversations" : ""
+        showToast(action.pastTense + suffix, undoable: true)
         Task {
             do {
-                let plans = try await database.writer.read { db -> [String: [ActionPlan]] in
-                    var result: [String: [ActionPlan]] = [:]
-                    for thread in targets {
-                        guard let accountFolders = foldersByAccount[thread.id.accountId] else { continue }
-                        let messages = try MailQueries.threadMessages(
-                            db, thread: thread.id, folders: accountFolders, mailbox: viewedKind
-                        )
-                        result[thread.id.accountId, default: []].append(
-                            ActionPlanner.plan(action, messages: messages, folders: accountFolders, mailbox: mailboxKind)
-                        )
-                    }
-                    return result
-                }
-                let merged = plans.mapValues { list in
-                    ActionPlan(original: list.flatMap(\.original), updated: list.flatMap(\.updated), operations: list.flatMap(\.operations))
-                }.filter { !$0.value.isEmpty }
-                guard !merged.isEmpty else { return }
-
-                let id = try await actions.enqueue(merged)
-                undoStack.append(.action(id))
-                let suffix = targets.count > 1 ? " · \(targets.count) conversations" : ""
-                showToast(action.pastTense + suffix, undoable: true)
+                if try await show(ThreadEdit(action, on: Set(subjects.keys), in: viewed), until: write) { return }
+                showToast("Nothing to change")
             } catch {
-                showError(error.localizedDescription)
+                showError("\(action.failureText(subjects: Array(subjects.values))): \(error.localizedDescription)")
+            }
+            undoStack.removeAll { entry in
+                if case .action(id, _, _) = entry { return true }
+                return false
             }
         }
     }
 
     /// Marks a thread read right away; reading is not something to undo.
-    func markThreadRead(_ thread: ThreadID, messages: [MessageRecord]) {
-        guard let accountFolders = folders[thread.accountId], let engine = engines[thread.accountId], let database else { return }
-        let plan = ActionPlanner.plan(.markRead, messages: messages, folders: accountFolders, mailbox: mailbox.kind)
-        guard !plan.isEmpty else { return }
+    func markThreadRead(_ thread: ThreadID, subject: String) {
+        let viewed = viewedMailbox
+        let write = actions.enqueue(
+            .markRead, id: UUID(), subjects: [thread: subject], mailbox: mailbox.kind, viewed: viewed.kind, delay: 0
+        )
         Task {
             do {
-                try await database.writer.write { db in
-                    for record in plan.updated { try record.update(db) }
-                }
-                try await engine.perform(plan.operations)
+                _ = try await show(ThreadEdit(.markRead, on: [thread], in: viewed), until: write)
             } catch {
                 showError("Could not mark as read: \(error.localizedDescription)")
             }
@@ -223,12 +209,14 @@ extension AppModel {
             return
         }
         switch entry {
-        case .action(let id):
+        case .action(let id, let threads, let mailbox):
+            let write = actions.undo(id)
             Task {
-                if await actions.undo(id) {
-                    showToast("Undone")
-                } else {
-                    showToast("Too late to undo")
+                do {
+                    let undone = try await show(ThreadEdit(restoring: threads, in: mailbox), until: write)
+                    showToast(undone ? "Undone" : "Too late to undo")
+                } catch {
+                    showError("Undo failed: \(error.localizedDescription)")
                 }
             }
         case .send(let outboxID):

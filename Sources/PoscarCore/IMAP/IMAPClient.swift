@@ -124,6 +124,7 @@ public actor IMAPClient {
 
     public private(set) var capabilities: Set<String> = []
     public private(set) var selectedPath: String?
+    public private(set) var selectedUIDValidity: UInt32 = 0
 
     public init(endpoint: ServerEndpoint, username: String, credential: Credential) {
         self.endpoint = endpoint
@@ -244,6 +245,7 @@ public actor IMAPClient {
                 break
             }
         }
+        selectedUIDValidity = result.uidValidity
         return result
     }
 

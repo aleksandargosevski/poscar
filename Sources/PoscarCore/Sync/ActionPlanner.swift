@@ -25,10 +25,17 @@ public enum MailAction: Sendable, Hashable {
         case .star: "Starred"
         case .unstar: "Unstarred"
         case .addLabel(let label): "Labeled \(label)"
-        case .removeLabel(let label): "Removed \(label)"
+        case .removeLabel(let label): "Removed from \(label)"
         case .moveTo(let label): "Moved to \(label)"
         case .moveToInbox: "Moved to Inbox"
         }
+    }
+
+    /// "“Invoice” was not archived", for when the server refuses.
+    public func failureText(subjects: [String]) -> String {
+        let outcome = pastTense.prefix(1).lowercased() + pastTense.dropFirst()
+        guard subjects.count == 1 else { return "\(subjects.count) conversations were not \(outcome)" }
+        return "“\(subjects[0].isEmpty ? "(no subject)" : subjects[0])” was not \(outcome)"
     }
 
     /// Whether the thread leaves the current list once the action is applied.

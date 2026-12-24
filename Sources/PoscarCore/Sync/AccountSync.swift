@@ -1,7 +1,7 @@
 import Foundation
 import GRDB
 
-public enum RemoteOperation: Sendable, Hashable {
+public enum RemoteOperation: Codable, Sendable, Hashable {
     case store(folder: String, uids: [UInt32], operation: String)
     case gmailLabels(folder: String, uids: [UInt32], add: Bool, labels: [String])
     case move(folder: String, uids: [UInt32], destination: String)
@@ -26,7 +26,6 @@ public actor AccountSync {
     private var syncRequested = false
     private var backfillQueues: [String: [UInt32]] = [:]
     private var failedBodies: Set<Int64> = []
-    private var protectedRowIDs: Set<Int64> = []
 
     private var newMailHandler: (@Sendable ([MessageRecord]) -> Void)?
     private var statusHandler: (@Sendable (String?) -> Void)?
@@ -67,11 +66,6 @@ public actor AccountSync {
     /// (`false`); slower work (downloading bodies and older mail) may still follow.
     public func setCheckedHandler(_ handler: @escaping @Sendable (Bool) -> Void) {
         checkedHandler = handler
-    }
-
-    /// Rows with pending local changes; sync must not overwrite them until they are committed.
-    public func setProtectedRows(_ ids: Set<Int64>) {
-        protectedRowIDs = ids
     }
 
     public func start() {
@@ -193,6 +187,9 @@ public actor AccountSync {
         let isGmail = account.isGmail
         let accountId = account.id
         let database = database
+        // An action sent while flags are being fetched is no longer pending when they are stored,
+        // yet the fetched flags may predate it.
+        let pendingBefore = try await database.writer.read { db in try PendingActions.messageRowIDs(accountId: accountId, db: db) }
 
         let changes = try await background.run { client -> FolderChanges in
             var changes = FolderChanges(state: initialState)
@@ -248,7 +245,6 @@ public actor AccountSync {
             return changes
         }
 
-        let protected = protectedRowIDs
         let account = account
         let newMessages = try await database.writer.write { db -> [MessageRecord] in
             if changes.resetFolder {
@@ -258,6 +254,7 @@ public actor AccountSync {
             for record in changes.newRecords {
                 if let saved = try Self.insert(record, db: db, account: account) { added.append(saved) }
             }
+            let protected = try pendingBefore.union(PendingActions.messageRowIDs(accountId: accountId, db: db))
             for update in changes.flagUpdates {
                 try Self.applyFlags(update, db: db, protected: protected)
             }
@@ -428,7 +425,8 @@ public actor AccountSync {
         return raw
     }
 
-    public func perform(_ operations: [RemoteOperation]) async throws {
+    /// Fails without touching a folder whose UIDVALIDITY differs from the one in `uidValidities`.
+    public func perform(_ operations: [RemoteOperation], uidValidities: [String: Int64] = [:]) async throws {
         guard !operations.isEmpty else { return }
         try await interactive.run { client in
             for operation in operations {
@@ -436,10 +434,10 @@ public actor AccountSync {
                 case .createFolder(let path):
                     do { try await client.create(path) } catch PoscarError.command {}
                 case .store(let folder, let uids, let flagOperation):
-                    try await Self.select(folder, client)
+                    try await Self.select(folder, client, uidValidity: uidValidities[folder])
                     try await client.uidStore(UIDSet.string(uids), [.text(flagOperation)])
                 case .gmailLabels(let folder, let uids, let add, let labels):
-                    try await Self.select(folder, client)
+                    try await Self.select(folder, client, uidValidity: uidValidities[folder])
                     var parts: [CommandPart] = [.text(add ? "+X-GM-LABELS.SILENT (" : "-X-GM-LABELS.SILENT (")]
                     for (index, label) in labels.enumerated() {
                         if index > 0 { parts.append(.text(" ")) }
@@ -448,10 +446,10 @@ public actor AccountSync {
                     parts.append(.text(")"))
                     try await client.uidStore(UIDSet.string(uids), parts)
                 case .move(let folder, let uids, let destination):
-                    try await Self.select(folder, client)
+                    try await Self.select(folder, client, uidValidity: uidValidities[folder])
                     try await client.uidMove(UIDSet.string(uids), to: destination)
                 case .expunge(let folder, let uids):
-                    try await Self.select(folder, client)
+                    try await Self.select(folder, client, uidValidity: uidValidities[folder])
                     try await client.uidExpunge(UIDSet.string(uids))
                 }
             }
@@ -515,8 +513,13 @@ public actor AccountSync {
         return ids
     }
 
-    private static func select(_ path: String, _ client: IMAPClient) async throws {
+    private static func select(_ path: String, _ client: IMAPClient, uidValidity: Int64? = nil) async throws {
         if await client.selectedPath != path { _ = try await client.select(path) }
+        // Zero means the folder has not been synced yet.
+        guard let uidValidity, uidValidity != 0 else { return }
+        guard await Int64(client.selectedUIDValidity) == uidValidity else {
+            throw PoscarError.command("\(ModifiedUTF7.decode(path)) was rebuilt on the server")
+        }
     }
 
     // MARK: - IDLE

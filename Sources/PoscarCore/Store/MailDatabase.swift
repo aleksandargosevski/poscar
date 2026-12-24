@@ -137,6 +137,31 @@ public final class MailDatabase: Sendable {
             }
             try db.create(index: "attachment_date", on: "attachment", columns: ["date"])
         }
+        migrator.registerMigration("v4-pending-actions") { db in
+            try db.create(table: "pending_action") { table in
+                table.autoIncrementedPrimaryKey("id")
+                table.column("actionId", .text).notNull()
+                table.column("accountId", .text).notNull()
+                table.column("failureText", .text).notNull()
+                table.column("sendAt", .datetime).notNull()
+                table.column("isSending", .boolean).notNull()
+                table.column("changes", .text).notNull()
+                table.column("operations", .text).notNull()
+                table.column("uidValidities", .text).notNull()
+            }
+            try db.create(table: "action_revision") { table in
+                table.column("value", .integer).notNull()
+            }
+            try db.execute(sql: "INSERT INTO action_revision (value) VALUES (0)")
+            // Actions used to be kept in memory only, so a crash left their messages hidden for good.
+            // Sync removes again those that really are gone from the server.
+            try db.execute(sql: """
+                UPDATE message SET hidden = 0 WHERE hidden = 1 AND EXISTS (
+                    SELECT 1 FROM folder
+                    WHERE folder.accountId = message.accountId AND folder.path = message.folder AND folder.backfillDone = 1
+                )
+                """)
+        }
         return migrator
     }
 
@@ -145,6 +170,7 @@ public final class MailDatabase: Sendable {
             try db.execute(sql: "DELETE FROM message WHERE accountId = ?", arguments: [accountID])
             try db.execute(sql: "DELETE FROM folder WHERE accountId = ?", arguments: [accountID])
             try db.execute(sql: "DELETE FROM outbox WHERE accountId = ?", arguments: [accountID])
+            try db.execute(sql: "DELETE FROM pending_action WHERE accountId = ?", arguments: [accountID])
         }
     }
 }

@@ -21,7 +21,7 @@ struct Toast: Identifiable, Equatable {
 }
 
 enum UndoEntry {
-    case action(UUID)
+    case action(UUID, threads: [ThreadSummary], mailbox: Mailbox)
     case send(Int64)
 }
 
@@ -171,6 +171,10 @@ final class AppModel {
     @ObservationIgnored weak var mainWindow: NSWindow?
     @ObservationIgnored var openMainWindow: (() -> Void)?
 
+    /// The list as last queried, the revision it includes, and the edits it does not include yet.
+    @ObservationIgnored private var queriedThreads: [ThreadSummary] = []
+    @ObservationIgnored private var queriedRevision: Int64 = 0
+    @ObservationIgnored private var threadEdits: [ThreadEdit] = []
     @ObservationIgnored private var threadObservation: AnyDatabaseCancellable?
     @ObservationIgnored private var detailObservation: AnyDatabaseCancellable?
     @ObservationIgnored private var folderObservation: AnyDatabaseCancellable?
@@ -237,7 +241,7 @@ final class AppModel {
     }
 
     func prepareForTermination() async {
-        await actions.commitAll()
+        await actions.sendAll()
         for engine in engines.values { await engine.stop() }
     }
 
@@ -330,7 +334,10 @@ final class AppModel {
             )
             await engine.setCheckedHandler { [weak self] succeeded in
                 Task { @MainActor in
-                    if succeeded { self?.accountErrors[accountID] = nil }
+                    if succeeded {
+                        self?.accountErrors[accountID] = nil
+                        self?.actions.send(accountID)
+                    }
                     self?.finishRefresh(accountID)
                 }
             }
@@ -450,19 +457,55 @@ final class AppModel {
 
         if activeSearch != nil, restrictTo == nil {
             threadObservation = nil
+            queriedThreads = []
             threads = []
             return
         }
         threadObservation = ValueObservation
             .tracking { db in
-                try MailQueries.threads(db, mailbox: mailbox, accounts: accountFolders, restrictTo: restrictTo, limit: limit)
+                ThreadList(
+                    threads: try MailQueries.threads(db, mailbox: mailbox, accounts: accountFolders, restrictTo: restrictTo, limit: limit),
+                    revision: try PendingActions.revision(db)
+                )
             }
             .removeDuplicates()
             .start(in: database.writer, scheduling: .immediate) { [weak self] error in
                 self?.showError(error.localizedDescription)
-            } onChange: { [weak self] threads in
-                self?.threadsChanged(threads)
+            } onChange: { [weak self] list in
+                self?.queriedThreads = list.threads
+                self?.queriedRevision = list.revision
+                self?.showEditedThreads()
             }
+    }
+
+    private struct ThreadList: Equatable {
+        var threads: [ThreadSummary]
+        var revision: Int64
+    }
+
+    /// Shows the edit now and drops it once the list query includes the change `write` stores.
+    /// Returns false when nothing was stored, and the edit is taken back.
+    func show(_ edit: ThreadEdit, until write: Task<Int64?, Error>) async throws -> Bool {
+        threadEdits.append(edit)
+        showEditedThreads()
+        var revision: Int64?
+        defer {
+            if let index = threadEdits.firstIndex(where: { $0.id == edit.id }) {
+                if let revision { threadEdits[index].revision = revision } else { threadEdits.remove(at: index) }
+            }
+            showEditedThreads()
+        }
+        revision = try await write.value
+        return revision != nil
+    }
+
+    private func showEditedThreads() {
+        threadEdits.removeAll { edit in edit.revision.map { $0 <= queriedRevision } ?? false }
+        let gmailAccounts = Set(accounts.filter(\.isGmail).map(\.id))
+        let edited = threadEdits.reduce(queriedThreads) { threads, edit in
+            edit.applied(to: threads, in: viewedMailbox, gmailAccounts: gmailAccounts)
+        }
+        if edited != threads || selectFirstWhenLoaded { threadsChanged(edited) }
     }
 
     private func threadsChanged(_ newThreads: [ThreadSummary]) {
@@ -628,7 +671,7 @@ final class AppModel {
                     if markedReadThread == thread { markedReadThread = nil }
                     return
                 }
-                markThreadRead(thread, messages: current)
+                markThreadRead(thread, subject: current.first?.subject ?? "")
             }
         }
     }
