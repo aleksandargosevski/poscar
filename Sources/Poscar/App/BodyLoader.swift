@@ -8,10 +8,12 @@ final class BodyLoader {
     final class Body: Sendable {
         let parsed: ParsedMessage
         let thumbnails: [Int: Data]
+        let document: BodyDocument
 
-        init(raw: Data) {
+        init(raw: Data, messageID: Int64) {
             parsed = MIMEParser.parse(raw)
             thumbnails = AttachmentThumbnails.make(for: parsed.visibleAttachments)
+            document = BodyDocument(parsed, messageID: messageID)
         }
     }
 
@@ -48,7 +50,7 @@ final class BodyLoader {
             } else {
                 throw PoscarError.connection("Account is offline")
             }
-            return (Body(raw: raw), raw.count)
+            return (Body(raw: raw, messageID: id), raw.count)
         }
         let load = Task {
             defer { loads[id] = nil }

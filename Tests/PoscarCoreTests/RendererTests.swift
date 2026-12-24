@@ -49,8 +49,8 @@ import Testing
                 expanded: [], loadImages: false, accountEmail: "me@x.com"
             ).html
         }
-        #expect(render("<p>Hi</p><div class=\"gmail_quote\">old</div>").contains("poscar://quotes/0"))
-        #expect(!render("<p>Hi</p>").contains("poscar://quotes/0"))
+        #expect(render("<p>Hi</p><div class=\"gmail_quote\">old</div>").contains("poscar://quotes/1"))
+        #expect(!render("<p>Hi</p>").contains("poscar://quotes/1"))
     }
 }
 

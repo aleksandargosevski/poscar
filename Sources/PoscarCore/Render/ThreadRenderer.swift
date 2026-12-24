@@ -3,18 +3,50 @@ import Foundation
 public struct RenderableMessage: Sendable {
     public var record: MessageRecord
     public var parsed: ParsedMessage?
+    /// Built from `parsed` while rendering when missing.
+    public var document: BodyDocument?
     public var loadError: String?
     /// JPEG previews of attachments, keyed by attachment id.
     public var thumbnails: [Int: Data]
     /// Where the message is, such as "Trash", when that is not the mailbox being viewed.
     public var folderTag: String?
 
-    public init(record: MessageRecord, parsed: ParsedMessage?, loadError: String? = nil, thumbnails: [Int: Data] = [:], folderTag: String? = nil) {
+    public init(record: MessageRecord, parsed: ParsedMessage?, document: BodyDocument? = nil, loadError: String? = nil, thumbnails: [Int: Data] = [:], folderTag: String? = nil) {
         self.record = record
         self.parsed = parsed
+        self.document = document
         self.loadError = loadError
         self.thumbnails = thumbnails
         self.folderTag = folderTag
+    }
+}
+
+/// The page inside a message's frame, escaped for `srcdoc`. Building it takes a while for big mail,
+/// so it is made ahead, off the main thread.
+public struct BodyDocument: Sendable {
+    let srcdoc: String
+    let hasRemoteContent: Bool
+
+    public init(_ parsed: ParsedMessage, messageID: Int64) {
+        let toggle = "<a class=\"poscar-quote-toggle\" href=\"\(ThreadRenderer.scheme)://quotes/\(messageID)\" target=\"_blank\"></a>"
+
+        guard var html = parsed.html else {
+            let (text, hasQuotes) = ThreadRenderer.plainTextBody(parsed.plainText)
+            srcdoc = HTMLText.escape(
+                ThreadRenderer.plainFrameStyle + ThreadRenderer.quoteStyle + "<pre>\(text)</pre>" + (hasQuotes ? toggle : "")
+            )
+            hasRemoteContent = false
+            return
+        }
+
+        for attachment in parsed.attachments {
+            guard let contentID = attachment.contentID, html.contains("cid:\(contentID)") else { continue }
+            let dataURI = "data:\(attachment.mimeType);base64,\(attachment.data.base64EncodedString())"
+            html = html.replacingOccurrences(of: "cid:\(contentID)", with: dataURI)
+        }
+        hasRemoteContent = html.range(of: #"(src|background)\s*=\s*["']?\s*https?:|url\(\s*["']?https?:"#, options: [.regularExpression, .caseInsensitive]) != nil
+        let hasQuotes = ThreadRenderer.quoteMarkers.contains { html.range(of: $0, options: .caseInsensitive) != nil }
+        srcdoc = HTMLText.escape(ThreadRenderer.htmlFrameStyle + ThreadRenderer.quoteStyle + html + (hasQuotes ? toggle : ""))
     }
 }
 
@@ -100,9 +132,9 @@ public enum ThreadRenderer {
         var body = ""
         var hasRemote = false
         if let parsed = message.parsed {
-            let (frameDocument, remote) = bodyDocument(parsed, index: index)
-            hasRemote = remote
-            body = "<iframe id=\"f\(index)\" class=\"body\(parsed.html == nil ? " plain" : "")\" sandbox=\"allow-same-origin allow-popups allow-popups-to-escape-sandbox\" srcdoc=\"\(HTMLText.escape(frameDocument))\"></iframe>"
+            let document = message.document ?? BodyDocument(parsed, messageID: record.id ?? 0)
+            hasRemote = document.hasRemoteContent
+            body = "<iframe id=\"f\(record.id ?? 0)\" class=\"body\(parsed.html == nil ? " plain" : "")\" sandbox=\"allow-same-origin allow-popups allow-popups-to-escape-sandbox\" srcdoc=\"\(document.srcdoc)\"></iframe>"
             body += attachmentsHTML(parsed.visibleAttachments, thumbnails: message.thumbnails, messageID: record.id ?? 0)
         } else if let error = message.loadError {
             body = "<div class=\"error\">Could not load this message: \(HTMLText.escape(error))</div>"
@@ -184,31 +216,13 @@ public enum ThreadRenderer {
         }
     }
 
-    private static func bodyDocument(_ parsed: ParsedMessage, index: Int) -> (String, Bool) {
-        let toggle = "<a class=\"poscar-quote-toggle\" href=\"\(scheme)://quotes/\(index)\" target=\"_blank\"></a>"
-
-        guard var html = parsed.html else {
-            let (text, hasQuotes) = plainTextBody(parsed.plainText)
-            return (plainFrameStyle + quoteStyle + "<pre>\(text)</pre>" + (hasQuotes ? toggle : ""), false)
-        }
-
-        for attachment in parsed.attachments {
-            guard let contentID = attachment.contentID, html.contains("cid:\(contentID)") else { continue }
-            let dataURI = "data:\(attachment.mimeType);base64,\(attachment.data.base64EncodedString())"
-            html = html.replacingOccurrences(of: "cid:\(contentID)", with: dataURI)
-        }
-        let hasRemote = html.range(of: #"(src|background)\s*=\s*["']?\s*https?:|url\(\s*["']?https?:"#, options: [.regularExpression, .caseInsensitive]) != nil
-        let hasQuotes = quoteMarkers.contains { html.range(of: $0, options: .caseInsensitive) != nil }
-        return (htmlFrameStyle + quoteStyle + html + (hasQuotes ? toggle : ""), hasRemote)
-    }
-
     /// Markup that mail clients put around the quoted previous message.
-    private static let quoteMarkers = [
+    fileprivate static let quoteMarkers = [
         "gmail_quote", "type=\"cite\"", "type=cite", "divRplyFwdMsg", "appendonsend", "yahoo_quoted", "moz-cite-prefix", "protonmail_quote",
     ]
 
     /// Hidden until the frame's root gets `show-quotes` from the toggle.
-    private static let quoteStyle = """
+    fileprivate static let quoteStyle = """
     <style>
     html:not(.show-quotes) .gmail_quote, html:not(.show-quotes) blockquote[type="cite"],
     html:not(.show-quotes) .moz-cite-prefix, html:not(.show-quotes) .yahoo_quoted,
@@ -256,8 +270,8 @@ public enum ThreadRenderer {
         return (output.joined(separator: "\n"), hasQuotes)
     }
 
-    public static func toggleQuotesScript(index: Int) -> String {
-        "(function(){var f=document.getElementById('f\(index)');if(f&&f.contentDocument){f.contentDocument.documentElement.classList.toggle('show-quotes');}})();"
+    public static func toggleQuotesScript(messageID: Int64) -> String {
+        "(function(){var f=document.getElementById('f\(messageID)');if(f&&f.contentDocument){f.contentDocument.documentElement.classList.toggle('show-quotes');}})();"
     }
 
     private static func linkify(_ escapedText: String) -> String {
@@ -293,13 +307,13 @@ public enum ThreadRenderer {
         return palette[hash % palette.count]
     }
 
-    private static let htmlFrameStyle = """
+    fileprivate static let htmlFrameStyle = """
     <meta charset="utf-8"><base target="_blank"><style>html,body{margin:0;padding:0;background:#fff;color:#222;}\
     body{display:flow-root;padding:20px 26px 24px;font:14.5px/1.55 -apple-system,Helvetica,Arial,sans-serif;word-wrap:break-word;overflow-x:auto;}\
     img{max-width:100%;height:auto;}blockquote{margin-left:.6ex;padding-left:1ex;border-left:2px solid #ccc;color:#555;}</style>
     """
 
-    private static let plainFrameStyle = """
+    fileprivate static let plainFrameStyle = """
     <meta charset="utf-8"><base target="_blank"><style>html,body{margin:0;padding:0;background:transparent;}\
     body{display:flow-root;padding:18px 26px 22px;color:#2a2622;}pre{white-space:pre-wrap;word-wrap:break-word;font:14.5px/1.6 -apple-system,Helvetica,sans-serif;margin:0;}\
     .quote{color:#8a847c;}a{color:#c9502f;}@media (prefers-color-scheme: dark){body{color:#ece7e0;}.quote{color:#9a948c;}a{color:#ef7a5f;}\

@@ -30,6 +30,7 @@ struct ThreadDetail {
     var messages: [MessageRecord] = []
     var parsed: [Int64: ParsedMessage] = [:]
     var thumbnails: [Int64: [Int: Data]] = [:]
+    var documents: [Int64: BodyDocument] = [:]
     var errors: [Int64: String] = [:]
     var initiallyUnread: Set<Int64> = []
     var loadImages: Bool
@@ -676,6 +677,7 @@ final class AppModel {
             guard let body = bodies.cached(id) else { continue }
             current.parsed[id] = body.parsed
             current.thumbnails[id] = body.thumbnails
+            current.documents[id] = body.document
         }
         detail = current
         loadBodies(for: messages, thread: thread)
@@ -702,6 +704,7 @@ final class AppModel {
                     let body = try await bodies.load(message)
                     guard detail?.thread == thread, detail?.parsed[id] == nil else { return }
                     detail?.thumbnails[id] = body.thumbnails
+                    detail?.documents[id] = body.document
                     detail?.parsed[id] = body.parsed
                 } catch {
                     guard detail?.thread == thread else { return }
@@ -730,6 +733,7 @@ final class AppModel {
             return RenderableMessage(
                 record: shown,
                 parsed: record.id.flatMap { detail.parsed[$0] },
+                document: record.id.flatMap { detail.documents[$0] },
                 loadError: record.id.flatMap { detail.errors[$0] },
                 thumbnails: record.id.flatMap { detail.thumbnails[$0] } ?? [:],
                 folderTag: folderTag(for: record)

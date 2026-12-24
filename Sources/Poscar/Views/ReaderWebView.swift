@@ -183,7 +183,7 @@ final class ReaderController: NSObject, WKNavigationDelegate, WKUIDelegate {
                 model?.saveAttachment(messageRowId: rowID, attachmentId: attachmentID)
             }
         case "quotes":
-            if let index = parts.first.flatMap(Int.init) { model?.reader.run(ThreadRenderer.toggleQuotesScript(index: index)) }
+            if let id = parts.first.flatMap(Int64.init) { run(ThreadRenderer.toggleQuotesScript(messageID: id)) }
         case "load-images":
             model?.perform(.loadImages)
         default:
