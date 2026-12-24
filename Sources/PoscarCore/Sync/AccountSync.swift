@@ -33,7 +33,7 @@ public actor AccountSync {
     private var checkedHandler: (@Sendable (Bool) -> Void)?
 
     static let bodyPrefetchDays: Double = 90
-    static let bodyPrefetchMaxSize = 10_000_000
+    public static let bodyPrefetchMaxSize = 10_000_000
     static let backfillChunk = 300
 
     /// `credentials` is asked on every connect, so OAuth access tokens can be refreshed in between.

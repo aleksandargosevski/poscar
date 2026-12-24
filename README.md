@@ -174,6 +174,10 @@ instant. The list shows an action at once (`ThreadEdit`), before it is even stor
 confirms, the action waits in the database (`PendingActions`), so it survives a crash or a lost
 connection; only when the server refuses it are its messages put back.
 
+`BodyLoader` prepares the selected conversation and its neighbors in memory while the list is browsed,
+and `ReaderController` shows every conversation in one web view that is started with the app, so
+opening mail is immediate. Preloading never marks mail as read or loads remote images.
+
 ## Releasing
 
 Pushing a tag like `v1.2.3` runs `.github/workflows/release.yml`, which tests, builds and signs the

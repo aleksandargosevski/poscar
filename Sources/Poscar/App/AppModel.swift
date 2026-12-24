@@ -37,8 +37,14 @@ struct ThreadDetail {
 
     /// Messages are newest first.
     var subject: String { messages.first?.subject ?? "" }
-    /// Set once the first query returned; until then the reader shows a spinner.
+    /// Set once the first query returned; until then the reader stays empty.
     var isLoaded = false
+    /// Whether to show the conversation while some bodies are still missing.
+    var showsPartially = false
+
+    var hasAllBodies: Bool {
+        messages.allSatisfy { message in message.id.map { parsed[$0] != nil || errors[$0] != nil } ?? true }
+    }
 
     var focusedMessage: MessageRecord? {
         guard let focusedIndex, messages.indices.contains(focusedIndex) else { return messages.first }
@@ -58,9 +64,10 @@ final class AppModel {
     var selectedThreadID: ThreadID? {
         didSet {
             guard oldValue != selectedThreadID else { return }
-            // The conversation is only loaded while it is open; browsing the list stays cheap.
             if focus == .reader {
                 if selectedThreadID == nil { closeThread() } else { loadDetail() }
+            } else {
+                bodies.preloadAroundSelection()
             }
         }
     }
@@ -166,6 +173,7 @@ final class AppModel {
     @ObservationIgnored let hotKey = GlobalHotKey()
     @ObservationIgnored let googleTokens = GoogleTokenStore(oauth: GoogleOAuth(client: GoogleClient.config))
     @ObservationIgnored lazy var actions = ActionQueue(model: self)
+    @ObservationIgnored lazy var bodies = BodyLoader(model: self)
     @ObservationIgnored lazy var composers = ComposerManager(model: self)
     @ObservationIgnored var undoStack: [UndoEntry] = []
     @ObservationIgnored weak var mainWindow: NSWindow?
@@ -188,7 +196,6 @@ final class AppModel {
     /// IDLE pushes new mail at once; this catches connections that died without noticing.
     static let pollInterval: UInt64 = 120
     @ObservationIgnored private var toastTask: Task<Void, Never>?
-    @ObservationIgnored private var bodyLoads: Set<Int64> = []
     @ObservationIgnored private var markedReadThread: ThreadID?
     @ObservationIgnored private var lastSelectedIndex = 0
     @ObservationIgnored var isSendingOutbox = false
@@ -218,6 +225,7 @@ final class AppModel {
         observeFolders()
         observeOutbox()
         keyboard.install(model: self)
+        reader.install(model: self)
         notifications.install(model: self)
         indexOldAttachments()
         pollTask = Task { [weak self] in
@@ -505,7 +513,10 @@ final class AppModel {
         let edited = threadEdits.reduce(queriedThreads) { threads, edit in
             edit.applied(to: threads, in: viewedMailbox, gmailAccounts: gmailAccounts)
         }
-        if edited != threads || selectFirstWhenLoaded { threadsChanged(edited) }
+        if edited != threads || selectFirstWhenLoaded {
+            threadsChanged(edited)
+            bodies.preloadAroundSelection()
+        }
     }
 
     private func threadsChanged(_ newThreads: [ThreadSummary]) {
@@ -618,6 +629,7 @@ final class AppModel {
         guard selectedThreadID != nil else { return }
         overlay = nil
         focus = .reader
+        bodies.cancelPreload()
         loadDetail()
     }
 
@@ -660,8 +672,14 @@ final class AppModel {
             current.initiallyUnread = Set(messages.filter { !$0.seen }.compactMap(\.id))
             expandedMessages = current.initiallyUnread
         }
+        for id in messages.compactMap(\.id) where current.parsed[id] == nil {
+            guard let body = bodies.cached(id) else { continue }
+            current.parsed[id] = body.parsed
+            current.thumbnails[id] = body.thumbnails
+        }
         detail = current
-        loadBodies(for: messages)
+        loadBodies(for: messages, thread: thread)
+        if isFirstLoad, !current.hasAllBodies { showPartiallySoon(thread) }
 
         if messages.contains(where: { !$0.seen }), markedReadThread != thread {
             markedReadThread = thread
@@ -676,40 +694,34 @@ final class AppModel {
         }
     }
 
-    private func loadBodies(for messages: [MessageRecord]) {
-        guard let database else { return }
+    private func loadBodies(for messages: [MessageRecord], thread: ThreadID) {
         for message in messages {
-            guard let id = message.id, detail?.parsed[id] == nil, !bodyLoads.contains(id) else { continue }
-            bodyLoads.insert(id)
-            let engine = engines[message.accountId]
+            guard let id = message.id, detail?.parsed[id] == nil else { continue }
             Task {
-                defer { bodyLoads.remove(id) }
                 do {
-                    let cached = try await database.writer.read { db in try MailQueries.body(db, messageRowId: id) }
-                    let raw: Data
-                    if let cached {
-                        raw = cached
-                    } else if let engine {
-                        raw = try await engine.body(for: message)
-                    } else {
-                        throw PoscarError.connection("Account is offline")
-                    }
-                    let (parsed, thumbnails) = await Task.detached(priority: .userInitiated) {
-                        let parsed = MIMEParser.parse(raw)
-                        return (parsed, AttachmentThumbnails.make(for: parsed.visibleAttachments))
-                    }.value
-                    detail?.thumbnails[id] = thumbnails
-                    detail?.parsed[id] = parsed
+                    let body = try await bodies.load(message)
+                    guard detail?.thread == thread, detail?.parsed[id] == nil else { return }
+                    detail?.thumbnails[id] = body.thumbnails
+                    detail?.parsed[id] = body.parsed
                 } catch {
+                    guard detail?.thread == thread else { return }
                     detail?.errors[id] = error.localizedDescription
                 }
             }
         }
     }
 
+    /// Bodies on disk take a moment; only when they have to be downloaded is the page shown without them.
+    private func showPartiallySoon(_ thread: ThreadID) {
+        Task {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            if detail?.thread == thread { detail?.showsPartially = true }
+        }
+    }
+
     /// Rendering embeds whole message bodies, so the result is reused until its inputs change.
     var renderedThread: ThreadRenderer.Output? {
-        guard let detail, !detail.messages.isEmpty else { return nil }
+        guard let detail, !detail.messages.isEmpty, detail.showsPartially || detail.hasAllBodies else { return nil }
         let key = renderKey(detail)
         if let renderCache, renderCache.key == key { return renderCache.output }
         let messages = detail.messages.map { record -> RenderableMessage in

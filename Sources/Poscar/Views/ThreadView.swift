@@ -9,13 +9,14 @@ struct ThreadView: View {
         VStack(spacing: 0) {
             header
             if let rendered = model.renderedThread {
-                ReaderWebView(html: rendered.html, model: model)
-            } else if model.detail?.isLoaded == true {
+                ReaderWebView(html: rendered.html, reader: model.reader)
+            } else if model.detail?.isLoaded == true, model.detail?.messages.isEmpty == true {
                 Text("Conversation not found")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                // Lasts a fraction of a second; a spinner would only flicker.
+                Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
     }
