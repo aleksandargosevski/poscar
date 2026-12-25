@@ -28,7 +28,8 @@ pub enum Event {
     /// Something went wrong that the user should know.
     Problem { account: u32, text: str }
     /// The account was checked without problems.
-    Checked { account: u32 }
+    /// `news` unread messages came in.
+    Checked { account: u32, news: u64 }
     Loaded { index: poscar.store.Index, revision: i64, roster: u64 }
     Sent { outbox: i64 }
     /// The message waits in the outbox with the reason.
@@ -83,6 +84,10 @@ priv const PREFETCH_MS: i64 = 90 * 86_400_000
 priv const CHECK_EVERY_MS: i64 = 120_000
 priv const FIRST_RETRY_MS: i64 = 10_000
 priv const LAST_RETRY_MS: i64 = 300_000
+/// The network may be back any moment, unlike a password that is refused.
+priv const LAST_RECONNECT_MS: i64 = 60_000
+/// Servers close connections now and then. One that lasted this long is replaced without a word.
+priv const STEADY_MS: i64 = 5_000
 /// Gives Wi-Fi time to come back.
 priv const AFTER_SLEEP_MS: i64 = 2_000
 /// After a long absence only the latest mail is announced.
@@ -101,6 +106,9 @@ priv struct Worker {
     wanted: Vec<i64> = []
     is_stopping: bool = false
     is_searching: bool = false
+    /// Whether the last connection was good for a check, and whether it ended by being cut.
+    has_checked: bool = false
+    is_cut: bool = false
     checked_at: i64 = 0
     /// Unread messages that came into the inbox and are still to be announced.
     news: Vec<i64> = []
@@ -127,6 +135,12 @@ priv fn run_account(login: Login, roster: std.sync.Mutex<Roster>, path: str, eve
             wait_for_orders(w.queue(), AFTER_SLEEP_MS)
             continue
         }
+        if w.is_cut && w.has_checked && now_ms() - from > STEADY_MS {
+            // What came in meanwhile is found by the check that follows.
+            w.is_check_due = true
+            continue
+        }
+        w.wanted = []
         // A connection that worked for a while starts over with short waits.
         if now_ms() - from > 60_000 { retry_ms = FIRST_RETRY_MS }
         report(events, .Status { account: number, text: "" })
@@ -140,7 +154,7 @@ priv fn run_account(login: Login, roster: std.sync.Mutex<Roster>, path: str, eve
         w.take_orders()
         if w.is_stopping { return }
         w.is_check_due = true
-        retry_ms = std.num.min(retry_ms * 2, LAST_RETRY_MS)
+        retry_ms = std.num.min(retry_ms * 2, if w.is_cut { LAST_RECONNECT_MS } else { LAST_RETRY_MS })
     }
 }
 
@@ -153,6 +167,8 @@ priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_00
 
 /// Works until the connection fails and returns why.
 priv fn Worker.stay_connected(mut w: Worker, roster: std.sync.Mutex<Roster>, events: std.sync.Channel<Event>) -> str needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, Secrets, std.sys.Poll, std.sys.Clock } {
+    w.has_checked = false
+    w.is_cut = false
     try {
         let client = connect(w.login, credential_for(w.login, mut w.token)?)?
         try { w.serve(mut client, roster, events)? } catch {
@@ -164,7 +180,10 @@ priv fn Worker.stay_connected(mut w: Worker, roster: std.sync.Mutex<Roster>, eve
         client.close()
         ""
     } catch {
-        poscar.net.ConnectionError { message } => "Connection failed: $message"
+        poscar.net.ConnectionError { message } => {
+            w.is_cut = true
+            "Connection failed: $message"
+        }
         poscar.imap.LoginFailed { message } => "Login failed: $message"
         poscar.imap.Refused { message } => "Server error: $message"
         poscar.imap.ProtocolError { message } => "Unexpected server response: $message"
@@ -179,8 +198,8 @@ priv fn Worker.serve(mut w: Worker, mut client: poscar.imap.Client, roster: std.
         if w.is_stopping { return }
         if !w.wanted.is_empty() {
             let id = w.wanted[0]
-            w.wanted = w.wanted.slice(1, w.wanted.len())
             w.download(mut client, poscar.store.load_targets(w.db, [id])?, events)?
+            w.wanted = w.wanted.slice(1, w.wanted.len())
             continue
         }
         if w.is_searching {
@@ -193,7 +212,8 @@ priv fn Worker.serve(mut w: Worker, mut client: poscar.imap.Client, roster: std.
             w.is_check_due = false
             w.check(mut client, events)?
             w.checked_at = now_ms()
-            report(events, .Checked { account: w.number })
+            w.has_checked = true
+            report(events, .Checked { account: w.number, news: w.news.len() })
             w.announce(mut client, events)?
             continue
         }
