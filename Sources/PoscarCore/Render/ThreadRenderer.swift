@@ -39,14 +39,32 @@ public struct BodyDocument: Sendable {
             return
         }
 
+        // Before images go in: they can add megabytes that match nothing.
+        let markup = LowercasedMarkup(html)
+        hasRemoteContent = markup.contains("http")
+            && html.range(of: #"(src|background)\s*=\s*["']?\s*https?:|url\(\s*["']?https?:"#, options: [.regularExpression, .caseInsensitive]) != nil
+        let hasQuotes = ThreadRenderer.quoteMarkers.contains(where: markup.contains)
+
         for attachment in parsed.attachments {
             guard let contentID = attachment.contentID, html.contains("cid:\(contentID)") else { continue }
             let dataURI = "data:\(attachment.mimeType);base64,\(attachment.data.base64EncodedString())"
             html = html.replacingOccurrences(of: "cid:\(contentID)", with: dataURI)
         }
-        hasRemoteContent = html.range(of: #"(src|background)\s*=\s*["']?\s*https?:|url\(\s*["']?https?:"#, options: [.regularExpression, .caseInsensitive]) != nil
-        let hasQuotes = ThreadRenderer.quoteMarkers.contains { html.range(of: $0, options: .caseInsensitive) != nil }
         srcdoc = HTMLText.escape(ThreadRenderer.htmlFrameStyle + ThreadRenderer.quoteStyle + html + (hasQuotes ? toggle : ""))
+    }
+}
+
+/// HTML with ASCII letters in lower case. `String` compares by characters, which takes hundreds of
+/// milliseconds for a big newsletter; this compares bytes.
+private struct LowercasedMarkup {
+    private let bytes: Data
+
+    init(_ html: String) {
+        bytes = Data(html.utf8.map { $0 >= UInt8(ascii: "A") && $0 <= UInt8(ascii: "Z") ? $0 + 32 : $0 })
+    }
+
+    func contains(_ text: String) -> Bool {
+        bytes.range(of: Data(text.lowercased().utf8)) != nil
     }
 }
 

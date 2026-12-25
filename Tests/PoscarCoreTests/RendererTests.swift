@@ -3,6 +3,10 @@ import Testing
 @testable import PoscarCore
 
 @Suite struct RendererTests {
+    @Test func escapesCharactersJoinedWithCombiningMarks() {
+        #expect(HTMLText.escape("a\"\u{34F}b>\u{200D}c<\u{301}&'š") == "a&quot;\u{34F}b&gt;\u{200D}c&lt;\u{301}&amp;&#39;š")
+    }
+
     @Test func wrapsPlainTextQuoteWithItsAttribution() {
         let text = "Hvala!\n\nOn Thu, Oct 29, Ana wrote:\n> Prva linija\n>\n> Druga\n\nPotpis"
         let (html, hasQuotes) = ThreadRenderer.plainTextBody(text)
@@ -50,7 +54,18 @@ import Testing
             ).html
         }
         #expect(render("<p>Hi</p><div class=\"gmail_quote\">old</div>").contains("poscar://quotes/1"))
+        #expect(render("<BLOCKQUOTE TYPE=CITE>old</BLOCKQUOTE>").contains("poscar://quotes/1"))
         #expect(!render("<p>Hi</p>").contains("poscar://quotes/1"))
+    }
+
+    @Test func findsRemoteContentButNotLinks() {
+        func isRemote(_ html: String) -> Bool {
+            BodyDocument(ParsedMessage(headers: MIMEHeaders(), html: html, text: nil, attachments: []), messageID: 1).hasRemoteContent
+        }
+        #expect(isRemote("<IMG SRC='HTTPS://x.rs/a.png'>"))
+        #expect(isRemote("<p style=\"background:url(http://x.rs/a.png)\">"))
+        #expect(!isRemote("<a href=\"https://x.rs\">x</a>"))
+        #expect(!isRemote("<img src=\"cid:a\">"))
     }
 }
 
