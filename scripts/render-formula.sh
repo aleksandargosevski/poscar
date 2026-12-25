@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prints the Homebrew formula for a released version.
+# Prints the Homebrew formula poscar@0.2 for a released version.
 # Usage: scripts/render-formula.sh <version> <sha256 of Poscar-<version>.zip>
 set -euo pipefail
 
@@ -22,11 +22,13 @@ if [[ ! "$SHA256" =~ ^[0-9a-f]{64}$ ]]; then
 fi
 
 cat <<EOF
-class Poscar < Formula
+class PoscarAT02 < Formula
   desc "Fast, keyboard-first mail app for Gmail and IMAP"
   homepage "https://github.com/${REPOSITORY}"
   url "https://github.com/${REPOSITORY}/releases/download/v${VERSION}/Poscar-${VERSION}.zip"
   sha256 "${SHA256}"
+
+  keg_only :versioned_formula
 
   depends_on arch: :arm64
   depends_on macos: :sonoma

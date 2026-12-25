@@ -18,9 +18,14 @@ jobs:
 
       - name: Read version from tag
         run: |
+          # Tags from v0.3.0 on belong to the Blood version, on the branch blood-rewrite.
           VERSION="${GITHUB_REF_NAME#v}"
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Tag must look like v1.2.3, got $GITHUB_REF_NAME"
+            exit 1
+          fi
+          if [[ "$VERSION" != 0.2.* ]]; then
+            echo "::error::This branch only releases v0.2.*, got $GITHUB_REF_NAME"
             exit 1
           fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
@@ -70,6 +75,7 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" "build/Poscar-$VERSION.zip" \
             --title "Poscar $VERSION" \
+            --latest=false \
             --generate-notes
 
       - name: Update Homebrew formula
@@ -86,14 +92,13 @@ jobs:
 
           # Formulae live in the tap's root, next to the GoReleaser ones. Homebrew ignores the root
           # as soon as a Formula/ directory exists, so none must be created.
-          ./scripts/render-formula.sh "$VERSION" "$SHA256" > "$RUNNER_TEMP/tap/poscar.rb"
+          ./scripts/render-formula.sh "$VERSION" "$SHA256" > "$RUNNER_TEMP/tap/poscar@0.2.rb"
 
           cd "$RUNNER_TEMP/tap"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git rm -q --ignore-unmatch Formula/poscar.rb
-          git add poscar.rb
-          git commit -m "poscar $VERSION"
+          git add poscar@0.2.rb
+          git commit -m "poscar@0.2 $VERSION"
           git push origin HEAD
 
       - name: Remove signing keychain

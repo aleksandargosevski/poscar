@@ -23,10 +23,12 @@ No calendar, no contacts app, no AI: mail only.
 
 Requires macOS 14+ on Apple silicon.
 
+This branch has the Swift version. Since 0.3 `poscar` is the Blood version, from the branch
+`blood-rewrite`; both use the same accounts, mail, passwords and shortcuts.
+
 ```sh
-brew tap aleksandargosevski/tap
-brew install poscar
-ln -sfn "$(brew --prefix)/opt/poscar/Poscar.app" /Applications/Poscar.app
+brew install aleksandargosevski/tap/poscar@0.2
+ln -sfn "$(brew --prefix)/opt/poscar@0.2/Poscar.app" /Applications/Poscar.app
 ```
 
 The link makes Poscar visible to Spotlight, Raycast and the Dock, and keeps pointing at the newest
@@ -181,8 +183,8 @@ opening mail is immediate. Preloading never marks mail as read or loads remote i
 
 ## Releasing
 
-Pushing a tag like `v1.2.3` runs `.github/workflows/release.yml`, which tests, builds and signs the
-app, publishes `Poscar-1.2.3.zip` as a GitHub release and updates `poscar.rb` in
+Pushing a tag like `v0.2.18` runs `.github/workflows/release.yml`, which tests, builds and signs the
+app, publishes `Poscar-1.2.3.zip` as a GitHub release and updates `poscar@0.2.rb` in
 [aleksandargosevski/homebrew-tap](https://github.com/aleksandargosevski/homebrew-tap).
 
 Required repository secrets:
