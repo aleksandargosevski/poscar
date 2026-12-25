@@ -17,7 +17,7 @@ pub extern service WebViews {
 }
 
 pub extern service System {
-    fn start() = "poscar_system_start"
+    fn start() -> i32 = "poscar_system_start"
     fn unread(count: u32) = "poscar_system_unread"
     fn front() = "poscar_system_front"
     fn notify(message: i64, title: [u8], subtitle: [u8], body: [u8]) = "poscar_system_notify"

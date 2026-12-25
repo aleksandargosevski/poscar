@@ -58,6 +58,14 @@ pub enum Row { Heading(str), Conversation(u64) }
 @derive(Eq)
 pub enum Undo { Action(str), Send(i64) }
 
+/// What a key did to conversations. They are noted at once: by the time the main loop gets to it,
+/// a quick `j` may have moved the selection on.
+pub enum Order {
+    /// The newest message of each conversation.
+    Act { action: poscar.store.Action, messages: Vec<i64> }
+    Undo
+}
+
 /// Work for the main loop, which may use the database and the web views.
 pub struct Pending {
     pub open: bool = false
@@ -67,14 +75,14 @@ pub struct Pending {
     pub check_mail: bool = false
     /// Bring the window to the front.
     pub front: bool = false
-    pub undo: bool = false
     pub compose: bool = false
     pub queue_changed: bool = false
     pub reply: Option<ReplyMode> = .None
     /// A queued message to open again, or to send now.
     pub reopen: Option<i64> = .None
     pub hasten: Option<i64> = .None
-    pub action: Option<poscar.store.Action> = .None
+    /// In the order of the key presses.
+    pub orders: Vec<Order> = []
     /// Mark the open conversation as read, without a word about it.
     pub is_read: bool = false
     /// The message of the open conversation to bring into view.
@@ -192,7 +200,7 @@ pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .MenuTyped { text } => s.change_menu { mut menu => menu.filter(text) }
         .MoveMenu { step } => s.change_menu { mut menu => menu.move_by(step) }
         .RunMenu { row } => s.run_menu(row, mut cmds)
-        .Act { action } => s.pending.action = .Some(action)
+        .Act { action } => s.ask(action)
         .Requeue { row, is_now } => s.requeue(row, is_now)
     }
     // Running through the list with `j` prepares nothing until it rests for a moment.
@@ -283,6 +291,25 @@ pub fn State.targets(s: State) -> Vec<u64> {
     out
 }
 
+priv fn State.ask(mut s: State, action: poscar.store.Action) {
+    let messages: Vec<i64> = []
+    for i in s.targets() { messages.push(s.index.entries[s.threads[i].latest.to_u64()].id) }
+    s.pending.orders.push(.Act { action: action.clone(), messages })
+}
+
+/// Where the conversations of these messages are in the list, those that left it aside.
+pub fn State.positions_of(s: State, messages: Vec<i64>) -> Vec<u64> {
+    let wanted: Set<u32> = Set.new()
+    for id in messages {
+        if s.index.position(id) is .Some(entry) { let _ = wanted.insert(s.index.entries[entry.to_u64()].thread) }
+    }
+    let out: Vec<u64> = []
+    for i in 0..s.threads.len() {
+        if wanted.contains(s.threads[i].id) { out.push(i) }
+    }
+    out
+}
+
 pub fn State.are_starred(s: State, targets: Vec<u64>) -> bool {
     for i in targets {
         if !s.threads[i].flagged { return false }
@@ -340,7 +367,7 @@ priv fn State.press(mut s: State, ch: u32, mut cmds: ui.Cmds<Msg>) {
         return
     }
     if prefix == 'd' && ch == 'd' {
-        s.pending.action = .Some(.Trash)
+        s.ask(.Trash)
         return
     }
     if prefix == '*' {
@@ -359,7 +386,7 @@ priv fn State.press(mut s: State, ch: u32, mut cmds: ui.Cmds<Msg>) {
         'L' => s.open_menu(.AddLabel, mut cmds)
         'v' => s.open_menu(.MoveTo, mut cmds)
         'y' => if s.mailbox.kind is .Label { folder } && s.query.is_empty() {
-            s.pending.action = .Some(.RemoveLabel(s.index.label(folder)))
+            s.ask(.RemoveLabel(s.index.label(folder)))
         } else {
             s.say("Open a label to remove it from conversations")
         }
@@ -369,13 +396,13 @@ priv fn State.press(mut s: State, ch: u32, mut cmds: ui.Cmds<Msg>) {
         'k' | 'p' => if s.is_open { s.focus_message(-1) } else { s.move_by(-1) }
         'J' => s.move_by(1)
         'K' => s.move_by(-1)
-        'e' => s.pending.action = .Some(.Archive)
-        '#' => s.pending.action = .Some(.Trash)
-        '!' => s.pending.action = .Some(if s.mailbox.kind == .Spam { .NotSpam } else { .Spam })
-        's' => s.pending.action = .Some(if s.are_starred(s.targets()) { .Unstar } else { .Star })
-        'I' => s.pending.action = .Some(.MarkRead)
-        'U' => s.pending.action = .Some(.MarkUnread)
-        'z' => s.pending.undo = true
+        'e' => s.ask(.Archive)
+        '#' => s.ask(.Trash)
+        '!' => s.ask(if s.mailbox.kind == .Spam { .NotSpam } else { .Spam })
+        's' => s.ask(if s.are_starred(s.targets()) { .Unstar } else { .Star })
+        'I' => s.ask(.MarkRead)
+        'U' => s.ask(.MarkUnread)
+        'z' => s.pending.orders.push(.Undo)
         'c' => s.pending.compose = true
         'r' => s.pending.reply = .Some(.Reply)
         'a' => s.pending.reply = .Some(.ReplyAll)

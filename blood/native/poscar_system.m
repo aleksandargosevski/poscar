@@ -129,11 +129,13 @@ static OSStatus on_hot_key(EventHandlerCallRef next, EventRef event, void *conte
 
 @end
 
-// Called once, after the web views have started, which carry the events.
-void poscar_system_start(void) {
-    if (shared) return;
+// Returns 0 while the app has no menu yet: what is taken over before that would be set back.
+int32_t poscar_system_start(void) {
+    if (shared) return 1;
+    if (!NSApp.mainMenu) return 0;
     shared = [PoscarSystem new];
     [shared start];
+    return 1;
 }
 
 void poscar_system_unread(uint32_t count) { [shared showUnread:count]; }

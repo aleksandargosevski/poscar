@@ -114,7 +114,7 @@ test "the menu takes the keyboard while it is open" {
     d.frame()
     d.input(.Key { key: ui.KeyIn.Enter })
     d.frame()
-    assert d.state.pending.action is .Some(.MoveTo(label)) && label.name == "Posao"
+    assert asked(d.state) is .Some(.MoveTo(label)) && label.name == "Posao"
     d.input(.Key { key: ui.KeyIn.Char { ch: '?' }, mods: ui.Mods { shift: true } })
     d.frame()
     assert d.state.menu is .Some(_)

@@ -85,8 +85,10 @@ priv fn run_window(mut state: State, db: poscar.store.Database, events: std.sync
     let is_warming = true
     let last_cover: u64 = 0
     let last_unread: u64 = 0
-    System.start()
+    let is_started = false
     while runner.next(mut state, { s, mut shell => declare_windows(s, mut shell, web_events, sync_events) }, { window, s, mut v => draw(window, s, mut v) }, { mut s, move msg, mut cmds => s.update(move msg, mut cmds) }) {
+        // The menu it adds to comes with the first window.
+        if !is_started { is_started = System.start() != 0 }
         place_reader(state, mut runner)
         // What covers the reading pane is known once it is drawn.
         let cover = state.cover()
@@ -192,45 +194,44 @@ priv fn take_events(mut s: State, events: std.sync.Channel<poscar.sync.Event>, l
 priv fn work(mut s: State, db: poscar.store.Database, logs_timing: bool) -> bool needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Queues, WebViews, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { poscar.store.StorageError } {
     let todo = std.mem.replace(mut s.pending, Pending {})
     tell_time(mut s)
+    let is_changed = false
+    if todo.queue_changed { s.queued = poscar.store.queued_messages(db)? }
     if todo.check_mail {
         order_check(s)
         s.say("Checking for mail")
-        return true
+        is_changed = true
     }
-    if todo.action is .Some(action) {
+    for order in todo.orders {
         let from = std.sys.Clock.now()
-        let targets = s.targets()
-        act(mut s, action, targets, db, false)?
-        if logs_timing { std.sys.Stdio.eprintln("${action.past_tense()} in ${elapsed(from)}") }
-        return true
+        match order {
+            .Act { action, messages } => act(mut s, action, s.positions_of(messages), db, false)?
+            .Undo => undo(mut s, db)?
+        }
+        if logs_timing { std.sys.Stdio.eprintln("action in ${elapsed(from)}") }
+        is_changed = true
     }
-    if todo.is_read {
+    if todo.is_read && s.is_open {
         act(mut s, .MarkRead, [s.selected], db, true)?
-        return true
+        is_changed = true
     }
-    if todo.undo {
-        undo(mut s, db)?
-        return true
-    }
-    if todo.queue_changed { s.queued = poscar.store.queued_messages(db)? }
     if todo.compose {
         compose_new(mut s, db)?
-        return true
+        is_changed = true
     }
     if todo.reply is .Some(mode) {
         compose_reply(mut s, mode, db)?
-        return true
+        is_changed = true
     }
     if todo.reopen is .Some(id) {
         if !reopen_message(mut s, id, db)? { s.say("Already sent") }
-        return true
+        is_changed = true
     }
     if todo.hasten is .Some(id) {
         poscar.store.hasten_message(db, id, s.now)?
         s.queued = poscar.store.queued_messages(db)?
         poscar.net.Queues.push(poscar.sync.SENDER_QUEUE, 0)
         s.say(SENDING_TOAST.clone())
-        return true
+        is_changed = true
     }
     if todo.close { WebViews.hide() }
     if todo.scroll_pages != 0.0 { WebViews.scroll(todo.scroll_pages) }
@@ -240,9 +241,9 @@ priv fn work(mut s: State, db: poscar.store.Database, logs_timing: bool) -> bool
         s.found = poscar.store.search(db, s.query)?
         s.start_list()
         if logs_timing { std.sys.Stdio.eprintln("search: ${s.threads.len()} conversations in ${elapsed(from)}") }
-        return true
+        is_changed = true
     }
-    if todo.open && s.selected < s.threads.len() {
+    if todo.open && s.is_open && s.selected < s.threads.len() {
         let from = std.sys.Clock.now()
         let was_ready = prepare(mut s, s.selected, db)?
         WebViews.show(page_key(s, s.selected))
@@ -254,9 +255,7 @@ priv fn work(mut s: State, db: poscar.store.Database, logs_timing: bool) -> bool
         if logs_timing { std.sys.Stdio.eprintln("open: ${if was_ready { "prepared ahead" } else { "built now" }}, ${elapsed(from)}") }
         // `J` reads on, so the next one is prepared too.
         s.pending.preload = PRELOAD_ORDER.len()
-        return false
-    }
-    if todo.preload > 0 {
+    } else if todo.preload > 0 {
         let step = PRELOAD_ORDER.len() - todo.preload
         let target = s.selected.to_i64() + PRELOAD_ORDER[step]
         if target >= 0 && target < s.threads.len().to_i64() && is_light(s, target.to_u64(), db)? {
@@ -264,7 +263,7 @@ priv fn work(mut s: State, db: poscar.store.Database, logs_timing: bool) -> bool
         }
         s.pending.preload = todo.preload - 1
     }
-    false
+    is_changed
 }
 
 /// The server hears of an action this much later, which is how long `z` can take it back for free.

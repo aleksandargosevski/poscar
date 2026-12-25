@@ -7,6 +7,21 @@ priv fn press(mut s: State, keys: str) {
     for i in 0..keys.len() { s.update(.Key(keys.byte(i).to_u32()), mut cmds) }
 }
 
+/// The last action the keys asked for.
+pub fn asked(s: State) -> Option<poscar.store.Action> {
+    if s.pending.orders.is_empty() { return .None }
+    if s.pending.orders[s.pending.orders.len() - 1] is .Act { action, .. } { .Some(action.clone()) } else { .None }
+}
+
+test "an action stays with its conversation when the selection moves on at once" {
+    let s = sample(3)
+    press(mut s, "ejsz")
+    assert s.pending.orders.len() == 3
+    assert s.pending.orders[0] is .Act { messages, .. } && s.positions_of(messages) == [0]
+    assert s.pending.orders[1] is .Act { messages, .. } && s.positions_of(messages) == [1]
+    assert s.pending.orders[2] is .Undo
+}
+
 test "j, k, gg and G move the selection and keep it in view" {
     let s = sample(100)
     assert s.threads.len() == 100
@@ -47,11 +62,11 @@ test "j and k move between the messages of an open conversation" {
 test "keys ask for actions, and dd needs both" {
     let s = sample(3)
     press(mut s, "d")
-    assert s.pending.action is .None
+    assert asked(s) is .None
     press(mut s, "d")
-    assert s.pending.action == .Some(.Trash)
+    assert asked(s) == .Some(.Trash)
     press(mut s, "s")
-    assert s.pending.action == .Some(.Star)
+    assert asked(s) == .Some(.Star)
     press(mut s, "gd")
     assert s.mailbox.kind == .Drafts
 }
@@ -111,7 +126,7 @@ test "the menu finds and runs commands" {
     s.update(.OpenMenu { mode: .Actions }, mut cmds)
     s.update(.MenuTyped { text: "archive" }, mut cmds)
     s.update(.RunMenu { row: CHOSEN }, mut cmds)
-    assert s.pending.action == .Some(.Archive)
+    assert asked(s) == .Some(.Archive)
     s.update(.MoveMenu { step: 1 }, mut cmds)
     assert s.menu is .None
 }
@@ -122,13 +137,13 @@ test "labels are picked by name, however it is typed" {
     press(mut s, "L")
     s.update(.MenuTyped { text: "kuc" }, mut cmds)
     s.update(.RunMenu { row: CHOSEN }, mut cmds)
-    assert s.pending.action == .Some(.AddLabel(poscar.store.Label { name: "Kuća", path: "Kuća" }))
+    assert asked(s) == .Some(.AddLabel(poscar.store.Label { name: "Kuća", path: "Kuća" }))
     press(mut s, "gl")
     s.update(.MenuTyped { text: "pos" }, mut cmds)
     s.update(.RunMenu { row: CHOSEN }, mut cmds)
     assert s.mailbox.kind is .Label { .. } && s.threads.is_empty()
     press(mut s, "y")
-    assert s.pending.action is .Some(.RemoveLabel(_))
+    assert asked(s) is .Some(.RemoveLabel(_))
 }
 
 test "the menu goes around and keeps the choice in view" {
