@@ -89,3 +89,77 @@ test "Tab from the subject goes on into the text" {
     d.press(ui.KeyIn.Tab)
     assert d.state.editor_focus == [(1u32, true)]
 }
+
+test "the menu takes the keyboard while it is open" {
+    let d = Window { state: State.sample(3, 600.0), scene: ui.Scene.open<Msg>(256, 1240.0, 780.0), shell: ui.FakeShell {} }
+    d.frame()
+    d.input(.Key { key: ui.KeyIn.Char { ch: 'k' }, mods: ui.Mods { cmd: true } })
+    d.frame()
+    assert d.state.menu is .Some(_)
+    assert d.scene.rect_of(menu_panel_id()) is .Some(r) && r.w > 500.0 && r.h > 300.0
+    for c in "ar".chars() {
+        d.input(.Commit { text: std.text.from_scalar(c) })
+        d.frame()
+    }
+    assert d.state.menu is .Some(menu) && menu.query == "ar"
+    d.input(.Key { key: ui.KeyIn.Down })
+    d.input(.Key { key: ui.KeyIn.Char { ch: 'n' }, mods: ui.Mods { ctrl: true } })
+    assert d.state.menu is .Some(menu) && menu.chosen == 2 % menu.shown.len()
+    d.input(.Key { key: ui.KeyIn.Escape })
+    d.frame()
+    assert d.state.menu is .None && d.state.threads.len() == 3
+    d.input(.Key { key: ui.KeyIn.Char { ch: 'v' } })
+    d.frame()
+    d.input(.Commit { text: "pos" })
+    d.frame()
+    d.input(.Key { key: ui.KeyIn.Enter })
+    d.frame()
+    assert d.state.pending.action is .Some(.MoveTo(label)) && label.name == "Posao"
+    d.input(.Key { key: ui.KeyIn.Char { ch: '?' }, mods: ui.Mods { shift: true } })
+    d.frame()
+    assert d.state.menu is .Some(_)
+    assert d.scene.rect_of(menu_panel_id()) is .Some(r) && r.y + r.h < 780.0
+    d.input(.Key { key: ui.KeyIn.Escape })
+    d.frame()
+    d.input(.Key { key: ui.KeyIn.Char { ch: 'j' } })
+    assert d.state.selected == 1
+}
+
+priv struct Window { state: State, scene: ui.Scene<Msg>, shell: ui.FakeShell }
+
+priv fn Window.frame(mut d: Window) {
+    let _ = d.scene.step_with(d.state, mut d.shell, ui.OutlineText {}, { s, mut v => draw(.Main, s, mut v) })
+}
+
+priv fn Window.input(mut d: Window, input: ui.Input) {
+    d.scene.input_with(mut d.state, input, { s, mut v => draw(.Main, s, mut v) }, { mut s, move msg, move cmds =>
+        s.update(move msg, mut cmds)
+        cmds
+    })
+}
+
+test "keys and clicks work while something is said at the bottom" {
+    let d = Window { state: State.sample(5, 600.0), scene: ui.Scene.open<Msg>(256, 1240.0, 780.0), shell: ui.FakeShell {} }
+    d.frame()
+    d.input(.Key { key: ui.KeyIn.Char { ch: 'x' } })
+    d.frame()
+    d.input(.Key { key: ui.KeyIn.Char { ch: 'j' } })
+    d.frame()
+    assert d.state.selected == 1
+    d.input(.Key { key: ui.KeyIn.Char { ch: 'x' } })
+    d.frame()
+    assert d.state.checked.len() == 2
+    d.input(.Key { key: ui.KeyIn.Escape })
+    d.frame()
+    assert d.state.checked.is_empty()
+    d.state.say("Archived")
+    d.scene.pending = .Rebuild(.Msg)
+    d.frame()
+    assert d.scene.rect_of(toast_id()) is .Some(_)
+    d.input(.Key { key: ui.KeyIn.Char { ch: 'j' } })
+    d.frame()
+    assert d.state.selected == 2
+    d.input(.Down { x: 700.0, y: 180.0 })
+    d.input(.Up { x: 700.0, y: 180.0 })
+    assert d.state.is_open && d.state.selected == 0
+}

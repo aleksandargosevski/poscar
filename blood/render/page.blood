@@ -68,7 +68,7 @@ priv fn push_item(mut out: std.bytes.Bytes, item: Item, index: u64, owner: str) 
     poscar.mail.push_escaped(mut out, item.date)
     out.push_str("</time></a><div class=\"content\">")
     match item.body {
-        .Missing => out.push_str("<div class=\"loading\">This message is not downloaded yet.</div>")
+        .Missing => out.push_str("<div class=\"loading\">Downloading this message…</div>")
         .Ready { document, is_plain, files } => {
             let kind = if is_plain { "body plain" } else { "body" }
             out.push_str("<iframe id=\"f${item.id}\" class=\"$kind\" sandbox=\"allow-same-origin allow-popups allow-popups-to-escape-sandbox\" srcdoc=\"")

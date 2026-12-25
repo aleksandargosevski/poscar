@@ -14,7 +14,7 @@ Package {
             c_sources: ["native/poscar_db.c", "native/poscar_text.c", "native/poscar_net.m", "native/poscar_secrets.m", "native/poscar_smtp.m", "native/poscar_compose.m", "native/poscar_web.m"]
             c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Wno-unused-parameter"]
             libs: ["sqlite3"]
-            frameworks: ["AppKit", "CoreFoundation", "Foundation", "Network", "Security", "UniformTypeIdentifiers", "WebKit"]
+            frameworks: ["AppKit", "CoreFoundation", "Foundation", "Network", "QuartzCore", "Security", "UniformTypeIdentifiers", "WebKit"]
         }
     }
 }

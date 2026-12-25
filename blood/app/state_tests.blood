@@ -1,11 +1,6 @@
 namespace poscar
 
-priv fn sample(count: i64) -> State {
-    let index = poscar.store.Index.sample(count)
-    let s = State { index, now: 1_793_711_100_000, list_height: ROW_HEIGHT * 5.0 }
-    s.start_list()
-    s
-}
+priv fn sample(count: i64) -> State { State.sample(count, ROW_HEIGHT * 5.0) }
 
 priv fn press(mut s: State, keys: str) {
     let cmds = ui.Cmds.new<Msg>()
@@ -65,12 +60,12 @@ test "the selection moves to the next conversation when its own leaves" {
     let s = sample(3)
     press(mut s, "j")
     s.index.apply(1, poscar.store.Flags { seen: true, flagged: false, hidden: true, labels: "" })
-    s.relist_after(s.selected_message())
+    s.relist_after([s.selected_message() ?? -1])
     assert s.threads.len() == 2
     assert s.selected_message() == .Some(2)
     press(mut s, "k")
     s.index.apply(1, poscar.store.Flags { seen: true, flagged: false, hidden: false, labels: "\u{1F}\\Inbox\u{1F}" })
-    s.relist_after(s.selected_message())
+    s.relist_after([s.selected_message() ?? -1])
     assert s.threads.len() == 3 && s.selected == 0
 }
 
@@ -82,6 +77,75 @@ test "g then a letter changes the mailbox" {
     assert s.mailbox.kind == .Archive
     press(mut s, "gi1")
     assert s.mailbox == poscar.store.Mailbox { account: .Some(0) }
+}
+
+test "x marks conversations, and marks survive a new index" {
+    let s = sample(5)
+    press(mut s, "xjjx")
+    assert s.targets() == [0, 2]
+    let newer = poscar.store.Index.sample(5)
+    s.take_index(move newer)
+    assert s.targets() == [0, 2] && s.selected == 2
+    press(mut s, "x")
+    assert s.targets() == [0]
+    press(mut s, "*a")
+    assert s.targets().len() == 5
+    press(mut s, "*n")
+    assert s.targets() == [2]
+}
+
+test "the selection skips the conversations that are leaving" {
+    let s = sample(5)
+    press(mut s, "jj")
+    assert s.neighbours([2, 3]) == [2, 4, 1]
+    assert s.neighbours([2, 3, 4]) == [2, 1]
+}
+
+test "the menu finds and runs commands" {
+    let s = sample(3)
+    let cmds = ui.Cmds.new<Msg>()
+    s.update(.OpenMenu { mode: .Commands }, mut cmds)
+    s.update(.MenuTyped { text: "all m" }, mut cmds)
+    s.update(.RunMenu { row: CHOSEN }, mut cmds)
+    assert s.menu is .None && s.mailbox.kind == .Archive
+    s.update(.OpenMenu { mode: .Actions }, mut cmds)
+    s.update(.MenuTyped { text: "archive" }, mut cmds)
+    s.update(.RunMenu { row: CHOSEN }, mut cmds)
+    assert s.pending.action == .Some(.Archive)
+    s.update(.MoveMenu { step: 1 }, mut cmds)
+    assert s.menu is .None
+}
+
+test "labels are picked by name, however it is typed" {
+    let s = sample(3)
+    let cmds = ui.Cmds.new<Msg>()
+    press(mut s, "L")
+    s.update(.MenuTyped { text: "kuc" }, mut cmds)
+    s.update(.RunMenu { row: CHOSEN }, mut cmds)
+    assert s.pending.action == .Some(.AddLabel(poscar.store.Label { name: "Kuća", path: "Kuća" }))
+    press(mut s, "gl")
+    s.update(.MenuTyped { text: "pos" }, mut cmds)
+    s.update(.RunMenu { row: CHOSEN }, mut cmds)
+    assert s.mailbox.kind is .Label { .. } && s.threads.is_empty()
+    press(mut s, "y")
+    assert s.pending.action is .Some(.RemoveLabel(_))
+}
+
+test "the menu goes around and keeps the choice in view" {
+    let s = sample(1)
+    let cmds = ui.Cmds.new<Msg>()
+    s.update(.OpenMenu { mode: .Commands }, mut cmds)
+    s.update(.MoveMenu { step: -1 }, mut cmds)
+    assert s.menu is .Some(menu) && menu.chosen == menu.shown.len() - 1 && menu.top + MENU_ROWS == menu.shown.len()
+    s.update(.MoveMenu { step: 1 }, mut cmds)
+    assert s.menu is .Some(menu) && menu.chosen == 0 && menu.top == 0
+}
+
+test "better matches come first" {
+    assert match_score("arch", "archive") > match_score("arch", "search")
+    assert match_score("tr", "move to trash") > match_score("tr", "starred")
+    assert match_score("mt", "move to") > 0
+    assert match_score("zq", "archive") == -1
 }
 
 test "an empty list takes every key" {

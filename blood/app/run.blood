@@ -36,6 +36,8 @@ priv fn run(directory: str, logs_timing: bool, is_offline: bool) needs { poscar.
     let path = std.path.join(directory, "mail.sqlite")
     let db = poscar.store.open_mail(path)?
     defer db.close()
+    // Moving the log into the database takes a while; the other threads do it.
+    let _ = db.execute("PRAGMA wal_autocheckpoint = 0", [])?
     let state = State { index: poscar.store.Index.load(db, accounts.clone(), .Some(FIRST_LOAD))? }
     state.revision = poscar.store.revision(db)?
     if logs_timing { std.sys.Stdio.eprintln("${state.index.entries.len()} messages in memory after ${elapsed(started)}") }
@@ -80,8 +82,15 @@ priv fn run_window(mut state: State, db: poscar.store.Database, events: std.sync
     state.is_dark = WebViews.is_dark() != 0
     runner.wake_now()
     let is_warming = true
+    let last_cover: u64 = 0
     while runner.next(mut state, { s, mut shell => declare_windows(s, mut shell, web_events, sync_events) }, { window, s, mut v => draw(window, s, mut v) }, { mut s, move msg, mut cmds => s.update(move msg, mut cmds) }) {
-        place_reader(mut runner)
+        place_reader(state, mut runner)
+        // What covers the reading pane is known once it is drawn.
+        let cover = state.cover()
+        if cover != last_cover {
+            last_cover = cover
+            runner.wake_now()
+        }
         if is_warming {
             is_warming = WebViews.warm() != 0
             if !is_warming { state.pending.preload = PRELOAD_ORDER.len() }
@@ -146,9 +155,7 @@ priv fn take_events(mut s: State, events: std.sync.Channel<poscar.sync.Event>, l
                         continue
                     }
                     let from = std.sys.Clock.now()
-                    let selected = s.selected_message()
-                    s.index = move index
-                    s.relist_after(selected)
+                    s.take_index(move index)
                     is_changed = true
                     if logs_timing { std.sys.Stdio.eprintln("index of ${s.index.entries.len()} messages taken over in ${elapsed(from)}, ${elapsed(started)} after launch") }
                 }
@@ -161,8 +168,7 @@ priv fn take_events(mut s: State, events: std.sync.Channel<poscar.sync.Event>, l
 
 /// Does what the last input asked for. Returns whether the window has to be drawn again.
 priv fn work(mut s: State, db: poscar.store.Database, logs_timing: bool) -> bool needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Queues, WebViews, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { poscar.store.StorageError } {
-    let todo = s.pending
-    s.pending = Pending {}
+    let todo = std.mem.replace(mut s.pending, Pending {})
     tell_time(mut s)
     if todo.check_mail {
         for i in 0..s.index.accounts.len() { poscar.net.Queues.push(poscar.sync.FIRST_ACCOUNT_QUEUE + i.to_u32(), poscar.sync.CHECK_MAIL) }
@@ -171,12 +177,13 @@ priv fn work(mut s: State, db: poscar.store.Database, logs_timing: bool) -> bool
     }
     if todo.action is .Some(action) {
         let from = std.sys.Clock.now()
-        act(mut s, action, db, false)?
+        let targets = s.targets()
+        act(mut s, action, targets, db, false)?
         if logs_timing { std.sys.Stdio.eprintln("${action.past_tense()} in ${elapsed(from)}") }
         return true
     }
     if todo.is_read {
-        act(mut s, .MarkRead, db, true)?
+        act(mut s, .MarkRead, [s.selected], db, true)?
         return true
     }
     if todo.undo {
@@ -217,6 +224,10 @@ priv fn work(mut s: State, db: poscar.store.Database, logs_timing: bool) -> bool
         let from = std.sys.Clock.now()
         let was_ready = prepare(mut s, s.selected, db)?
         WebViews.show(page_key(s, s.selected))
+        for message in s.missing(s.selected) {
+            let entry = s.index.entries[message.to_u64()]
+            poscar.net.Queues.push(poscar.sync.FIRST_ACCOUNT_QUEUE + entry.account, entry.id)
+        }
         s.open_count = s.index.messages(s.threads[s.selected].id, s.viewed_kind()).len()
         if logs_timing { std.sys.Stdio.eprintln("open: ${if was_ready { "prepared ahead" } else { "built now" }}, ${elapsed(from)}") }
         // `J` reads on, so the next one is prepared too.
@@ -237,31 +248,45 @@ priv fn work(mut s: State, db: poscar.store.Database, logs_timing: bool) -> bool
 /// The server hears of an action this much later, which is how long `z` can take it back for free.
 priv const SEND_DELAY_MS: i64 = 5_000
 
-/// Applies an action to the selected conversation: to the database and the index now, to the
-/// server from the account's own thread.
-priv fn act(mut s: State, action: poscar.store.Action, db: poscar.store.Database, is_silent: bool) needs { poscar.store.SQLite, poscar.net.Queues, WebViews, std.sys.Random } fails { poscar.store.StorageError } {
-    if s.selected >= s.threads.len() { return }
-    let thread = s.threads[s.selected]
-    let latest = s.index.entries[thread.latest.to_u64()].clone()
-    let ids: Vec<i64> = []
-    for position in s.index.messages(thread.id, s.viewed_kind()) { ids.push(s.index.entries[position.to_u64()].id) }
-    let plan = poscar.store.Plan.of(action, poscar.store.load_targets(db, ids)?, s.index.places(latest.account), s.viewed_kind())
-    if plan.operations.is_empty() {
+/// Applies an action to conversations: to the database and the index now, to the server from each
+/// account's own thread.
+priv fn act(mut s: State, action: poscar.store.Action, targets: Vec<u64>, db: poscar.store.Database, is_silent: bool) needs { poscar.store.SQLite, poscar.net.Queues, WebViews, std.sys.Random } fails { poscar.store.StorageError } {
+    if targets.is_empty() || s.selected >= s.threads.len() { return }
+    let open_thread = s.threads[s.selected].id
+    let next = s.neighbours(targets)
+    let id = new_action_id()?
+    let send_at = if is_silent { s.now } else { s.now + SEND_DELAY_MS }
+    let is_changed = false
+    for account in 0..s.index.accounts.len() {
+        let places = s.index.places(account.to_u32(), s.viewed_kind())
+        let plan = poscar.store.Plan {}
+        let subjects: Vec<str> = []
+        for target in targets {
+            let latest = s.index.entries[s.threads[target].latest.to_u64()]
+            if latest.account.to_u64() != account { continue }
+            let ids: Vec<i64> = []
+            for position in s.index.messages(s.threads[target].id, s.viewed_kind()) { ids.push(s.index.entries[position.to_u64()].id) }
+            plan.append(poscar.store.Plan.of(action, poscar.store.load_targets(db, ids)?, places, s.viewed_kind()))
+            subjects.push(latest.subject.clone())
+        }
+        if plan.operations.is_empty() { continue }
+        is_changed = true
+        s.revision = poscar.store.add_action(db, id, s.index.accounts[account].id, plan, action.failure_text(subjects), send_at)?
+        for change in plan.changes { s.index.apply(change.message_row_id, change.after) }
+        poscar.net.Queues.push(poscar.sync.FIRST_ACCOUNT_QUEUE + account.to_u32(), poscar.sync.SEND_ACTIONS)
+    }
+    if !is_changed {
         if !is_silent { s.say("Nothing to change") }
         return
     }
-    let id = new_action_id()?
-    let send_at = if is_silent { s.now } else { s.now + SEND_DELAY_MS }
-    s.revision = poscar.store.add_action(db, id, s.index.accounts[latest.account.to_u64()].id, plan, action.failure_text(latest.subject), send_at)?
-    for change in plan.changes { s.index.apply(change.message_row_id, change.after) }
-    poscar.net.Queues.push(poscar.sync.FIRST_ACCOUNT_QUEUE + latest.account, poscar.sync.SEND_ACTIONS)
-    s.relist_after(.Some(latest.id))
+    s.relist_after(next)
     if is_silent { return }
+    s.checked = Set.new()
     s.undoable.push(.Action(id))
-    s.say(action.past_tense())
+    s.say(if targets.len() > 1 { "${action.past_tense()} · ${targets.len()} conversations" } else { action.past_tense() })
     s.can_undo_toast = true
     // A conversation that left the list closes; what is behind it is the list, not the next one.
-    let is_gone = s.selected >= s.threads.len() || s.threads[s.selected].id != thread.id
+    let is_gone = s.selected >= s.threads.len() || s.threads[s.selected].id != open_thread
     if s.is_open && is_gone {
         s.close()
         s.pending.close = false
@@ -290,7 +315,7 @@ priv fn undo(mut s: State, db: poscar.store.Database) needs { poscar.store.SQLit
     for change in changes {
         for now in poscar.store.load_targets(db, [change.message_row_id])? { s.index.apply(now.id, now.flags) }
     }
-    s.relist_after(if changes.is_empty() { .None } else { .Some(changes[0].message_row_id) })
+    s.relist_after(if changes.is_empty() { [] } else { [changes[0].message_row_id] })
     s.say("Undone")
 }
 
@@ -309,7 +334,7 @@ priv fn page_key(s: State, position: u64) -> u64 {
         .Trash | .Spam => 1
         _ => 0
     }
-    (latest.id.to_u64() << 8) | (s.threads[position].count.to_u64() & 63) << 2 | scope << 1 | images
+    (latest.id.to_u64() << 14) | (s.missing(position).len() & 63) << 8 | (s.threads[position].count.to_u64() & 63) << 2 | scope << 1 | images
 }
 
 /// Whether the conversation can be prepared without a noticeable pause.
@@ -442,7 +467,7 @@ priv fn free_path(root: str, name: str, keeps_existing: bool) -> str needs { std
 }
 
 /// Moves the reading pane onto the slot the last frame laid out for it.
-priv fn place_reader(mut runner: ui.app.Runner<Win, Msg>) needs { WebViews } {
+priv fn place_reader(s: State, mut runner: ui.app.Runner<Win, Msg>) needs { WebViews } {
     let .Some(index) = runner.find_slot(.Main) else { return }
     let leased = runner.take_slot(index)
     if move leased is .Some(slot) {
@@ -450,6 +475,10 @@ priv fn place_reader(mut runner: ui.app.Runner<Win, Msg>) needs { WebViews } {
             let r = surface.rect
             if surface.slot_id == READER_SLOT && surface.visible { WebViews.place(r.x, r.y, r.w, r.h) }
         }
+        let is_menu = s.menu is .Some(_)
+        let cover: Option<ui.Rect> = if is_menu { slot.session.scene.rect_of(menu_panel_id()) } else if s.is_open && !s.toast.is_empty() { slot.session.scene.rect_of(toast_id()) } else { .None }
+        let r = cover ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        WebViews.cover(r.x, r.y, r.w, r.h, if is_menu { PANEL_RADIUS } else { TOAST_RADIUS }, if is_menu { 1 } else { 0 })
         runner.restore_slot(index, move slot)
     }
 }

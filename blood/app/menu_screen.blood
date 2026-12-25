@@ -1,0 +1,98 @@
+/// Draws the menu over the window. The web view leaves a hole where its panel is.
+namespace poscar
+
+priv const MENU_WIDTH: f32 = 560.0
+priv const MENU_ROW_HEIGHT: f32 = 34.0
+pub const PANEL_RADIUS: f32 = 12.0
+
+pub fn menu_field_id() -> ui.Id { menu_panel_id().child("search").child("field") }
+pub fn menu_panel_id() -> ui.Id { ui.key("root").child("menu").child("middle").child("panel") }
+
+pub fn draw_menu(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let .Some(menu) = s.menu else { return }
+    v.stack("menu", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
+        v.rect("behind", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.CloseMenu)
+        v.decorative()
+        v.row("middle", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets { top: 90.0 } }) { mut v =>
+            let is_wide = menu.mode == .Shortcuts
+            let style = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.card), border_w: 1.0, border: .Some(p.line), radius: PANEL_RADIUS, shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: 0.18 })
+            v.col("panel", ui.Box { w: .Fixed(if is_wide { std.num.min(v.vp().w - 60.0, 940.0) } else { MENU_WIDTH }), h: .Hug, style }) { mut v =>
+                v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseMenu)
+                if is_wide { draw_shortcuts(menu, p, mut v) } else { draw_choices(menu, p, mut v) }
+            }
+        }
+    }
+}
+
+priv fn draw_choices(menu: Menu, p: Palette, mut v: ui.View<Msg>) {
+    bind_menu_keys(mut v)
+    let title = match menu.mode {
+        .Commands => "Search commands and accounts"
+        .Actions => "What to do"
+        .AddLabel => "Label as"
+        .MoveTo => "Move to"
+        _ => "Go to label"
+    }
+    v.row("search", ui.Box { h: .Fixed(46.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(p.card), color: .Some(p.ink), font: ui.Font.sized(15.0, ui.FACE_REGULAR) })
+        v.field("field", title, menu.query, ui.FieldSpec { h: .Fixed(32.0), style }, { move text => Msg.MenuTyped { text } })
+    }
+    v.rect("line", ui.Box { h: .Fixed(0.5), style: v.style(ui.Style { bg: .Some(p.line) }) })
+    v.col("choices", ui.Box { pad: ui.Insets.all(6.0) }) { mut v =>
+        if menu.shown.is_empty() {
+            v.row("none", ui.Box { h: .Fixed(MENU_ROW_HEIGHT), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                v.text("text", if menu.all.is_empty() { "No labels here" } else { "No matches" }, v.style(text_style(p.muted, 13.0, ui.FACE_REGULAR)))
+            }
+        }
+        for row in menu.top..std.num.min(menu.top + MENU_ROWS, menu.shown.len()) {
+            let item = menu.all[menu.shown[row]]
+            let base = ui.Style { radius: 7.0, hover_bg: .Some(p.ink.with_alpha(0.04)) }
+            let style = v.style(if row == menu.chosen { base.with_bg(p.ink.with_alpha(0.08)) } else { base })
+            v.row_ix(row, ui.Box { h: .Fixed(MENU_ROW_HEIGHT), gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style }) { mut v =>
+                v.on_click(.RunMenu { row })
+                v.system_symbol("icon", item.icon, 20.0, 13.0, 0, .Color { color: p.muted })
+                one_line(mut v, "title", item.title, .Fill, text_style(p.ink, 13.5, ui.FACE_REGULAR))
+                v.text("detail", item.detail, v.style(text_style(p.muted, 12.0, ui.FACE_REGULAR)))
+                v.text("hint", item.hint, v.style(text_style(p.muted, 12.0, ui.FACE_MEDIUM)))
+            }
+        }
+    }
+}
+
+priv fn bind_menu_keys(mut v: ui.View<Msg>) {
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .RunMenu { row: CHOSEN })
+    v.key(ui.KeyIn.Down, ui.Mods {}, .MoveMenu { step: 1 })
+    v.key(ui.KeyIn.Up, ui.Mods {}, .MoveMenu { step: -1 })
+    v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { ctrl: true }, .MoveMenu { step: 1 })
+    v.key(ui.KeyIn.Char { ch: 'j' }, ui.Mods { ctrl: true }, .MoveMenu { step: 1 })
+    v.key(ui.KeyIn.Char { ch: 'p' }, ui.Mods { ctrl: true }, .MoveMenu { step: -1 })
+    v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { ctrl: true }, .MoveMenu { step: -1 })
+    v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, .CloseMenu)
+    v.key(ui.KeyIn.Char { ch: 'p' }, ui.Mods { cmd: true }, .CloseMenu)
+}
+
+/// Which groups stand in each column.
+priv const SHORTCUT_COLUMNS: [[str; 3]; 3] = [["Move", "Conversation", "Write"], ["Organize", "Select", "Mail"], ["Go to", "", ""]]
+
+priv fn draw_shortcuts(menu: Menu, p: Palette, mut v: ui.View<Msg>) {
+    v.key(ui.KeyIn.Char { ch: '?' }, ui.Mods { shift: true }, .CloseMenu)
+    v.row("columns", ui.Box { gap: 36.0, pad: ui.Insets.all(24.0) }) { mut v =>
+        for i in 0..SHORTCUT_COLUMNS.len() {
+            v.col_ix(i, ui.Box { gap: 5.0 }) { mut v =>
+                for group in SHORTCUT_COLUMNS[i] {
+                    if group.is_empty() { continue }
+                    v.row(group, ui.Box { h: .Fixed(26.0), align: .Center }) { mut v => v.text("name", group, v.style(text_style(p.ink, 13.0, ui.FACE_SEMIBOLD))) }
+                    for j in 0..menu.all.len() {
+                        let item = menu.all[j]
+                        if item.detail != group || item.hint.is_empty() { continue }
+                        v.row_ix(j, ui.Box { h: .Fixed(18.0), gap: 8.0 }) { mut v =>
+                            one_line(mut v, "title", item.title, .Fill, text_style(p.muted, 12.5, ui.FACE_REGULAR))
+                            v.text("hint", item.hint, v.style(text_style(p.ink, 12.5, ui.FACE_MEDIUM)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

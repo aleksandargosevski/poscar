@@ -2,8 +2,15 @@
 /// two. The stored form is the Swift app's, so either can finish what the other started.
 namespace poscar.store
 
-@derive(Copy, Eq)
-pub enum Action { Archive, Trash, Spam, NotSpam, MarkRead, MarkUnread, Star, Unstar, MoveToInbox }
+/// A Gmail label, known by its name, or a folder on other servers, known by its path.
+@derive(Eq)
+pub struct Label { pub name: str, pub path: str }
+
+@derive(Eq)
+pub enum Action {
+    Archive, Trash, Spam, NotSpam, MarkRead, MarkUnread, Star, Unstar, MoveToInbox
+    AddLabel(Label), RemoveLabel(Label), MoveTo(Label)
+}
 
 /// One step on the server. Encoded as Swift encodes it: `{"move":{"folder":…}}`.
 @derive(std.Json, Eq)
@@ -31,7 +38,7 @@ pub struct Plan { pub changes: Vec<Change> = [], pub operations: Vec<Operation> 
 pub struct PendingAction { pub id: i64, pub failure_text: str, pub changes: Vec<Change>, pub operations: Vec<Operation>, pub uid_validities: Map<str, i64> }
 
 /// Folders of one account that actions move mail between.
-pub struct Places { pub is_gmail: bool, pub all: str = "", pub inbox: str = "INBOX", pub archive: str = "", pub trash: str = "", pub junk: str = "", pub sent: str = "", pub drafts: str = "" }
+pub struct Places { pub is_gmail: bool, pub all: str = "", pub inbox: str = "INBOX", pub archive: str = "", pub trash: str = "", pub junk: str = "", pub sent: str = "", pub drafts: str = "", pub viewed: Option<Label> = .None }
 
 pub const LABEL_SEPARATOR: str = "\u{1F}"
 
@@ -45,14 +52,18 @@ pub fn Action.past_tense(a: Action) -> str {
         .MarkUnread => "Marked as unread"
         .Star => "Starred"
         .Unstar => "Unstarred"
+        .AddLabel(label) => "Labeled ${label.name}"
+        .RemoveLabel(label) => "Removed from ${label.name}"
+        .MoveTo(label) => "Moved to ${label.name}"
     }
 }
 
 /// "“Invoice” was not archived", for when the server refuses.
-pub fn Action.failure_text(a: Action, subject: str) -> str {
+pub fn Action.failure_text(a: Action, subjects: Vec<str>) -> str {
     let outcome = a.past_tense()
     let first = std.text.ascii_lower_str(outcome[0..1].clone())
-    "“${if subject.is_empty() { "(no subject)" } else { subject.clone() }}” was not $first${outcome[1..]}"
+    if subjects.len() != 1 { return "${subjects.len()} conversations were not $first${outcome[1..]}" }
+    "“${if subjects[0].is_empty() { "(no subject)" } else { subjects[0].clone() }}” was not $first${outcome[1..]}"
 }
 
 /// Plans an action on the messages of one conversation, newest first.
@@ -62,6 +73,46 @@ pub fn Plan.of(action: Action, messages: Vec<Target>, places: Places, viewed: Ki
     plan
 }
 
+/// Adds the plan for another conversation. Equal steps become one command to the server.
+pub fn Plan.append(mut p: Plan, other: Plan) {
+    for change in other.changes { p.changes.push(change.clone()) }
+    for operation in other.operations {
+        let is_joined = for i in 0..p.operations.len() {
+            if joined(p.operations[i], operation) is .Some(both) {
+                p.operations[i] = both
+                break true
+            }
+        } else { false }
+        if !is_joined { p.operations.push(operation.clone()) }
+    }
+}
+
+priv fn joined(a: Operation, b: Operation) -> Option<Operation> {
+    match a {
+        .Store { folder, uids, operation } => if b is .Store { folder: other, uids: more, operation: same } && folder == other && operation == same {
+            return .Some(.Store { folder: folder.clone(), uids: all_uids(uids, more), operation: operation.clone() })
+        }
+        .GmailLabels { folder, uids, add, labels } => if b is .GmailLabels { folder: other, uids: more, add: way, labels: same } && folder == other && add == way && labels == same {
+            return .Some(.GmailLabels { folder: folder.clone(), uids: all_uids(uids, more), add, labels: labels.clone() })
+        }
+        .Move { folder, uids, destination } => if b is .Move { folder: other, uids: more, destination: same } && folder == other && destination == same {
+            return .Some(.Move { folder: folder.clone(), uids: all_uids(uids, more), destination: destination.clone() })
+        }
+        .Expunge { folder, uids } => if b is .Expunge { folder: other, uids: more } && folder == other {
+            return .Some(.Expunge { folder: folder.clone(), uids: all_uids(uids, more) })
+        }
+        .CreateFolder(_) => if a == b { return .Some(a.clone()) }
+    }
+    .None
+}
+
+priv fn all_uids(a: Vec<u32>, b: Vec<u32>) -> Vec<u32> {
+    let out = a.clone()
+    for uid in b { out.push(uid) }
+    out.sort()
+    out
+}
+
 priv fn Plan.add_gmail(mut p: Plan, action: Action, messages: Vec<Target>, places: Places, viewed: Kind) {
     let kept: Vec<Target> = []
     let removed: Vec<Target> = []
@@ -69,13 +120,22 @@ priv fn Plan.add_gmail(mut p: Plan, action: Action, messages: Vec<Target>, place
         if m.folder == places.all { kept.push(m.clone()) } else { removed.push(m.clone()) }
     }
     match action {
-        .Archive => p.change_inbox_label(kept, places.all, false)
+        .Archive => p.change_label(kept, places.all, "\\Inbox", false)
         .Trash => if viewed == .Trash { p.expunge(removed) } else { p.move_to(messages, places.trash) }
         .Spam => p.move_to(kept, places.junk)
         .NotSpam => p.move_to(removed, "INBOX")
         .MoveToInbox => {
-            p.change_inbox_label(kept, places.all, true)
+            p.change_label(kept, places.all, "\\Inbox", true)
             p.move_to(removed, "INBOX")
+        }
+        .AddLabel(label) => p.change_label(kept, places.all, label.name, true)
+        .RemoveLabel(label) => p.change_label(kept, places.all, label.name, false)
+        .MoveTo(label) => {
+            p.change_label(kept, places.all, label.name, true)
+            // Mail in Trash is not in All Mail; moving it into the label's folder restores and labels it.
+            p.move_to(removed, label.path)
+            if viewed == .Inbox { p.change_label(kept, places.all, "\\Inbox", false) }
+            if places.viewed is .Some(current) && current.name != label.name { p.change_label(kept, places.all, current.name, false) }
         }
         _ => p.set_flag(action, messages, messages)
     }
@@ -88,6 +148,7 @@ priv fn Plan.add_imap(mut p: Plan, action: Action, messages: Vec<Target>, places
         .Drafts => places.drafts.clone()
         .Spam => places.junk.clone()
         .Trash => places.trash.clone()
+        .Label { .. } => if places.viewed is .Some(label) { label.path.clone() } else { "" }
         _ => ""
     }
     let in_view: Vec<Target> = []
@@ -103,6 +164,9 @@ priv fn Plan.add_imap(mut p: Plan, action: Action, messages: Vec<Target>, places
         .Trash => if viewed == .Trash || places.trash.is_empty() { p.expunge(in_view) } else { p.move_to(in_view, places.trash) }
         .Spam => p.move_to(in_view, places.junk)
         .NotSpam | .MoveToInbox => p.move_to(in_view, places.inbox)
+        .AddLabel(label) | .MoveTo(label) => p.move_to(in_view, label.path)
+        // A message is always in some folder.
+        .RemoveLabel(_) => {}
         _ => p.set_flag(action, messages, if in_view.is_empty() { messages } else { in_view })
     }
 }
@@ -153,17 +217,23 @@ priv fn Plan.hide(mut p: Plan, messages: Vec<Target>) {
     }
 }
 
-priv fn Plan.change_inbox_label(mut p: Plan, messages: Vec<Target>, folder: str, add: bool) {
+priv fn Plan.change_label(mut p: Plan, messages: Vec<Target>, folder: str, name: str, add: bool) {
     let changed: Vec<Target> = []
     for m in messages {
-        if m.flags.labels.contains(LABEL_INBOX) != add { changed.push(m.clone()) }
+        if decode_labels(m.flags.labels).contains(name) != add { changed.push(m.clone()) }
     }
     if changed.is_empty() { return }
-    p.operations.push(.GmailLabels { folder: folder.clone(), uids: uids_in(changed, folder), add, labels: ["\\Inbox"] })
+    p.operations.push(.GmailLabels { folder: folder.clone(), uids: uids_in(changed, folder), add, labels: [name.clone()] })
     for m in changed {
-        let labels = decode_labels(m.flags.labels)
-        if add { labels.push("\\Inbox") } else { labels.retain { label => label != "\\Inbox" } }
-        p.changes.push(Change { message_row_id: m.id, before: m.flags.clone(), after: Flags { labels: encode_labels(labels), ..m.flags.clone() } })
+        // An earlier step may have changed the labels of the same message.
+        let at = p.changes.len()
+        for i in 0..p.changes.len() {
+            if p.changes[i].message_row_id == m.id { at = i }
+        }
+        if at == p.changes.len() { p.changes.push(Change { message_row_id: m.id, before: m.flags.clone(), after: m.flags.clone() }) }
+        let labels = decode_labels(p.changes[at].after.labels)
+        if add { labels.push(name.clone()) } else { labels.retain { label => label != name } }
+        p.changes[at].after.labels = encode_labels(labels)
     }
 }
 
@@ -222,19 +292,22 @@ pub fn add_action(db: Database, action_id: str, account: str, plan: Plan, failur
     revision(db)?
 }
 
-/// Takes back an action that is not on its way to the server yet and returns what it had
-/// changed; `.None` when it is too late.
+/// Takes back an action that is not on its way to the server yet, in every account it is about, and
+/// returns what it had changed; `.None` when it is too late.
 pub fn undo_action(db: Database, action_id: str) -> Option<Vec<Change>> needs { SQLite } fails { StorageError } {
-    let reverted: Option<Vec<Change>> = .None
+    let changes: Vec<Change> = []
+    let is_undone = false
     db.write { =>
-        let row = db.number("SELECT id FROM pending_action WHERE actionId = ? AND isSending = 0", [.Text(action_id.clone())])?
-        if row != 0 {
+        loop {
+            let row = db.number("SELECT id FROM pending_action WHERE actionId = ? AND isSending = 0 LIMIT 1", [.Text(action_id.clone())])?
+            if row == 0 { break }
             let action = load_action(db, row)?
             revert_action(db, action)?
-            reverted = .Some(action.changes.clone())
+            for change in action.changes { changes.push(change.clone()) }
+            is_undone = true
         }
     }?
-    reverted
+    if is_undone { .Some(changes) } else { .None }
 }
 
 /// Takes the account's oldest action when it is due. Later ones wait for it, so the server sees

@@ -4,7 +4,7 @@ namespace poscar
 pub const READER_SLOT: u32 = 1
 priv const SIDEBAR_WIDTH: f32 = 236.0
 priv const MARGIN: f32 = 32.0
-priv const TOAST_HEIGHT: f32 = 52.0
+pub const TOAST_RADIUS: f32 = 9.0
 
 /// Warm, flat look: paper-toned surfaces and hairlines instead of shadows.
 @derive(Copy)
@@ -20,7 +20,9 @@ pub fn Palette.of(is_dark: bool) -> Palette {
     Palette { canvas: ui.Color.srgb(249, 247, 244, 1.0), sidebar: ui.Color.srgb(241, 238, 233, 1.0), card: ui.Color.srgb(255, 254, 252, 1.0), ink, muted: ui.Color.srgb(138, 132, 124, 1.0), line: ink.with_alpha(0.09), unread }
 }
 
-pub fn search_field_id() -> ui.Id { ui.key("window").child("main").child("top").child("search") }
+pub fn search_field_id() -> ui.Id { ui.key("root").child("window").child("main").child("top").child("search") }
+
+pub fn toast_id() -> ui.Id { ui.key("root").child("toast-line").child("toast") }
 
 pub fn declare_windows(s: State, mut shell: ui.app.Shell<Win, Msg>, web_events: i32, sync_events: i32) {
     shell.window_with(Win.Main, "Poscar", ui.app.WindowSpec {
@@ -56,24 +58,31 @@ pub fn draw(window: Win, s: State, mut v: ui.View<Msg>) {
 priv fn draw_mail(s: State, mut v: ui.View<Msg>) {
     let p = Palette.of(s.is_dark)
     bind_keys(s, mut v)
-    v.row("window", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.canvas) }) }) { mut v =>
-        draw_sidebar(s, p, mut v)
-        if s.is_open {
-            v.surface("reader", READER_SLOT, .Fill, .Fill)
-        } else {
-            v.col("main", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-                draw_search(s, p, mut v)
-                if s.shows_queue { draw_queue(s, p, mut v) } else { draw_list(s, p, mut v) }
-                draw_toast(s, p, mut v)
-            }
-            v.on_input { move event =>
-                if event.kind is .Wheel { dy, precise, .. } { .Send(.Scroll(if precise { dy } else { dy * 3.0 })) } else { .Pass }
+    v.stack("root", ui.Box { h: .Fill }) { mut v =>
+        v.row("window", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.canvas) }) }) { mut v =>
+            draw_sidebar(s, p, mut v)
+            if s.is_open {
+                v.surface("reader", READER_SLOT, .Fill, .Fill)
+            } else {
+                v.col("main", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                    draw_search(s, p, mut v)
+                    if s.shows_queue { draw_queue(s, p, mut v) } else { draw_list(s, p, mut v) }
+                }
+                v.on_input { move event =>
+                    if event.kind is .Wheel { dy, precise, .. } { .Send(.Scroll(if precise { dy } else { dy * 3.0 })) } else { .Pass }
+                }
             }
         }
+        draw_toast(s, p, mut v)
+        draw_menu(s, p, mut v)
     }
 }
 
 priv fn bind_keys(s: State, mut v: ui.View<Msg>) {
+    // The menu has keys of its own.
+    if s.menu is .Some(_) { return }
+    v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, .OpenMenu { mode: .Actions })
+    v.key(ui.KeyIn.Char { ch: 'p' }, ui.Mods { cmd: true }, .OpenMenu { mode: .Commands })
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Escape)
     v.key(ui.KeyIn.Enter, ui.Mods {}, .Enter)
     v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, .Key('/'))
@@ -84,9 +93,9 @@ priv fn bind_keys(s: State, mut v: ui.View<Msg>) {
     // While a search is typed, letters belong to the field.
     if s.is_typing { return }
     v.key(ui.KeyIn.Space, ui.Mods {}, .Key(' '))
-    let plain = "gjknpoluhi/satdezcrf"
+    let plain = "gjknpoluhi/satdezcrfxvy"
     for i in 0..plain.len() { v.key(ui.KeyIn.Char { ch: plain.byte(i).to_u32() }, ui.Mods {}, .Key(plain.byte(i).to_u32())) }
-    let shifted = "G!#JKIU"
+    let shifted = "G!#JKIUL*?"
     for i in 0..shifted.len() { v.key(ui.KeyIn.Char { ch: shifted.byte(i).to_u32() }, ui.Mods { shift: true }, .Key(shifted.byte(i).to_u32())) }
 }
 
@@ -123,6 +132,14 @@ priv fn draw_scope(s: State, p: Palette, mut v: ui.View<Msg>, number: u64, title
         v.text("hint", hint, v.style(text_style(p.muted, 11.0, ui.FACE_REGULAR)))
     }
     if !is_focused { return }
+    if s.mailbox.kind is .Label { folder } && s.query.is_empty() && !s.shows_queue {
+        v.row("label", side_row(p, mut v, true)) { mut v =>
+            v.on_click(.OpenMenu { mode: .GoToLabel })
+            v.system_symbol("icon", "tag", 18.0, 13.0, 0, .Color { color: p.muted })
+            one_line(mut v, "name", s.index.folders[folder.to_u64()].name, .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
+            v.text("hint", "g l", v.style(text_style(p.muted, 11.0, ui.FACE_REGULAR)))
+        }
+    }
     for i in 0..MAILBOXES.len() {
         let (kind, name, icon, keys) = MAILBOXES[i]
         let is_shown = s.query.is_empty() && !s.shows_queue && s.mailbox.kind == kind
@@ -223,7 +240,7 @@ priv fn draw_thread(s: State, p: Palette, mut v: ui.View<Msg>, row: u64, positio
     v.row_ix(row, ui.Box { h: .Fixed(ROW_HEIGHT), gap: 14.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style }) { mut v =>
         v.on_click(.Pick(position))
         let people = s.index.participants(thread, s.viewed_kind())
-        draw_avatar(mut v, if latest.from_name.is_empty() { latest.from_email } else { latest.from_name }, ui.Color.from_rgb(account.color, 1.0))
+        if s.checked.contains(thread.id) { draw_check(p, mut v) } else { draw_avatar(mut v, if latest.from_name.is_empty() { latest.from_email } else { latest.from_name }, ui.Color.from_rgb(account.color, 1.0)) }
         v.row("people", ui.Box { w: .Fixed(230.0), gap: 6.0, align: .Center }) { mut v =>
             one_line(mut v, "names", people, .Fill, strong)
             if thread.count > 1 { v.text("count", "${thread.count}", v.style(text_style(p.muted, 11.0, ui.FACE_MEDIUM))) }
@@ -237,14 +254,25 @@ priv fn draw_thread(s: State, p: Palette, mut v: ui.View<Msg>, row: u64, positio
     }
 }
 
+/// What just happened, or how many conversations are marked. Lies over the bottom of the window.
 priv fn draw_toast(s: State, p: Palette, mut v: ui.View<Msg>) {
-    if s.toast.is_empty() { return }
-    let style = v.style(ui.Style { bg: .Some(p.ink), radius: 9.0 })
-    v.row("toast-line", ui.Box { h: .Fixed(TOAST_HEIGHT), align: .Center, justify: .Center }) { mut v =>
+    if s.toast.is_empty() && s.checked.is_empty() { return }
+    let text = if s.toast.is_empty() { "${s.checked.len()} selected" } else { s.toast.clone() }
+    let hint = if s.toast.is_empty() { "⌘K  actions" } else if s.can_undo_toast { "z  undo" } else { "" }
+    let style = v.style(ui.Style { bg: .Some(p.ink), radius: TOAST_RADIUS })
+    // Layers take every key and click below them unless told otherwise.
+    let line = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.row("toast-line", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Center, pad: ui.Insets { left: SIDEBAR_WIDTH, bottom: 14.0 }, style: line }) { mut v =>
         v.row("toast", ui.Box { w: .Hug, h: .Fixed(32.0), max_w: 700.0, gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style }) { mut v =>
-            v.text("text", s.toast, v.style(text_style(p.canvas, 13.0, ui.FACE_MEDIUM)))
-            if s.can_undo_toast { v.text("hint", "z  undo", v.style(text_style(p.canvas.with_alpha(0.6), 12.0, ui.FACE_REGULAR))) }
+            v.text("text", text, v.style(text_style(p.canvas, 13.0, ui.FACE_MEDIUM)))
+            if !hint.is_empty() { v.text("hint", hint, v.style(text_style(p.canvas.with_alpha(0.6), 12.0, ui.FACE_REGULAR))) }
         }
+    }
+}
+
+priv fn draw_check(p: Palette, mut v: ui.View<Msg>) {
+    v.row("check", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(p.unread) }) }) { mut v =>
+        v.system_symbol("mark", "checkmark", 14.0, 13.0, 3, .Color { color: ui.Color.srgb(255, 255, 255, 1.0) })
     }
 }
 
@@ -256,12 +284,12 @@ priv fn draw_avatar(mut v: ui.View<Msg>, name: str, color: ui.Color) {
 }
 
 /// Text that keeps to its first line and is cut where the box ends.
-priv fn one_line(mut v: ui.View<Msg>, key: str, text: str, width: ui.Sizing, style: ui.Style) {
+pub fn one_line(mut v: ui.View<Msg>, key: str, text: str, width: ui.Sizing, style: ui.Style) {
     v.row(key, ui.Box { w: width, h: .Fixed(18.0), max_w: if width is .Hug { 420.0 } else { 0.0 }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         v.text("text", text, v.style(style))
     }
 }
 
-priv fn text_style(color: ui.Color, size: f32, face: u8) -> ui.Style {
+pub fn text_style(color: ui.Color, size: f32, face: u8) -> ui.Style {
     ui.Style { color: .Some(color), font: ui.Font.sized(size, face) }
 }

@@ -16,6 +16,13 @@ pub enum Msg {
     /// Opens a queued message for changes, or sends it now.
     Requeue { row: u64, is_now: bool }
     ShowQueue
+    OpenMenu { mode: MenuMode }
+    CloseMenu
+    MenuTyped { text: str }
+    MoveMenu { step: i64 }
+    /// Runs the item in this row, or the chosen one for `CHOSEN`.
+    RunMenu { row: u64 }
+    Act { action: poscar.store.Action }
     Key { ch: u32 }
     Enter
     Escape
@@ -36,6 +43,8 @@ pub enum Msg {
     Tick
 }
 
+pub const CHOSEN: u64 = 0xffff_ffff
+
 /// A row of the list: a date heading or a conversation.
 pub enum Row { Heading(str), Conversation(u64) }
 
@@ -44,7 +53,6 @@ pub enum Row { Heading(str), Conversation(u64) }
 pub enum Undo { Action(str), Send(i64) }
 
 /// Work for the main loop, which may use the database and the web views.
-@derive(Copy)
 pub struct Pending {
     pub open: bool = false
     pub close: bool = false
@@ -101,6 +109,9 @@ pub struct State {
     pub shows_queue: bool = false
     pub queue_row: u64 = 0
     priv last_draft: u32 = 0
+    pub menu: Option<Menu> = .None
+    /// Threads marked with `x`; actions apply to them instead of the selected one.
+    pub checked: Set<u32> = Set.new()
     /// Compose windows whose keyboard focus moves into the native editor, or out of it.
     pub editor_focus: Vec<(u32, bool)> = []
     pub toast: str = ""
@@ -115,6 +126,13 @@ pub struct State {
     priv prefix: u32 = 0
     /// Counts selections, so a rest timer knows whether it is still about the current one.
     priv selection: u64 = 0
+}
+
+/// The inbox with `count` made-up conversations, for tests and pictures.
+pub fn State.sample(count: i64, list_height: f32) -> State {
+    let s = State { index: poscar.store.Index.sample(count), now: 1_793_711_100_000, list_height }
+    s.start_list()
+    s
 }
 
 pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
@@ -133,7 +151,7 @@ pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             s.open()
         }
         .Show(mailbox) => s.show(mailbox)
-        .ShowAccount(account) => s.show(poscar.store.Mailbox { account, kind: s.mailbox.kind })
+        .ShowAccount(account) => s.show_account(account)
         .Typed(text) => {
             s.query = move text
             s.is_typing = true
@@ -148,6 +166,12 @@ pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Tick => {}
         .Draft { number, msg } => s.update_draft(number, move msg, mut cmds)
         .ShowQueue => s.show_queue()
+        .OpenMenu { mode } => s.open_menu(mode, mut cmds)
+        .CloseMenu => s.close_menu(mut cmds)
+        .MenuTyped { text } => s.change_menu { mut menu => menu.filter(text) }
+        .MoveMenu { step } => s.change_menu { mut menu => menu.move_by(step) }
+        .RunMenu { row } => s.run_menu(row, mut cmds)
+        .Act { action } => s.pending.action = .Some(action)
         .Requeue { row, is_now } => s.requeue(row, is_now)
     }
     // Running through the list with `j` prepares nothing until it rests for a moment.
@@ -161,6 +185,58 @@ priv const PRELOAD_DELAY_MS: i64 = 40
 priv const READ_DELAY_MS: i64 = 400
 /// Relative to the selection: itself, then where `j` and `k` lead.
 pub const PRELOAD_ORDER: [i64; 3] = [0, 1, -1]
+
+/// Takes over an index read later, in which threads and folders have other numbers.
+pub fn State.take_index(mut s: State, move index: poscar.store.Index) {
+    let selected = s.selected_message()
+    let missing = if s.is_open { s.missing(s.selected).len() } else { 0 }
+    let marked: Vec<i64> = []
+    for thread in s.threads {
+        if s.checked.contains(thread.id) { marked.push(s.index.entries[thread.latest.to_u64()].id) }
+    }
+    s.mailbox = s.index.translate(s.mailbox, index)
+    s.index = move index
+    s.checked = Set.new()
+    for id in marked {
+        if s.index.position(id) is .Some(entry) { let _ = s.checked.insert(s.index.entries[entry.to_u64()].thread) }
+    }
+    s.relist_after(if selected is .Some(id) { [id] } else { [] })
+    // The text the reader waits for is here.
+    if s.is_open && s.selected_message() == selected && s.missing(s.selected).len() < missing { s.pending.open = true }
+}
+
+/// Positions in `threads` of what actions apply to.
+pub fn State.targets(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.threads.len() {
+        if s.checked.contains(s.threads[i].id) { out.push(i) }
+    }
+    if out.is_empty() && s.selected < s.threads.len() { out.push(s.selected) }
+    out
+}
+
+pub fn State.are_starred(s: State, targets: Vec<u64>) -> bool {
+    for i in targets {
+        if !s.threads[i].flagged { return false }
+    }
+    !targets.is_empty()
+}
+
+priv fn State.change_menu(mut s: State, change: |mut Menu| -> ()) {
+    let .Some(menu) = std.mem.replace(mut s.menu, .None) else { return }
+    change(mut menu)
+    s.menu = .Some(move menu)
+}
+
+priv fn State.run_menu(mut s: State, row: u64, mut cmds: ui.Cmds<Msg>) {
+    let .Some(menu) = std.mem.replace(mut s.menu, .None) else { return }
+    s.close_menu(mut cmds)
+    let at = if row == CHOSEN { menu.chosen } else { row }
+    if at >= menu.shown.len() { return }
+    let item = menu.all[menu.shown[at]].clone()
+    if item.msg is .Some(msg) { return s.update(msg.clone(), mut cmds) }
+    for i in 0..item.keys.len() { s.press(item.keys.byte(i).to_u32(), mut cmds) }
+}
 
 /// Lists the mailbox or the search results again, keeping the selected conversation when it is still there.
 pub fn State.relist(mut s: State) {
@@ -187,9 +263,10 @@ pub fn State.viewed_kind(s: State) -> poscar.store.Kind {
 priv fn State.press(mut s: State, ch: u32, mut cmds: ui.Cmds<Msg>) {
     let prefix = s.prefix
     s.prefix = 0
-    if s.shows_queue && prefix != 'g' && ch != 'g' && ch != 'c' && ch != 'z' && ch != '/' { return s.press_in_queue(ch) }
+    if s.shows_queue && prefix != 'g' && ch != 'g' && ch != 'c' && ch != 'z' && ch != '/' && ch != '?' { return s.press_in_queue(ch) }
     if prefix == 'g' {
         if ch == 'o' { return s.show_queue() }
+        if ch == 'l' { return s.open_menu(.GoToLabel, mut cmds) }
         if ch == 'g' { return s.select(0) }
         if kind_of_key(ch) is .Some(kind) { s.show(poscar.store.Mailbox { account: s.mailbox.account, kind }) }
         return
@@ -198,8 +275,27 @@ priv fn State.press(mut s: State, ch: u32, mut cmds: ui.Cmds<Msg>) {
         s.pending.action = .Some(.Trash)
         return
     }
+    if prefix == '*' {
+        if ch == 'a' {
+            for thread in s.threads { let _ = s.checked.insert(thread.id) }
+        }
+        if ch == 'n' { s.checked = Set.new() }
+        return
+    }
     match ch {
-        'g' | 'd' => s.prefix = ch
+        'g' | 'd' | '*' => s.prefix = ch
+        'x' => if s.selected < s.threads.len() {
+            let thread = s.threads[s.selected].id
+            if !s.checked.remove(thread) { let _ = s.checked.insert(thread) }
+        }
+        'L' => s.open_menu(.AddLabel, mut cmds)
+        'v' => s.open_menu(.MoveTo, mut cmds)
+        'y' => if s.mailbox.kind is .Label { folder } && s.query.is_empty() {
+            s.pending.action = .Some(.RemoveLabel(s.index.label(folder)))
+        } else {
+            s.say("Open a label to remove it from conversations")
+        }
+        '?' => s.open_menu(.Shortcuts, mut cmds)
         // Inside a conversation these move between its messages.
         'j' | 'n' => if s.is_open { s.focus_message(1) } else { s.move_by(1) }
         'k' | 'p' => if s.is_open { s.focus_message(-1) } else { s.move_by(-1) }
@@ -208,7 +304,7 @@ priv fn State.press(mut s: State, ch: u32, mut cmds: ui.Cmds<Msg>) {
         'e' => s.pending.action = .Some(.Archive)
         '#' => s.pending.action = .Some(.Trash)
         '!' => s.pending.action = .Some(if s.mailbox.kind == .Spam { .NotSpam } else { .Spam })
-        's' => if s.selected < s.threads.len() { s.pending.action = .Some(if s.threads[s.selected].flagged { .Unstar } else { .Star }) }
+        's' => s.pending.action = .Some(if s.are_starred(s.targets()) { .Unstar } else { .Star })
         'I' => s.pending.action = .Some(.MarkRead)
         'U' => s.pending.action = .Some(.MarkUnread)
         'z' => s.pending.undo = true
@@ -232,9 +328,9 @@ priv fn State.press(mut s: State, ch: u32, mut cmds: ui.Cmds<Msg>) {
         }
         _ => if ch >= '0' && ch <= '9' {
             let number = ch - '0'
-            if number == 0 { s.show(poscar.store.Mailbox { kind: s.mailbox.kind }) }
+            if number == 0 { s.show_account(.None) }
             if number > 0 && number.to_u64() <= s.index.accounts.len() {
-                s.show(poscar.store.Mailbox { account: .Some(number - 1), kind: s.mailbox.kind })
+                s.show_account(.Some(number - 1))
             }
         }
     }
@@ -343,19 +439,59 @@ pub fn State.say(mut s: State, move text: str) {
     s.toast_number += 1
 }
 
-/// Lists again after messages changed or left. The selection stays with its conversation, or
-/// goes to the one that took its place.
-pub fn State.relist_after(mut s: State, selected_message: Option<i64>) {
+/// Lists again after messages changed or left. The selection goes to the conversation of the first
+/// of these messages that is still listed, or else to the one that took its place.
+pub fn State.relist_after(mut s: State, wanted: Vec<i64>) {
     let position = s.selected
     s.threads = []
     s.relist()
     s.selected = if s.threads.is_empty() { 0 } else { std.num.min(position, s.threads.len() - 1) }
-    if selected_message is .Some(id) && s.index.position(id) is .Some(entry) {
+    for id in wanted {
+        let .Some(entry) = s.index.position(id) else { continue }
         let thread = s.index.entries[entry.to_u64()].thread
         for i in 0..s.threads.len() {
-            if s.threads[i].id == thread { s.selected = i }
+            if s.threads[i].id == thread {
+                s.selected = i
+                return
+            }
         }
     }
+}
+
+/// Where the selection may go once `targets` are gone: the newest messages of the selected
+/// conversation itself, then of the nearest ones that stay, the later first.
+pub fn State.neighbours(s: State, targets: Vec<u64>) -> Vec<i64> {
+    let out: Vec<i64> = [s.selected_message() ?? -1]
+    for i in s.selected..s.threads.len() {
+        if !targets.contains(i) {
+            out.push(s.index.entries[s.threads[i].latest.to_u64()].id)
+            break
+        }
+    }
+    for back in 0..s.selected {
+        let i = s.selected - 1 - back
+        if !targets.contains(i) {
+            out.push(s.index.entries[s.threads[i].latest.to_u64()].id)
+            break
+        }
+    }
+    out
+}
+
+/// Messages of a conversation whose text is still on the server.
+pub fn State.missing(s: State, position: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if position >= s.threads.len() { return out }
+    for message in s.index.messages(s.threads[position].id, s.viewed_kind()) {
+        if !s.index.entries[message.to_u64()].has_body { out.push(message) }
+    }
+    out
+}
+
+/// Changes with whatever is drawn over the reading pane.
+pub fn State.cover(s: State) -> u64 {
+    if s.menu is .Some(menu) { return if menu.mode == .Shortcuts { 100 } else { 1 + std.num.min(menu.shown.len(), MENU_ROWS) } }
+    if s.is_open && !s.toast.is_empty() { 1000 + s.toast_number } else { 0 }
 }
 
 /// The newest message of the selected conversation.
@@ -375,6 +511,8 @@ priv fn State.escape(mut s: State, mut cmds: ui.Cmds<Msg>) {
     if !s.query.is_empty() {
         s.query = ""
         s.start_list()
+    } else {
+        s.checked = Set.new()
     }
 }
 
@@ -387,9 +525,15 @@ priv fn State.show(mut s: State, mailbox: poscar.store.Mailbox) {
     s.start_list()
 }
 
+/// Stays in the same kind of mailbox, except that labels belong to one account.
+priv fn State.show_account(mut s: State, account: Option<u32>) {
+    s.show(poscar.store.Mailbox { account, kind: if s.mailbox.kind is .Label { .. } { .Inbox } else { s.mailbox.kind } })
+}
+
 /// Lists from the top, with the first conversation selected.
 pub fn State.start_list(mut s: State) {
     s.threads = []
+    s.checked = Set.new()
     s.offset = 0.0
     s.relist()
 }

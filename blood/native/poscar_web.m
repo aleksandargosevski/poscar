@@ -3,6 +3,7 @@
 // A few views take turns. The conversations most likely to be opened next are rendered ahead in the
 // ones behind the UI, so opening one only brings its view to the front.
 #import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <WebKit/WebKit.h>
 #import <mach/mach_time.h>
 #import <unistd.h>
@@ -14,8 +15,35 @@ static NSString *const RESIZE_SCRIPT =
      "if(!d||!d.documentElement)return;var h=d.body?Math.ceil(d.body.getBoundingClientRect().height):d.documentElement.scrollHeight;"
      "if(h>0&&f.dataset.h!=String(h)){f.dataset.h=String(h);f.style.height=h+'px';}}catch(e){}});})();";
 
+// What the app draws over the page shows through a hole cut into it.
+@interface PoscarWebView : WKWebView
+@property(nonatomic) NSRect hole;
+@property(nonatomic) BOOL isBlocked;
+@end
+@implementation PoscarWebView
+- (NSView *)hitTest:(NSPoint)point {
+    if (self.isBlocked || NSPointInRect([self convertPoint:point fromView:self.superview], self.hole)) return nil;
+    return [super hitTest:point];
+}
+
+- (void)cut:(NSRect)hole radius:(CGFloat)radius {
+    self.hole = hole;
+    CAShapeLayer *mask = nil;
+    if (!NSIsEmptyRect(hole)) {
+        CGMutablePathRef path = CGPathCreateMutable();
+        CGPathAddRect(path, NULL, [self convertRectToLayer:self.bounds]);
+        CGPathAddRoundedRect(path, NULL, [self convertRectToLayer:hole], radius, radius);
+        mask = [CAShapeLayer layer];
+        mask.path = path;
+        mask.fillRule = kCAFillRuleEvenOdd;
+        CGPathRelease(path);
+    }
+    self.layer.mask = mask;
+}
+@end
+
 @interface PoscarPage : NSObject
-@property(nonatomic) WKWebView *view;
+@property(nonatomic) PoscarWebView *view;
 @property(nonatomic) uint64_t key;
 @property(nonatomic) uint64_t used;
 @property(nonatomic) BOOL ready;
@@ -28,6 +56,9 @@ static NSString *const RESIZE_SCRIPT =
 @property(nonatomic) PoscarPage *shown;
 @property(nonatomic) NSMutableArray<NSString *> *events;
 @property(nonatomic) NSRect frame;
+@property(nonatomic) NSRect cover;
+@property(nonatomic) CGFloat coverRadius;
+@property(nonatomic) BOOL isBlocked;
 @property(nonatomic) uint64_t clock;
 @property(nonatomic) uint64_t shownAt;
 @property(nonatomic) BOOL logsTiming;
@@ -56,7 +87,7 @@ static uint64_t microseconds(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_R
     configuration.defaultWebpagePreferences.allowsContentJavaScript = YES;
     configuration.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
     PoscarPage *page = [PoscarPage new];
-    page.view = [[WKWebView alloc] initWithFrame:self.frame configuration:configuration];
+    page.view = [[PoscarWebView alloc] initWithFrame:self.frame configuration:configuration];
     page.view.navigationDelegate = self;
     page.view.UIDelegate = self;
     [page.view setValue:@NO forKey:@"drawsBackground"];
@@ -103,7 +134,7 @@ static uint64_t microseconds(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_R
 }
 
 - (void)bringForward {
-    WKWebView *view = self.shown.view;
+    PoscarWebView *view = self.shown.view;
     NSView *root = poscar_main_window().contentView;
     view.frame = self.frame;
     [root addSubview:view positioned:NSWindowAbove relativeTo:nil];
@@ -111,7 +142,15 @@ static uint64_t microseconds(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_R
         fprintf(stderr, "conversation on screen after %llu us\n", microseconds() - self.shownAt);
     }
     self.shownAt = 0;
+    [self applyCover];
     [self resizeSoon:self.shown];
+}
+
+- (void)applyCover {
+    PoscarWebView *view = self.shown.view;
+    view.isBlocked = self.isBlocked;
+    NSRect hole = NSIsEmptyRect(self.cover) ? NSZeroRect : NSIntersectionRect([view convertRect:self.cover fromView:view.superview], view.bounds);
+    [view cut:hole radius:self.coverRadius];
 }
 
 - (void)putBack {
@@ -208,13 +247,14 @@ void poscar_post_event(NSString *event) { [reader send:event]; }
 // In poscar_compose.m.
 BOOL poscar_compose_key(NSEvent *event);
 
-// Keys always go to the app, whose shortcuts work the same with a conversation open. ⌘ combinations
-// stay with the page, so selected text can be copied.
+// Keys always go to the app, whose shortcuts work the same with a conversation open. Only ⌘C and ⌘A
+// stay with the page, so its text can be copied.
 static void route_keys(void) {
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
         if (poscar_compose_key(event)) return nil;
         NSResponder *first = event.window.firstResponder;
-        if ((event.modifierFlags & NSEventModifierFlagCommand) || ![first isKindOfClass:NSView.class]) return event;
+        BOOL isCopy = (event.modifierFlags & NSEventModifierFlagCommand) && (event.keyCode == 8 || event.keyCode == 0);
+        if (isCopy || ![first isKindOfClass:NSView.class]) return event;
         for (NSView *view = (NSView *)first; view; view = view.superview) {
             if (![view isKindOfClass:WKWebView.class]) continue;
             for (NSView *sibling in event.window.contentView.subviews) {
@@ -286,6 +326,20 @@ void poscar_web_place(float x, float y, float w, float h) {
     if (NSEqualRects(reader.frame, frame)) return;
     reader.frame = frame;
     for (PoscarPage *page in reader.pages) page.view.frame = frame;
+    [reader applyCover];
+}
+
+// Lets the app's own drawing through where it covers the page; no size means it covers nothing.
+// A modal cover keeps clicks away from the whole page.
+void poscar_web_cover(float x, float y, float w, float h, float radius, int32_t is_modal) {
+    NSView *root = poscar_main_window().contentView;
+    if (!root) return;
+    NSRect cover = w > 0 ? NSMakeRect(x, root.isFlipped ? y : root.bounds.size.height - y - h, w, h) : NSZeroRect;
+    if (NSEqualRects(reader.cover, cover) && reader.isBlocked == (is_modal != 0)) return;
+    reader.cover = cover;
+    reader.coverRadius = radius;
+    reader.isBlocked = is_modal != 0;
+    [reader applyCover];
 }
 
 void poscar_web_scroll(float pages) {

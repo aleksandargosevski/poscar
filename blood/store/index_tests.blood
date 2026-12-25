@@ -16,6 +16,9 @@ priv fn sample() -> Index needs { SQLite } fails { StorageError } {
     defer db.close()
     add_folder(db, "g", "All", "all")?
     add_folder(db, "g", "Bin", "trash")?
+    add_folder(db, "g", "Posao", "")?
+    add_folder(db, "g", "[Gmail]", "")?
+    add_folder(db, "i", "Arhiva", "")?
     add_folder(db, "i", "INBOX", "inbox")?
     add_folder(db, "i", "Sent", "sent")?
     add_folder(db, "i", "Trash", "trash")?
@@ -44,6 +47,26 @@ test "lists a conversation once, with replies from Sent and without Trash" {
         assert index.entries[inbox[1].latest.to_u64()].id == 2
         assert inbox[1].count == 2 && inbox[1].unread == 1
         assert index.participants(inbox[1], .Inbox) == "ana@x.rs, me"
+    }
+}
+
+test "lists labels, and keeps them when folders change places" {
+    provide { SQLite } {
+        let index = sample()?
+        assert index.labels(.None).len() == 2
+        let label = Mailbox { account: .Some(0), kind: .Label { folder: index.labels(.Some(0))[0] } }
+        let threads = index.list(label)
+        assert threads.len() == 1 && index.entries[threads[0].latest.to_u64()].id == 3
+        index.apply(3, Flags { seen: true, flagged: false, hidden: false, labels: "" })
+        assert index.list(label).is_empty()
+        index.apply(1, Flags { seen: true, flagged: false, hidden: false, labels: "\u{1F}Posao\u{1F}\\Inbox\u{1F}" })
+        assert index.list(label).len() == 1
+        let newer = sample()?
+        newer.folders.reverse()
+        let moved = index.translate(label, newer)
+        assert moved.kind is .Label { folder } && newer.folders[folder.to_u64()].path == "Posao"
+        newer.folders = []
+        assert index.translate(label, newer) == Mailbox { account: .Some(0) }
     }
 }
 

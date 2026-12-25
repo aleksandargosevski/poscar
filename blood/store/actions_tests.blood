@@ -39,10 +39,48 @@ test "plans moves between folders on other servers" {
     let flags = Flags { seen: true, flagged: false, hidden: false, labels: "" }
     let messages: Vec<Target> = [Target { id: 1, uid: 5, folder: "INBOX", flags: flags.clone() }, Target { id: 2, uid: 9, folder: "Sent", flags: flags.clone() }]
     assert Plan.of(.Trash, messages, places, .Inbox).operations == [.Move { folder: "INBOX", uids: [5], destination: "Trash" }]
+    assert Plan.of(.MoveTo(Label { name: "Računi", path: "INBOX.Ra" }), messages, places, .Inbox).operations == [.Move { folder: "INBOX", uids: [5], destination: "INBOX.Ra" }]
     assert Plan.of(.Archive, messages, places, .Inbox).operations == [.CreateFolder("Archive"), .Move { folder: "INBOX", uids: [5], destination: "Archive" }]
     let trashed: Vec<Target> = [Target { id: 1, uid: 3, folder: "Trash", flags }]
     assert Plan.of(.MoveToInbox, trashed, places, .Trash).operations == [.Move { folder: "Trash", uids: [3], destination: "INBOX" }]
     assert Plan.of(.Trash, trashed, places, .Trash).operations == [.Expunge { folder: "Trash", uids: [3] }]
+}
+
+test "labels and moves on Gmail" {
+    provide { SQLite } {
+        let db = seeded()?
+        defer db.close()
+        let label = Label { name: "Posao", path: "Posao" }
+        let add = plan(db, .AddLabel(label.clone()), [2, 1])?
+        assert add.operations == [.GmailLabels { folder: "All", uids: [1, 2], add: true, labels: ["Posao"] }]
+        assert plan(db, .AddLabel(label.clone()), [3])?.operations.is_empty()
+        assert plan(db, .RemoveLabel(label.clone()), [3])?.changes[0].after.labels == INBOX
+        // Out of the inbox and into the label, as one change to each message.
+        let moved = plan(db, .MoveTo(label.clone()), [2])?
+        assert moved.operations == [.GmailLabels { folder: "All", uids: [2], add: true, labels: ["Posao"] }, .GmailLabels { folder: "All", uids: [2], add: false, labels: ["\\Inbox"] }]
+        assert moved.changes.len() == 1 && moved.changes[0].after.labels == "\u{1F}Posao\u{1F}" && moved.changes[0].before.labels == INBOX
+        // From one label to another.
+        let from_label = Places { viewed: .Some(label), ..places() }
+        let there = Plan.of(.MoveTo(Label { name: "Kuća", path: "Ku&AQc-a" }), load_targets(db, [3])?, from_label, .Label { folder: 0 })
+        assert there.changes[0].after.labels == "\u{1F}\\Inbox\u{1F}Kuća\u{1F}"
+    }
+}
+
+test "several conversations go to the server as one command, and come back together" {
+    provide { SQLite } {
+        let db = seeded()?
+        defer db.close()
+        let both = plan(db, .Trash, [2, 1])?
+        both.append(plan(db, .Trash, [3])?)
+        assert both.operations == [.Move { folder: "All", uids: [1, 2, 4], destination: "Bin" }]
+        assert both.changes.len() == 3
+        // Two accounts, one key press.
+        let _ = add_action(db, "A", "g", plan(db, .Trash, [2, 1])?, "", 0)?
+        let _ = add_action(db, "A", "other", plan(db, .Trash, [3])?, "", 0)?
+        assert undo_action(db, "A")? is .Some(changes) && changes.len() == 3
+        assert !flags(db, 1)?.hidden && !flags(db, 3)?.hidden
+        assert undo_action(db, "A")? is .None
+    }
 }
 
 test "undo restores the messages, until the action is being sent" {

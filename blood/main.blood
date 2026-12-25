@@ -9,6 +9,7 @@ pub extern service WebViews {
     fn show(key: u64) -> i32 = "poscar_web_show"
     fn hide() = "poscar_web_hide"
     fn place(x: f32, y: f32, w: f32, h: f32) = "poscar_web_place"
+    fn cover(x: f32, y: f32, w: f32, h: f32, radius: f32, is_modal: i32) = "poscar_web_cover"
     fn focus(message: u32) = "poscar_web_focus"
     fn scroll(pages: f32) = "poscar_web_scroll"
     fn is_dark() -> i32 = "poscar_is_dark"
