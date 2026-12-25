@@ -180,8 +180,8 @@ opening mail is immediate. Preloading never marks mail as read or loads remote i
 
 ### Blood version
 
-`blood/` is a rewrite in [Blood](https://github.com/anomalyco/blood) that is still missing labels,
-settings and notifications. It needs macOS 15 and works on its own copy of the mail:
+`blood/` is a rewrite in [Blood](https://github.com/anomalyco/blood) that is still missing
+settings, account setup, notifications and the attachment library. It needs macOS 15 and works on its own copy of the mail:
 
 ```sh
 ./scripts/build-blood.sh --seed --run   # copy the Swift app's accounts and mail, build and start
@@ -196,6 +196,9 @@ rendered ahead in web views behind the window (`native/poscar_web.m`).
 
 Messages to send wait in the `outbox` table for a thread of their own (`sync/sender.blood`). Compose
 windows are drawn in Blood, with a native text editor laid over them (`native/poscar_compose.m`).
+
+Two tools check the app without opening a window: `tools/pictures.blood` draws its screens into files
+and `tools/rehearsal.blood` presses keys against `tools/imap_server.py`.
 
 ## Releasing
 

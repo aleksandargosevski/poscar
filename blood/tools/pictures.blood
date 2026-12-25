@@ -1,0 +1,71 @@
+/// Draws the app's screens with made-up mail into BMP files, without opening a window:
+/// `blood build poscar.pictures.main -o DIR/pictures && DIR/pictures DIR`.
+namespace poscar.pictures
+
+priv const WIDTH: f32 = 1240.0
+priv const HEIGHT: f32 = 780.0
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("Usage: pictures DIRECTORY")
+        return 2
+    }
+    provide { ui.WindowHost } {
+        try {
+            for is_dark in [false, true] {
+                let suffix = if is_dark { "-dark" } else { "" }
+                for (name, keys) in SCREENS {
+                    let s = poscar.State.sample(30, HEIGHT - poscar.LIST_TOP)
+                    s.is_dark = is_dark
+                    let cmds = ui.Cmds.new<poscar.Msg>()
+                    for i in 0..keys.len() { s.update(message_for(keys.byte(i).to_u32()), mut cmds) }
+                    if name == "toast" {
+                        s.say("Archived · 3 conversations")
+                        s.can_undo_toast = true
+                    }
+                    save(s, .Main, std.path.join(args[0], "$name$suffix.bmp"))?
+                }
+            }
+            0
+        } catch {
+            std.sys.IoError { path, .. } => {
+                std.sys.Stdio.eprintln("Could not write $path")
+                1
+            }
+        }
+    }
+}
+
+/// A name and the keys that lead there; `P` stands for ⌘K and `C` for ⌘P.
+priv const SCREENS: [(str, str); 7] = [("list", "jj"), ("actions", "jP"), ("commands", "C"), ("labels", "L"), ("shortcuts", "?"), ("selected", "xjxjjx"), ("toast", "j")]
+
+priv fn message_for(ch: u32) -> poscar.Msg {
+    match ch {
+        'P' => .OpenMenu { mode: .Actions }
+        'C' => .OpenMenu { mode: .Commands }
+        _ => .Key(ch)
+    }
+}
+
+priv fn save(s: poscar.State, window: poscar.Win, path: str) needs { ui.WindowHost, std.sys.Fs } fails { std.sys.IoError } {
+    let host = ui.Window.open(WIDTH, HEIGHT, "Poscar", if s.is_dark { .Dark } else { .Light }, .Headless {})
+    defer host.close()
+    let scene = ui.Scene.open<poscar.Msg>(1024, WIDTH, HEIGHT)
+    // Text measured in one frame is laid out in the next.
+    for _ in 0..3 {
+        scene.pending = .Rebuild(.Msg)
+        let _ = scene.step_host_with(s, mut host, { s, mut v => poscar.draw(window, s, mut v) })
+        let _ = host.present_offscreen(mut scene, .Paint, false)
+    }
+    let size = host.pixel_size()
+    let pixels = Vec.filled<u8>(size.byte_len(), 0)
+    let _ = host.read_pixels(mut pixels)
+    let out: Vec<u8> = ['B', 'M']
+    // Lines run from the top when the height is negative.
+    for value in [pixels.len().to_u32() + 54, 0, 54, 40, size.w, 0xffff_ffff - size.h + 1, 0x0020_0001, 0, 0, 0, 0, 0, 0] { 
+        for shift in [0u32, 8, 16, 24] { out.push(((value >> shift) & 255).to_u8()) }
+    }
+    for byte in pixels { out.push(byte) }
+    std.sys.Fs.write(path, out)?
+}

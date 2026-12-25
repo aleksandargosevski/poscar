@@ -3,11 +3,11 @@
 
     imap_server.py PORT [MESSAGES] [--gmail]
 
-IMAP is on PORT and SMTP on PORT + 1. It listens on 127.0.0.1 only, takes any password and forgets everything when it stops. Lines on
-standard input change the mailbox: `new SUBJECT` delivers a message, `refuse` makes the next
-STORE or MOVE fail, `drop` closes every connection, `slow SECONDS` delays each FETCH and
-`reject` makes the next message sent be refused, `sent` prints the messages sent as JSON and
-`state` prints the folders as JSON.
+IMAP is on PORT and SMTP on PORT + 1. It listens on 127.0.0.1 only, takes any password and forgets
+everything when it stops. Lines on standard input change the mailbox: `new SUBJECT` delivers a
+message, `refuse` makes the next STORE or MOVE fail, `drop` closes every connection,
+`slow SECONDS` delays each FETCH, `reject` makes the next message sent be refused,
+`sent` prints the messages sent as JSON and `state` prints the folders as JSON.
 """
 import base64
 import json
@@ -32,7 +32,7 @@ FOLDERS = {"INBOX": Folder(r"\HasNoChildren")}
 if GMAIL:
     FOLDERS |= {"[Gmail]": Folder(r"\Noselect"), ALL: Folder(r"\All"), TRASH: Folder(r"\Trash"), SPAM: Folder(r"\Junk"), "&AWE-kola": Folder(r"\HasNoChildren")}
 else:
-    FOLDERS |= {"Sent": Folder(r"\Sent"), TRASH: Folder(r"\Trash"), SPAM: Folder(r"\Junk"), "Archive": Folder("")}
+    FOLDERS |= {"Sent": Folder(r"\Sent"), TRASH: Folder(r"\Trash"), SPAM: Folder(r"\Junk"), "Archive": Folder(""), "Ra&AQ0-uni": Folder("")}
 CLIENTS, SENT, STATE = set(), [], {"reject": False, "refuse": False, "slow": 0.0, "count": 0}
 
 
