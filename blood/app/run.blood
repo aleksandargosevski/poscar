@@ -19,6 +19,7 @@ priv struct StoredAccount {
     colorIndex: u64 = 0
     customColor: Option<str>
     hiddenFromUnified: Option<bool>
+    notificationsEnabled: bool = true
 }
 
 /// Indices are stored in accounts.json, so colours are only ever appended.
@@ -30,7 +31,7 @@ priv const FIRST_LOAD: u64 = 2_000
 /// Bigger conversations are not prepared ahead; they would make the list stutter.
 priv const PRELOAD_MAX_BYTES: i64 = 3_000_000
 
-priv fn run(directory: str, logs_timing: bool, is_offline: bool) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, poscar.sync.Secrets, poscar.smtp.Streams, Editors, WebViews, ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { poscar.store.StorageError, std.sys.IoError, std.Malformed, std.json.Bad } {
+priv fn run(directory: str, logs_timing: bool, is_offline: bool) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, poscar.sync.Secrets, poscar.smtp.Streams, Editors, WebViews, System, ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { poscar.store.StorageError, std.sys.IoError, std.Malformed, std.json.Bad } {
     let started = std.sys.Clock.now()
     let (accounts, logins) = load_accounts(std.path.join(directory, "accounts.json"))?
     let path = std.path.join(directory, "mail.sqlite")
@@ -74,7 +75,7 @@ priv fn run(directory: str, logs_timing: bool, is_offline: bool) needs { poscar.
     }
 }
 
-priv fn run_window(mut state: State, db: poscar.store.Database, events: std.sync.Channel<poscar.sync.Event>, logs_timing: bool, started: u64) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Queues, Editors, WebViews, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { poscar.store.StorageError } {
+priv fn run_window(mut state: State, db: poscar.store.Database, events: std.sync.Channel<poscar.sync.Event>, logs_timing: bool, started: u64) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Queues, Editors, WebViews, System, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { poscar.store.StorageError } {
     let runner = ui.app.Runner.open<Win, Msg>()
     defer runner.close()
     let web_events = WebViews.start(if logs_timing { 1 } else { 0 })
@@ -83,6 +84,8 @@ priv fn run_window(mut state: State, db: poscar.store.Database, events: std.sync
     runner.wake_now()
     let is_warming = true
     let last_cover: u64 = 0
+    let last_unread: u64 = 0
+    System.start()
     while runner.next(mut state, { s, mut shell => declare_windows(s, mut shell, web_events, sync_events) }, { window, s, mut v => draw(window, s, mut v) }, { mut s, move msg, mut cmds => s.update(move msg, mut cmds) }) {
         place_reader(state, mut runner)
         // What covers the reading pane is known once it is drawn.
@@ -97,8 +100,12 @@ priv fn run_window(mut state: State, db: poscar.store.Database, events: std.sync
             runner.wake_now()
         }
         if state.pending.sync_event && take_events(mut state, events, logs_timing, started) { runner.invalidate_all() }
-        if work(mut state, db, logs_timing)? { runner.invalidate_all() }
         open_events(mut state, db)?
+        if state.pending.front {
+            System.front()
+            runner.invalidate_all()
+        }
+        if work(mut state, db, logs_timing)? { runner.invalidate_all() }
         if !state.draft_orders.is_empty() {
             run_draft_orders(mut state, db)?
             runner.invalidate_all()
@@ -110,6 +117,15 @@ priv fn run_window(mut state: State, db: poscar.store.Database, events: std.sync
         }
         for (number, is_in_text) in std.mem.take(mut state.editor_focus) { Editors.focus(number, if is_in_text { 1 } else { 0 }) }
         if !state.drafts.is_empty() && !state.drafts[state.drafts.len() - 1].is_attached { runner.wake_now() }
+        for news in std.mem.take(mut state.news) { System.notify(news.id, news.from, news.subject, news.snippet) }
+        if state.unread[0] != last_unread {
+            last_unread = state.unread[0]
+            System.unread(last_unread.to_u32())
+        }
+        if state.is_quitting && state.drafts.is_empty() {
+            if state.must_quit || !state.is_sending() { runner.request_quit() }
+            state.is_hidden = true
+        }
         if state.pending.preload > 0 || state.pending.open { runner.wake_now() }
     }
 }
@@ -130,17 +146,23 @@ priv fn take_events(mut s: State, events: std.sync.Channel<poscar.sync.Event>, l
                     is_changed = true
                 }
                 .Checked { .. } => {}
-                .OutboxChanged => s.pending.queue_changed = true
+                .NewMail { messages } => for message in messages { s.news.push(message.clone()) }
+                .OutboxChanged => {
+                    s.pending.queue_changed = true
+                    s.is_filing = false
+                }
                 .Sent { outbox } => {
                     s.undoable.retain { entry => entry != .Send(outbox) }
                     if s.toast == SENDING_TOAST { s.say("Message sent") }
                     s.pending.queue_changed = true
+                    s.is_filing = true
                     is_changed = true
                 }
                 .NotSent { outbox } => {
                     s.undoable.retain { entry => entry != .Send(outbox) }
                     s.say("A message was not sent")
                     s.pending.reopen = .Some(outbox)
+                    s.show_window()
                     is_changed = true
                 }
                 .Problem { text, .. } => if !text.is_empty() {
@@ -171,7 +193,7 @@ priv fn work(mut s: State, db: poscar.store.Database, logs_timing: bool) -> bool
     let todo = std.mem.replace(mut s.pending, Pending {})
     tell_time(mut s)
     if todo.check_mail {
-        for i in 0..s.index.accounts.len() { poscar.net.Queues.push(poscar.sync.FIRST_ACCOUNT_QUEUE + i.to_u32(), poscar.sync.CHECK_MAIL) }
+        order_check(s)
         s.say("Checking for mail")
         return true
     }
@@ -385,7 +407,7 @@ priv fn body_of(raw: [u8], id: i64) -> poscar.render.Body needs { poscar.mail.Ch
 }
 
 /// Handles the links in the page that belong to the app.
-priv fn open_events(mut s: State, db: poscar.store.Database) needs { poscar.store.SQLite, poscar.mail.Charsets, WebViews, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { poscar.store.StorageError } {
+priv fn open_events(mut s: State, db: poscar.store.Database) needs { poscar.net.Queues, poscar.store.SQLite, poscar.mail.Charsets, WebViews, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { poscar.store.StorageError } {
     let buffer = Vec.filled<u8>(512, 0)
     loop {
         let len = WebViews.next_event(mut buffer.items.slice_mut(0, 512))
@@ -398,6 +420,18 @@ priv fn open_events(mut s: State, db: poscar.store.Database) needs { poscar.stor
         } else if parts.len() == 5 && parts[2] == "compose" {
             let number = (std.num.parse_u64(parts[3]) ?? 0).to_u32()
             if order_named(parts[4]) is .Some(order) { s.draft_orders.push((number, order)) }
+        } else if parts.len() >= 4 && parts[2] == "app" {
+            let cmds = ui.Cmds.new<Msg>()
+            match parts[3] {
+                "show" => s.update(.ShowWindow, mut cmds)
+                "quit" => s.update(.Quit, mut cmds)
+                "check" => s.update(.CheckMail, mut cmds)
+                "compose" => s.pending.compose = true
+                "open" => s.update(.Reveal { message: std.num.parse_i64(parts[parts.len() - 1]) ?? 0 }, mut cmds)
+                // Connections do not survive sleep, which shows once they are used.
+                "wake" => order_check(s)
+                _ => {}
+            }
         } else if event == "poscar://crashed" {
             s.pending.open = s.is_open
         } else if parts.len() == 5 && (parts[2] == "attachment" || parts[2] == "save-attachment") {
@@ -406,6 +440,10 @@ priv fn open_events(mut s: State, db: poscar.store.Database) needs { poscar.stor
             open_attachment(message, index, parts[2] == "save-attachment", db)?
         }
     }
+}
+
+priv fn order_check(s: State) needs { poscar.net.Queues } {
+    for i in 0..s.index.accounts.len() { poscar.net.Queues.push(poscar.sync.FIRST_ACCOUNT_QUEUE + i.to_u32(), poscar.sync.CHECK_MAIL) }
 }
 
 /// What the native editor and its panels ask for.
@@ -421,6 +459,7 @@ priv fn order_named(name: str) -> Option<DraftOrder> {
         "close" => .Some(.Close)
         "discard" => .Some(.Discard)
         "back" => .Some(.FocusSubject)
+        "keep" => .Some(.Keep)
         _ => .None
     }
 }
@@ -512,6 +551,7 @@ priv fn load_accounts(path: str) -> (Vec<poscar.store.Account>, Vec<poscar.sync.
             host: stored.imap.host.clone()
             port: stored.imap.port
             username: stored.username.clone()
+            notifies: stored.notificationsEnabled
             uses_google: (stored.authMethod ?? "") == "googleOAuth"
             smtp: poscar.smtp.Server {
                 host: stored.smtp.host.clone()

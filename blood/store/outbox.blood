@@ -64,7 +64,7 @@ pub fn unqueue_message(db: Database, id: i64) -> Option<Queued> needs { SQLite }
 }
 
 /// Marks the message as being sent, in the database only: `INTERRUPTED` is what it means later.
-priv const SENDING: str = "sending"
+pub const SENDING: str = "sending"
 
 /// Takes the next message that is due, which can no longer be taken back.
 pub fn claim_message(db: Database, now: i64) -> Option<Queued> needs { SQLite } fails { StorageError } {

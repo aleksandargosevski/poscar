@@ -30,9 +30,11 @@ pub fn declare_windows(s: State, mut shell: ui.app.Shell<Win, Msg>, web_events: 
             initial_size: ui.app.Size.new(1240.0, 780.0)
             min: .Some(ui.app.Size.new(760.0, 420.0))
             toolbar: .Unified { sidebar_w: 0.0 }
+            visible: !s.is_hidden
         }
         theme: if s.is_dark { .Dark } else { .Light }
     })
+    shell.on_close(.Hide)
     shell.on_change { info => Msg.Resized(info.h) }
     shell.fd(web_events, .WebEvent)
     shell.fd(sync_events, .SyncEvent)
@@ -83,6 +85,7 @@ priv fn bind_keys(s: State, mut v: ui.View<Msg>) {
     if s.menu is .Some(_) { return }
     v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, .OpenMenu { mode: .Actions })
     v.key(ui.KeyIn.Char { ch: 'p' }, ui.Mods { cmd: true }, .OpenMenu { mode: .Commands })
+    v.key(ui.KeyIn.Char { ch: 'w' }, ui.Mods { cmd: true }, .Hide)
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Escape)
     v.key(ui.KeyIn.Enter, ui.Mods {}, .Enter)
     v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, .Key('/'))

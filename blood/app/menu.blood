@@ -167,6 +167,7 @@ priv fn State.command_items(s: State) -> Vec<MenuItem> {
     for (title, group, icon, keys) in COMMANDS { out.push(MenuItem { title: title.clone(), detail: group.clone(), icon: icon.clone(), hint: key_hint(keys), keys: keys.clone() }) }
     out.push(MenuItem { title: "Move to Inbox", detail: "Organize", icon: "tray.and.arrow.down", msg: .Some(.Act { action: .MoveToInbox }) })
     out.push(MenuItem { title: "Check for mail", detail: "Mail", icon: "arrow.clockwise", hint: "⌘R", msg: .Some(.CheckMail) })
+    out.push(MenuItem { title: "Close the window", detail: "Mail", icon: "macwindow", hint: "⌘W", msg: .Some(.Hide) })
     out.push(MenuItem { title: "What can be done here", detail: "Mail", icon: "command", hint: "⌘K", msg: .Some(.OpenMenu { mode: .Actions }) })
     out.push(MenuItem { title: "All commands", detail: "Mail", icon: "command", hint: "⌘P", msg: .Some(.OpenMenu { mode: .Commands }) })
     if s.index.accounts.len() > 1 { out.push(MenuItem { title: "All Accounts", detail: "Go to", icon: "person.crop.circle", hint: "⌘0", keys: "0" }) }

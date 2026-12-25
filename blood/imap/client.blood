@@ -23,6 +23,7 @@ pub struct Client {
 
 priv const CONNECT_MS: u64 = 25_000
 priv const ANSWER_MS: u64 = 90_000
+priv const DONE_MS: u64 = 10_000
 /// Big messages and long mailboxes take servers a while.
 priv const LONG_ANSWER_MS: u64 = 300_000
 
@@ -148,7 +149,8 @@ pub fn Client.idle(mut c: Client, other: i32, deadline: u64) -> bool needs { pos
         if response_end(c.connection.inbox)? is .Some(_) { let _ = c.read_line(mut answer, deadline)? }
     }
     c.connection.send("DONE\r\n")
-    let _ = c.read_answer(tag, mut answer, ANSWER_MS)?
+    // After the Mac has slept the connection is often dead, which only shows here.
+    let _ = c.read_answer(tag, mut answer, DONE_MS)?
     answer.has_changes
 }
 

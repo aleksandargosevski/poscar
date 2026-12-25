@@ -25,7 +25,11 @@ pub enum DraftMsg {
 }
 
 @derive(Copy, Eq)
-pub enum DraftOrder { Send, SendAnyway, Later, SendAt { option: u64 }, Attach, TakeFiles, RemoveFile { index: u64 }, Copies, Preview, Close, Discard, RemoveSignature, RemoveQuote, NextAccount, FocusSubject }
+pub enum DraftOrder {
+    Send, SendAnyway, Later, SendAt { option: u64 }, Attach, TakeFiles, RemoveFile { index: u64 }, Copies, Preview, Close, Discard, RemoveSignature, RemoveQuote, NextAccount, FocusSubject
+    /// The question was answered with "Keep Editing".
+    Keep
+}
 
 pub struct Draft {
     pub number: u32

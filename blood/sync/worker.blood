@@ -10,7 +10,12 @@ pub struct Login {
     pub username: str
     pub uses_google: bool
     pub smtp: poscar.smtp.Server
+    /// Whether new mail is announced.
+    pub notifies: bool = true
 }
+
+/// A new message to announce.
+pub struct News { pub id: i64, pub from: str, pub subject: str, pub snippet: str }
 
 /// A Google access token and when it stops working.
 pub struct Token { priv text: str = "", priv until: i64 = 0 }
@@ -29,6 +34,7 @@ pub enum Event {
     /// The message waits in the outbox with the reason.
     NotSent { outbox: i64 }
     OutboxChanged
+    NewMail { messages: Vec<News> }
 }
 
 pub shareable extern service Secrets {
@@ -61,6 +67,10 @@ priv const PREFETCH_MS: i64 = 90 * 86_400_000
 priv const CHECK_EVERY_MS: i64 = 120_000
 priv const FIRST_RETRY_MS: i64 = 10_000
 priv const LAST_RETRY_MS: i64 = 300_000
+/// Gives Wi-Fi time to come back.
+priv const AFTER_SLEEP_MS: i64 = 2_000
+/// After a long absence only the latest mail is announced.
+priv const MAX_NEWS: u64 = 5
 
 priv struct Worker {
     number: u32
@@ -75,6 +85,8 @@ priv struct Worker {
     wanted: Vec<i64> = []
     is_stopping: bool = false
     checked_at: i64 = 0
+    /// Unread messages that came into the inbox and are still to be announced.
+    news: Vec<i64> = []
 }
 
 pub fn run_account(number: u32, login: Login, path: str, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, Secrets, std.sys.Poll, std.sys.Clock } {
@@ -86,8 +98,16 @@ pub fn run_account(number: u32, login: Login, path: str, events: std.sync.Channe
     let retry_ms = FIRST_RETRY_MS
     loop {
         let from = now_ms()
+        let awake_from = std.sys.Clock.now()
         let problem = w.stay_connected(events)
         if w.is_stopping { return }
+        // This clock stands still while the Mac sleeps; no connection survives that for long.
+        let slept_ms = now_ms() - from - ((std.sys.Clock.now() - awake_from) / 1_000_000).to_i64()
+        if slept_ms > 30_000 {
+            w.is_check_due = true
+            w.wait_for_orders(AFTER_SLEEP_MS)
+            continue
+        }
         // A connection that worked for a while starts over with short waits.
         if now_ms() - from > 60_000 { retry_ms = FIRST_RETRY_MS }
         report(events, .Status { account: number, text: "" })
@@ -146,6 +166,7 @@ priv fn Worker.serve(mut w: Worker, mut client: poscar.imap.Client, events: std.
             w.check(mut client, events)?
             w.checked_at = now_ms()
             report(events, .Checked { account: w.number })
+            w.announce(mut client, events)?
             continue
         }
         if w.backfill_step(mut client, events)? { continue }
@@ -158,6 +179,28 @@ priv fn Worker.serve(mut w: Worker, mut client: poscar.imap.Client, events: std.
         w.rest(mut client)?
     }
 }
+
+/// Tells the window about new mail, with the start of its text.
+priv fn Worker.announce(mut w: Worker, mut client: poscar.imap.Client, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, poscar.imap.ProtocolError, poscar.imap.Refused, poscar.store.StorageError } {
+    let ids = std.mem.take(mut w.news)
+    if ids.is_empty() || !w.login.notifies { return }
+    if ids.len() > MAX_NEWS { ids = ids.slice(ids.len() - MAX_NEWS, ids.len()) }
+    let small: Vec<i64> = []
+    for id in ids {
+        if w.db.number("SELECT size FROM message WHERE id = ? AND hasBody = 0", [.Int(id)])? < NEWS_MAX_BYTES { small.push(id) }
+    }
+    w.download(mut client, poscar.store.load_targets(w.db, small)?, events)?
+    let messages: Vec<News> = []
+    for id in ids {
+        let query = w.db.query("SELECT CASE WHEN fromName <> '' THEN fromName ELSE fromEmail END, subject, snippet FROM message WHERE id = ? AND seen = 0 AND hidden = 0", [.Int(id)])?
+        defer query.finish()
+        if query.next()? { messages.push(News { id, from: query.text(0), subject: query.text(1), snippet: if query.text(2).is_empty() { w.login.owner.email.clone() } else { query.text(2) } }) }
+    }
+    if !messages.is_empty() { report(events, .NewMail { messages }) }
+}
+
+/// Bigger mail is announced without waiting for its text.
+priv const NEWS_MAX_BYTES: i64 = 1_000_000
 
 /// Waits for new mail, an order, the next action to send or the next regular check.
 priv fn Worker.rest(mut w: Worker, mut client: poscar.imap.Client) needs { poscar.store.SQLite, poscar.net.Sockets, poscar.net.Queues, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, poscar.imap.ProtocolError, poscar.imap.Refused, poscar.store.StorageError } {
@@ -275,7 +318,11 @@ priv fn Worker.check_folder(mut w: Worker, mut client: poscar.imap.Client, befor
     if is_same && flags.is_empty() && server is .None { return }
     let now = now_ms()
     // The state is saved last, so whatever is cut off is done again.
-    insert_messages(db, owner, state.path, fresh, now)?
+    let added = insert_messages(db, owner, state.path, fresh, now)?
+    for i in 0..fresh.len() {
+        let is_in_inbox = if fresh[i].labels is .Some(labels) { labels.contains("\\Inbox") } else { state.role == "inbox" }
+        if added[i] != 0 && !fresh[i].seen && is_in_inbox { w.news.push(added[i]) }
+    }
     for from in 0..(flags.len() + WRITE_CHUNK - 1) / WRITE_CHUNK {
         db.write { =>
             let protected = poscar.store.protected_messages(db, owner.id)?
@@ -291,12 +338,15 @@ priv fn Worker.check_folder(mut w: Worker, mut client: poscar.imap.Client, befor
 /// The window waits for the database while this thread writes, so no write is long.
 priv const WRITE_CHUNK: u64 = 50
 
-priv fn insert_messages(db: poscar.store.Database, owner: Owner, path: str, messages: Vec<poscar.imap.Fetched>, now: i64) needs { poscar.store.SQLite, poscar.mail.Charsets } fails { poscar.store.StorageError } {
+/// Returns the row id of each message, 0 for those that were already there.
+priv fn insert_messages(db: poscar.store.Database, owner: Owner, path: str, messages: Vec<poscar.imap.Fetched>, now: i64) -> Vec<i64> needs { poscar.store.SQLite, poscar.mail.Charsets } fails { poscar.store.StorageError } {
+    let added: Vec<i64> = []
     for from in 0..(messages.len() + WRITE_CHUNK - 1) / WRITE_CHUNK {
         db.write { =>
-            for i in from * WRITE_CHUNK..std.num.min((from + 1) * WRITE_CHUNK, messages.len()) { let _ = insert_message(db, owner, path, messages[i], now)? }
+            for i in from * WRITE_CHUNK..std.num.min((from + 1) * WRITE_CHUNK, messages.len()) { added.push(insert_message(db, owner, path, messages[i], now)?) }
         }?
     }
+    added
 }
 
 /// Downloads the headers of the next chunk of older mail, newest first. Returns whether there was one.
@@ -317,7 +367,7 @@ priv fn Worker.backfill_step(mut w: Worker, mut client: poscar.imap.Client, even
         state.is_complete = left.is_empty()
         state.cursor = if left.is_empty() { 0 } else { left[left.len() - 1].to_i64() + 1 }
         let now = now_ms()
-        insert_messages(db, owner, state.path, fetched, now)?
+        let _ = insert_messages(db, owner, state.path, fetched, now)?
         db.write { => save_state(db, owner, state)? }?
         report(events, .Changed)
         if !left.is_empty() { report(events, .Status { account: w.number, text: "${w.login.name}: ${left.len()} older messages to go" }) }

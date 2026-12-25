@@ -168,3 +168,30 @@ test "writes dates the way people read them" {
     assert short_date(now - 24 * 3_600_000, now, 0) == "2 Nov"
     assert long_date(now, 3_600_000) == "3 Nov 2026 at 14:05"
 }
+
+test "a notification opens its conversation, even before the index has it" {
+    let s = sample(5)
+    let cmds = ui.Cmds.new<Msg>()
+    s.update(.Hide, mut cmds)
+    s.update(.Reveal { message: 3 }, mut cmds)
+    assert !s.is_hidden && s.is_open && s.selected == 3 && s.pending.front
+    s.update(.Reveal { message: 7 }, mut cmds)
+    assert s.selected == 3
+    s.take_index(poscar.store.Index.sample(9))
+    assert s.is_open && s.selected_message() == .Some(7)
+    s.close()
+    s.take_index(poscar.store.Index.sample(9))
+    assert !s.is_open
+}
+
+test "quitting waits for what was just sent, unless asked twice" {
+    let s = sample(1)
+    let cmds = ui.Cmds.new<Msg>()
+    s.is_filing = true
+    s.update(.Quit, mut cmds)
+    assert s.is_quitting && s.is_sending() && !s.must_quit
+    s.update(.Quit, mut cmds)
+    assert s.must_quit
+    s.update(.ShowWindow, mut cmds)
+    assert !s.is_quitting && !s.must_quit
+}

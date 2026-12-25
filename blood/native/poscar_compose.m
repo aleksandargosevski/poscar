@@ -132,8 +132,8 @@ int32_t poscar_compose_attach(uint32_t number, const uint8_t *title, size_t titl
 void poscar_compose_detach(uint32_t number) {
     PoscarDraft *draft = drafts[@(number)];
     // The shell closes the window without choosing another one for the keyboard.
-    if (draft.window.isKeyWindow || !NSApp.keyWindow) {
-        NSWindow *mail = poscar_main_window();
+    NSWindow *mail = poscar_main_window();
+    if (mail.isVisible && (draft.window.isKeyWindow || !NSApp.keyWindow)) {
         [mail makeKeyAndOrderFront:nil];
         focus_window_canvas(mail);
     }
@@ -220,14 +220,14 @@ uint64_t poscar_compose_chosen(uint32_t number, uint8_t *out, size_t cap) {
 // Asks before doing something that cannot be undone, and posts `answer` when the user agrees.
 void poscar_compose_ask(uint32_t number, const uint8_t *question, size_t question_len, const uint8_t *button, size_t button_len, const uint8_t *answer, size_t answer_len) {
     PoscarDraft *draft = drafts[@(number)];
-    if (!draft.window) return;
+    if (!draft.window || draft.window.attachedSheet) return;
     NSString *event = [[NSString alloc] initWithBytes:answer length:answer_len encoding:NSUTF8StringEncoding];
     NSAlert *alert = [NSAlert new];
     alert.messageText = [[NSString alloc] initWithBytes:question length:question_len encoding:NSUTF8StringEncoding];
     [alert addButtonWithTitle:[[NSString alloc] initWithBytes:button length:button_len encoding:NSUTF8StringEncoding]];
     [alert addButtonWithTitle:@"Keep Editing"];
     [alert beginSheetModalForWindow:draft.window completionHandler:^(NSModalResponse response) {
-        if (response == NSAlertFirstButtonReturn) post(number, event);
+        post(number, response == NSAlertFirstButtonReturn ? event : @"keep");
     }];
 }
 

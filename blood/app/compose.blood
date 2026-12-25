@@ -150,6 +150,7 @@ priv fn run_draft_orders(mut s: State, db: poscar.store.Database) needs { poscar
                 s.drafts[at].account = next
                 if !s.drafts[at].has_no_signature { s.drafts[at].signature = s.index.accounts[next.to_u64()].composed_signature() }
             }
+            .Keep => s.is_quitting = false
             .FocusSubject => Editors.focus(number, 0)
         }
     }

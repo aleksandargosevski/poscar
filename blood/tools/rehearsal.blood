@@ -2,7 +2,7 @@
 /// `blood build poscar.rehearsal.main -o FILE && FILE DIRECTORY STEP...`.
 ///
 /// A step is `~500` to wait that many milliseconds, `=text` to type into the menu, `enter`,
-/// `list` to print what is listed, `page` to print which texts the open conversation misses,
+/// `list` to print what is listed, `news` to print new mail that was announced, `page` to print which texts the open conversation misses,
 /// `read COUNT` to read on through that many conversations and time each, `star COUNT` to press `s`
 /// that many times while the account works and time each, or else keys to press.
 namespace poscar
@@ -51,6 +51,8 @@ priv fn take_step(mut s: State, step: str, db: poscar.store.Database, events: st
         let subjects: Vec<str> = []
         for thread in s.threads { subjects.push(s.index.entries[thread.latest.to_u64()].subject.clone()) }
         std.sys.Stdio.write_out("${s.threads.len()} [${s.toast}] ${std.text.join(subjects, ", ")}\n")?
+    } else if step == "news" {
+        for news in std.mem.take(mut s.news) { std.sys.Stdio.write_out("${news.from} | ${news.subject} | ${news.snippet}\n")? }
     } else if step == "page" {
         std.sys.Stdio.write_out("open ${s.is_open}, ${s.missing(s.selected).len()} texts missing\n")?
     } else if step.starts_with("read ") {

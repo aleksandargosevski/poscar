@@ -37,6 +37,12 @@ pub enum Msg {
     /// A thread has something in `events`.
     SyncEvent
     CheckMail
+    /// Closes the window; the app stays in the menu bar.
+    Hide
+    ShowWindow
+    Quit
+    /// Opens the conversation of a message, asked for by a notification.
+    Reveal { message: i64 }
     /// The open conversation has been on screen long enough to count as read.
     Read { selection: u64 }
     ToastDone { number: u64 }
@@ -59,6 +65,8 @@ pub struct Pending {
     pub search: bool = false
     pub sync_event: bool = false
     pub check_mail: bool = false
+    /// Bring the window to the front.
+    pub front: bool = false
     pub undo: bool = false
     pub compose: bool = false
     pub queue_changed: bool = false
@@ -110,6 +118,15 @@ pub struct State {
     pub queue_row: u64 = 0
     priv last_draft: u32 = 0
     pub menu: Option<Menu> = .None
+    pub is_hidden: bool = false
+    pub is_quitting: bool = false
+    /// Quit without waiting for anything.
+    pub must_quit: bool = false
+    /// A message was sent, but its copy is not in Sent yet.
+    pub is_filing: bool = false
+    pub news: Vec<poscar.sync.News> = []
+    /// A message to open once the index has it.
+    priv wanted: Option<i64> = .None
     /// Threads marked with `x`; actions apply to them instead of the selected one.
     pub checked: Set<u32> = Set.new()
     /// Compose windows whose keyboard focus moves into the native editor, or out of it.
@@ -161,6 +178,10 @@ pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .WebEvent => {}
         .SyncEvent => s.pending.sync_event = true
         .CheckMail => s.pending.check_mail = true
+        .Hide => s.is_hidden = true
+        .ShowWindow => s.show_window()
+        .Quit => s.quit()
+        .Reveal { message } => s.reveal(message)
         .Read(selection) => if selection == s.selection && s.is_open { s.pending.is_read = true }
         .ToastDone(number) => if number == s.toast_number { s.toast = "" }
         .Tick => {}
@@ -201,8 +222,55 @@ pub fn State.take_index(mut s: State, move index: poscar.store.Index) {
         if s.index.position(id) is .Some(entry) { let _ = s.checked.insert(s.index.entries[entry.to_u64()].thread) }
     }
     s.relist_after(if selected is .Some(id) { [id] } else { [] })
+    if s.wanted is .Some(message) { s.reveal(message) }
     // The text the reader waits for is here.
     if s.is_open && s.selected_message() == selected && s.missing(s.selected).len() < missing { s.pending.open = true }
+}
+
+pub fn State.show_window(mut s: State) {
+    s.is_hidden = false
+    s.is_quitting = false
+    s.must_quit = false
+    s.pending.front = true
+}
+
+/// Asks about messages being written; the main loop leaves once none are left and what was just
+/// sent is on its way.
+priv fn State.quit(mut s: State) {
+    // Asked twice, it does not wait for a slow server.
+    s.must_quit = s.is_quitting
+    s.is_quitting = true
+    for d in s.drafts { s.draft_orders.push((d.number, .Close)) }
+}
+
+/// Whether a message sent moments ago is not at the server yet, or not in Sent.
+pub fn State.is_sending(s: State) -> bool {
+    if s.is_filing { return true }
+    for q in s.queued {
+        if q.error == poscar.store.SENDING || (q.error.is_empty() && q.send_at <= s.now + 10_000) { return true }
+    }
+    false
+}
+
+priv fn State.reveal(mut s: State, message: i64) {
+    if s.wanted is .None { s.show_window() }
+    s.wanted = .None
+    let .Some(entry) = s.index.position(message) else {
+        s.wanted = .Some(message)
+        return
+    }
+    let thread = s.index.entries[entry.to_u64()].thread
+    s.menu = .None
+    // Archived elsewhere in the meantime, it is still in All Mail.
+    for kind in [poscar.store.Kind.Inbox, .Everywhere] {
+        s.show(poscar.store.Mailbox { kind })
+        for i in 0..s.threads.len() {
+            if s.threads[i].id == thread {
+                s.select(i)
+                return s.open()
+            }
+        }
+    }
 }
 
 /// Positions in `threads` of what actions apply to.

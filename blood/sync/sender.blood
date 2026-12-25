@@ -17,6 +17,8 @@ pub fn run_sender(logins: Vec<Login>, path: str, events: std.sync.Channel<Event>
             }
             if poscar.store.claim_message(db, now_ms())? is .Some(queued) {
                 deliver(db, logins, mut tokens, queued, events)?
+                // Quitting waits for this, so the copy in Sent is not cut off.
+                report(events, .OutboxChanged)
                 continue
             }
             let wait_ms = std.num.min(poscar.store.next_message_in(db, now_ms())? ?? LONGEST_WAIT_MS, LONGEST_WAIT_MS)
