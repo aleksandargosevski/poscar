@@ -83,7 +83,7 @@ priv fn reopen_message(mut s: State, id: i64, db: poscar.store.Database) -> bool
     let d = Draft.reopened(s.next_draft(), account, queued)
     open_draft(mut s, move d, db)?
     s.queued = poscar.store.queued_messages(db)?
-    poscar.net.Queues.push(poscar.sync.LOADER_QUEUE, 0)
+    poscar.net.Queues.push(poscar.sync.LOADER_QUEUE, poscar.sync.LOAD)
     true
 }
 
@@ -221,7 +221,7 @@ priv fn send_draft(mut s: State, at: u64, time: Option<i64>, is_confirmed: bool,
     s.say(if time is .Some(at_time) { "Scheduled for ${long_date(at_time, s.zone_ms)}" } else { SENDING_TOAST.clone() })
     s.can_undo_toast = true
     poscar.net.Queues.push(poscar.sync.SENDER_QUEUE, 0)
-    poscar.net.Queues.push(poscar.sync.LOADER_QUEUE, 0)
+    poscar.net.Queues.push(poscar.sync.LOADER_QUEUE, poscar.sync.LOAD)
 }
 
 pub const SENDING_TOAST: str = "Sending…"

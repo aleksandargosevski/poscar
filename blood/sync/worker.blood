@@ -63,6 +63,10 @@ pub const FIRST_ACCOUNT_QUEUE: u32 = 4
 /// The account of events that are about none.
 pub const NO_ACCOUNT: u32 = 0xffff
 
+/// Orders for the loader: read the index, or only take spent ones back.
+pub const LOAD: i64 = 0
+pub const TAKE_BACK: i64 = 1
+
 /// Orders for an account. Any other number is the row id of a message whose body is wanted.
 pub const CHECK_MAIL: i64 = -1
 pub const SEND_ACTIONS: i64 = -2
@@ -584,14 +588,17 @@ priv fn highest(uids: Vec<u32>) -> i64 {
 }
 
 /// Reads a fresh index whenever it is asked to, away from the window's thread.
-pub fn run_loader(path: str, roster: std.sync.Mutex<Roster>, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.net.Queues, std.sys.Poll, std.sys.Clock } {
+/// Reads the index again whenever the queue asks. The indexes it made come back through `spent`:
+/// memory freed by another thread is not used again by this one, so each would cost anew.
+pub fn run_loader(path: str, roster: std.sync.Mutex<Roster>, events: std.sync.Channel<Event>, spent: std.sync.Channel<poscar.store.Index>) needs { poscar.store.SQLite, poscar.net.Queues, std.sys.Poll, std.sys.Clock } {
     while true {
         let _ = poscar.net.wait_any([poscar.net.Queues.fd(LOADER_QUEUE)], std.sys.Clock.now() + 3_600_000_000_000) ?? .None
         let order: i64 = 0
         let is_asked = false
         while poscar.net.Queues.pop(LOADER_QUEUE, mut order) != 0 {
-            is_asked = true
+            is_asked = is_asked || order == LOAD
         }
+        while (move spent.try_recv()) is .Ok(_) {}
         if !is_asked { continue }
         try {
             let db = poscar.store.Database.open(path, false)?

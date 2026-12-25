@@ -104,7 +104,7 @@ test "x marks conversations, and marks survive a new index" {
     press(mut s, "xjjx")
     assert s.targets() == [0, 2]
     let newer = poscar.store.Index.sample(5)
-    s.take_index(move newer)
+    let _ = s.take_index(move newer)
     assert s.targets() == [0, 2] && s.selected == 2
     press(mut s, "x")
     assert s.targets() == [0]
@@ -197,10 +197,10 @@ test "a notification opens its conversation, even before the index has it" {
     assert !s.is_hidden && s.is_open && s.selected == 3 && s.pending.front
     s.update(.Reveal { message: 7 }, mut cmds)
     assert s.selected == 3
-    s.take_index(poscar.store.Index.sample(9))
+    let _ = s.take_index(poscar.store.Index.sample(9))
     assert s.is_open && s.selected_message() == .Some(7)
     s.close()
-    s.take_index(poscar.store.Index.sample(9))
+    let _ = s.take_index(poscar.store.Index.sample(9))
     assert !s.is_open
 }
 

@@ -77,7 +77,7 @@ priv fn draw_card(s: State, files: Files, i: u64, p: Palette, mut v: ui.View<Msg
         v.on_click(files_msg(if is_selected { .Open { row: i } } else { .Select { row: i } }))
         let icon = "doc"
         for (kind, _, name) in poscar.store.FILE_KINDS { if kind == file.kind { icon = name.clone() } }
-        if files.images.get_cloned(file.id) is .Some(image) && !image.1.is_none() {
+        if s.previews.get_cloned(file.id) is .Some(image) && !image.1.is_none() {
             v.image("preview", ui.Size { w: width, h: PREVIEW_HEIGHT }, image.1)
         } else {
             v.row("preview", ui.Box { h: .Fixed(PREVIEW_HEIGHT), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(p.canvas) }) }) { mut v => v.system_symbol("icon", icon, 40.0, 34.0, 0, .Color { color: p.muted }) }

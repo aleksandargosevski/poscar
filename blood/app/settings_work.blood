@@ -51,7 +51,7 @@ priv fn save_accounts(mut s: State, directory: str, roster: std.sync.Mutex<posca
         if before != after || is_restarted { poscar.net.Queues.push(poscar.sync.FIRST_ACCOUNT_QUEUE + slot, poscar.sync.RELOAD) }
     }
     if s.index.update_accounts(newer.accounts) { s.relist() }
-    poscar.net.Queues.push(poscar.sync.LOADER_QUEUE, 0)
+    poscar.net.Queues.push(poscar.sync.LOADER_QUEUE, poscar.sync.LOAD)
 }
 
 priv fn login_in(logins: Vec<poscar.sync.Login>, slot: u32) -> Option<poscar.sync.Login> {

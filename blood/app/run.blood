@@ -25,14 +25,16 @@ priv fn run(directory: str, logs_timing: bool, is_offline: bool) needs { poscar.
     tell_time(mut state)
     state.start_list()
     if poscar.net.Queues.start() == 0 { fail poscar.store.StorageError { message: "macOS allows no more open files" } }
-    poscar.net.Queues.push(poscar.sync.LOADER_QUEUE, 0)
+    poscar.net.Queues.push(poscar.sync.LOADER_QUEUE, poscar.sync.LOAD)
 
     let events = std.sync.Channel.unbounded<poscar.sync.Event>()
     defer std.sync.Channel.release(move events)
     let jobs = std.sync.Channel.unbounded<poscar.sync.Job>()
     defer std.sync.Channel.release(move jobs)
+    let spent = std.sync.Channel.unbounded<poscar.store.Index>()
+    defer std.sync.Channel.release(move spent)
     scope {
-        let loader = fork { poscar.sync.run_loader(path, roster, events) }
+        let loader = fork { poscar.sync.run_loader(path, roster, events, spent) }
         let sender = fork {
             if !is_offline { poscar.sync.run_sender(roster, path, events) }
         }
@@ -42,7 +44,7 @@ priv fn run(directory: str, logs_timing: bool, is_offline: bool) needs { poscar.
             std.tasks.for_n_unordered(slots, std.num.max(slots, 1)) { i => poscar.sync.run_slot(i.to_u32(), roster, path, events) }
         }
         let code: i32 = try {
-            run_window(mut state, db, directory, roster, jobs, events, logs_timing, started)?
+            run_window(mut state, db, directory, roster, jobs, events, spent, logs_timing, started)?
             0
         } catch {
             poscar.store.StorageError { message } => {
@@ -59,7 +61,7 @@ priv fn run(directory: str, logs_timing: bool, is_offline: bool) needs { poscar.
     }
 }
 
-priv fn run_window(mut state: State, db: poscar.store.Database, directory: str, roster: std.sync.Mutex<poscar.sync.Roster>, jobs: std.sync.Channel<poscar.sync.Job>, events: std.sync.Channel<poscar.sync.Event>, logs_timing: bool, started: u64) needs { poscar.store.SQLite, poscar.store.Thumbnails, poscar.mail.Charsets, poscar.net.Queues, poscar.sync.Secrets, Editors, WebViews, System, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { poscar.store.StorageError } {
+priv fn run_window(mut state: State, db: poscar.store.Database, directory: str, roster: std.sync.Mutex<poscar.sync.Roster>, jobs: std.sync.Channel<poscar.sync.Job>, events: std.sync.Channel<poscar.sync.Event>, spent: std.sync.Channel<poscar.store.Index>, logs_timing: bool, started: u64) needs { poscar.store.SQLite, poscar.store.Thumbnails, poscar.mail.Charsets, poscar.net.Queues, poscar.sync.Secrets, Editors, WebViews, System, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { poscar.store.StorageError } {
     let runner = ui.app.Runner.open<Win, Msg>()
     defer runner.close()
     let web_events = WebViews.start(if logs_timing { 1 } else { 0 })
@@ -93,7 +95,7 @@ priv fn run_window(mut state: State, db: poscar.store.Database, directory: str, 
             if !is_warming { state.pending.preload = PRELOAD_ORDER.len() }
             runner.wake_now()
         }
-        if state.pending.sync_event && take_events(mut state, events, logs_timing, started) { runner.invalidate_all() }
+        if state.pending.sync_event && take_events(mut state, events, spent, logs_timing, started) { runner.invalidate_all() }
         open_events(mut state, db)?
         if state.pending.front {
             System.front()
@@ -141,7 +143,7 @@ priv fn run_window(mut state: State, db: poscar.store.Database, directory: str, 
 }
 
 /// Takes over what the other threads have found. Returns whether the window has to be drawn again.
-priv fn take_events(mut s: State, events: std.sync.Channel<poscar.sync.Event>, logs_timing: bool, started: u64) -> bool needs { poscar.net.Queues, WebViews, std.sys.Stdio, std.sys.Clock } {
+priv fn take_events(mut s: State, events: std.sync.Channel<poscar.sync.Event>, spent: std.sync.Channel<poscar.store.Index>, logs_timing: bool, started: u64) -> bool needs { poscar.net.Queues, WebViews, std.sys.Stdio, std.sys.Clock } {
     let item: i64 = 0
     while poscar.net.Queues.pop(poscar.sync.WINDOW_QUEUE, mut item) != 0 {}
     s.pending.sync_event = false
@@ -150,7 +152,7 @@ priv fn take_events(mut s: State, events: std.sync.Channel<poscar.sync.Event>, l
         match move events.try_recv() {
             .Ok(event) => match move event {
                 // Asked for once, however many changes came in meanwhile.
-                .Changed => poscar.net.Queues.push(poscar.sync.LOADER_QUEUE, 0)
+                .Changed => poscar.net.Queues.push(poscar.sync.LOADER_QUEUE, poscar.sync.LOAD)
                 .Status { text, .. } => {
                     s.status = move text
                     is_changed = true
@@ -184,7 +186,7 @@ priv fn take_events(mut s: State, events: std.sync.Channel<poscar.sync.Event>, l
                     }
                     if is_new { s.relist_after([s.selected_message() ?? -1]) }
                     // Mail from the server is listed once the index has it.
-                    if is_new { poscar.net.Queues.push(poscar.sync.LOADER_QUEUE, 0) }
+                    if is_new { poscar.net.Queues.push(poscar.sync.LOADER_QUEUE, poscar.sync.LOAD) }
                     if !problem.is_empty() { s.complain(problem) }
                     is_changed = true
                 }
@@ -224,11 +226,13 @@ priv fn take_events(mut s: State, events: std.sync.Channel<poscar.sync.Event>, l
                 .Loaded { index, revision, roster } => {
                     if revision < s.revision || roster < s.roster {
                         // Read before the last key press; showing it would undo that for a moment.
-                        poscar.net.Queues.push(poscar.sync.LOADER_QUEUE, 0)
+                        let _ = spent.send(move index)
+                        poscar.net.Queues.push(poscar.sync.LOADER_QUEUE, poscar.sync.LOAD)
                         continue
                     }
                     let from = std.sys.Clock.now()
-                    s.take_index(move index)
+                    let _ = spent.send(s.take_index(move index))
+                    poscar.net.Queues.push(poscar.sync.LOADER_QUEUE, poscar.sync.TAKE_BACK)
                     is_changed = true
                     if logs_timing { std.sys.Stdio.eprintln("index of ${s.index.entries.len()} messages taken over in ${elapsed(from)}, ${elapsed(started)} after launch") }
                 }
@@ -583,6 +587,18 @@ priv fn order_check(s: State) needs { poscar.net.Queues } {
     for a in s.index.accounts { poscar.net.Queues.push(poscar.sync.FIRST_ACCOUNT_QUEUE + a.slot, poscar.sync.CHECK_MAIL) }
 }
 
+/// Each takes about 350 KB of memory. Making one again takes less than a frame.
+priv const MAX_PREVIEWS: u64 = 100
+
+priv fn release_previews(mut s: State, kept: Vec<i64>, mut runner: ui.app.Runner<Win, Msg>) needs { ui.WindowHost } {
+    if s.previews.len() == 0 { return }
+    let old = std.mem.replace(mut s.previews, Map.new())
+    for id in old.keys() {
+        let .Some(preview) = old.get_cloned(id) else { continue }
+        if kept.contains(id) { s.previews.insert(id, preview) } else { let _ = runner.with_window(.Main) { mut w => w.release_image(preview.1) } }
+    }
+}
+
 priv fn load_mascot(mut s: State, mut runner: ui.app.Runner<Win, Msg>) needs { poscar.store.Thumbnails, ui.WindowHost } {
     let (width, height) = ((MASCOT_WIDTH * 2.0).to_u32(), (MASCOT_HEIGHT * 2.0).to_u32())
     let size = width.to_u64() * height.to_u64() * 4
@@ -600,7 +616,7 @@ priv fn load_mascot(mut s: State, mut runner: ui.app.Runner<Win, Msg>) needs { p
 
 /// Uploads previews of the files in view, a few in each turn.
 priv fn load_previews(mut s: State, db: poscar.store.Database, mut runner: ui.app.Runner<Win, Msg>) needs { poscar.store.SQLite, poscar.store.Thumbnails, ui.WindowHost } fails { poscar.store.StorageError } {
-    let .Some(files) = s.files else { return }
+    let .Some(files) = s.files else { return release_previews(mut s, [], mut runner) }
     let width = (s.card_width() * 2.0).to_u32()
     let height = (PREVIEW_HEIGHT * 2.0).to_u32()
     let (first, end) = s.visible_files()
@@ -609,9 +625,14 @@ priv fn load_previews(mut s: State, db: poscar.store.Database, mut runner: ui.ap
     let missing: Vec<(i64, ui.ImageId)> = []
     for i in first..end {
         let file = files.list[i]
-        let old = files.images.get_cloned(file.id)
+        let old = s.previews.get_cloned(file.id)
         if !file.has_preview || (old is .Some(image) && image.0 == width) { continue }
         missing.push((file.id, if old is .Some(known) { known.1 } else { ui.ImageId.none() }))
+    }
+    if s.previews.len() > MAX_PREVIEWS {
+        let kept: Vec<i64> = []
+        for i in first..end { kept.push(files.list[i].id) }
+        release_previews(mut s, kept, mut runner)
     }
     for (id, old) in missing {
         if left == 0 { return runner.wake_now() }
@@ -622,7 +643,7 @@ priv fn load_previews(mut s: State, db: poscar.store.Database, mut runner: ui.ap
         let is_made = poscar.store.Thumbnails.pixels(poscar.store.load_preview(db, id)?, width, height, mut pixels.slice_mut(0, size)) != 0
         let image = ui.ImageId.none()
         if is_made { let _ = runner.with_window(.Main) { mut w => image = w.replace_image(old, pixels.view_range(0, size), width.to_u64(), height.to_u64()) } }
-        s.change_files { mut f => f.images.insert(id, (width, image)) }
+        s.previews.insert(id, (width, image))
         runner.invalidate_all()
     }
 }

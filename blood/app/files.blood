@@ -16,8 +16,6 @@ pub struct Files {
     pub counts: Vec<u64> = []
     pub selected: u64 = 0
     pub offset: f32 = 0.0
-    /// Previews in the window's memory, with the width they were made for.
-    pub images: Map<i64, (u32, ui.ImageId)> = Map.new()
 }
 
 @derive(Eq)

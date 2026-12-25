@@ -100,7 +100,7 @@ int32_t poscar_thumbnail_pixels(const uint8_t *jpeg, size_t len, uint32_t width,
     }
 }
 
-// Fills `out` with premultiplied RGBA pixels of a picture in the app's bundle, or anywhere when
+// Fills `out` with RGBA pixels of a picture in the app's bundle, or anywhere when
 // `name` is a full path.
 int32_t poscar_resource_pixels(const uint8_t *name, size_t name_len, uint32_t width, uint32_t height, uint8_t *out, size_t cap) {
     @autoreleasepool {
@@ -118,6 +118,11 @@ int32_t poscar_resource_pixels(const uint8_t *name, size_t name_len, uint32_t wi
             CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
             CGContextDrawImage(context, CGRectMake(0, 0, width, height), image);
             CGContextRelease(context);
+            // Quartz draws colours already multiplied by their alpha; the UI wants them plain.
+            for (size_t i = 0; i < (size_t)width * height * 4; i += 4) {
+                uint32_t alpha = out[i + 3];
+                for (int c = 0; alpha > 0 && c < 3; c++) out[i + c] = MIN(out[i + c] * 255 / alpha, 255);
+            }
         }
         CGImageRelease(image);
         return context != NULL;

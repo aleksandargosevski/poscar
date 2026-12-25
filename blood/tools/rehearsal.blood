@@ -2,7 +2,7 @@
 /// `blood build poscar.rehearsal.main -o FILE && FILE DIRECTORY STEP...`.
 ///
 /// A step is `~500` to wait that many milliseconds, `=text` to type into the menu, `enter`,
-/// `add PORT`, `password`, `check` to check mail, `edit` and `remove` to set accounts up, `accounts` to print them,
+/// `add PORT`, `password`, `check` to check mail, `reload` to read the index again as after new mail, `edit` and `remove` to set accounts up, `accounts` to print them,
 /// `/WORDS` to search and ask the servers, `list` to print what is listed, `news` to print new mail that was announced, `page` to print which texts the open conversation misses,
 /// `read COUNT` to read on through that many conversations and time each, `star COUNT` to press `s`
 /// that many times while the account works and time each, or else keys to press.
@@ -24,15 +24,17 @@ pub fn rehearse(directory: str, steps: Vec<str>) needs { poscar.store.SQLite, po
     defer std.sync.Channel.release(move events)
     let jobs = std.sync.Channel.unbounded<poscar.sync.Job>()
     defer std.sync.Channel.release(move jobs)
+    let spent = std.sync.Channel.unbounded<poscar.store.Index>()
+    defer std.sync.Channel.release(move spent)
     scope {
-        let loader = fork { poscar.sync.run_loader(path, roster, events) }
+        let loader = fork { poscar.sync.run_loader(path, roster, events, spent) }
         let setup = fork { poscar.sync.run_setup(jobs, path, events) }
         let workers = fork {
             std.tasks.for_n_unordered(8, 8) { i => poscar.sync.run_slot(i.to_u32(), roster, path, events) }
         }
         let code: i32 = try {
             for step in steps {
-                take_step(mut state, step, db, roster, events)?
+                take_step(mut state, step, db, roster, events, spent)?
                 run_settings_orders(mut state, directory, roster, jobs)?
             }
             0
@@ -50,13 +52,13 @@ pub fn rehearse(directory: str, steps: Vec<str>) needs { poscar.store.SQLite, po
     }
 }
 
-priv fn take_step(mut s: State, step: str, db: poscar.store.Database, roster: std.sync.Mutex<poscar.sync.Roster>, events: std.sync.Channel<poscar.sync.Event>) needs { poscar.store.SQLite, poscar.store.Thumbnails, poscar.mail.Charsets, poscar.net.Queues, WebViews, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { poscar.store.StorageError, std.sys.IoError } {
+priv fn take_step(mut s: State, step: str, db: poscar.store.Database, roster: std.sync.Mutex<poscar.sync.Roster>, events: std.sync.Channel<poscar.sync.Event>, spent: std.sync.Channel<poscar.store.Index>) needs { poscar.store.SQLite, poscar.store.Thumbnails, poscar.mail.Charsets, poscar.net.Queues, WebViews, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { poscar.store.StorageError, std.sys.IoError } {
     let cmds = ui.Cmds.new<Msg>()
     if step.starts_with("~") {
         let until = std.sys.Clock.now() + (std.num.parse_u64(step[1..]) ?? 0) * 1_000_000
         while std.sys.Clock.now() < until {
             let _ = poscar.net.wait_any([poscar.net.Queues.fd(poscar.sync.WINDOW_QUEUE)], until) ?? .None
-            let _ = take_events(mut s, events, false, 0)
+            let _ = take_events(mut s, events, spent, false, 0)
         }
     } else if step == "list" {
         let subjects: Vec<str> = []
@@ -74,6 +76,9 @@ priv fn take_step(mut s: State, step: str, db: poscar.store.Database, roster: st
         s.update(.Settings { msg: .Continue }, mut cmds)
     } else if step == "password" {
         s.take_password("test")
+    } else if step == "reload" {
+        poscar.net.Queues.push(poscar.sync.LOADER_QUEUE, poscar.sync.LOAD)
+        take_step(mut s, "~250", db, roster, events, spent)?
     } else if step == "check" {
         s.update(.Do { command: .Refresh }, mut cmds)
         let _ = work(mut s, db, roster, false)?
@@ -119,7 +124,7 @@ priv fn take_step(mut s: State, step: str, db: poscar.store.Database, roster: st
     } else if step.starts_with("star ") {
         let slowest: Vec<(u64, str)> = []
         for i in 0..std.num.parse_u64(step[5..]) ?? 0 {
-            take_step(mut s, "~15", db, roster, events)?
+            take_step(mut s, "~15", db, roster, events, spent)?
             s.update(.Do { command: .ToggleStar }, mut cmds)
             let from = std.sys.Clock.now()
             let _ = work(mut s, db, roster, false)?

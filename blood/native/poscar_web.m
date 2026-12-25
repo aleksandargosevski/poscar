@@ -9,7 +9,8 @@
 #import <unistd.h>
 #import "poscar_keys.h"
 
-enum { VIEW_COUNT = 4 };
+// The open conversation and its neighbours. Each view has a process of about 30 MB.
+enum { VIEW_COUNT = 3 };
 
 static NSString *const RESIZE_SCRIPT =
     @"(function(){document.querySelectorAll('iframe.body').forEach(function(f){try{var d=f.contentDocument;"

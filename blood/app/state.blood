@@ -162,6 +162,8 @@ pub struct State {
     pub shows_queue: bool = false
     /// The attachment library, when that is shown instead of the list.
     pub files: Option<Files> = .None
+    /// Previews on the graphics card by file, with the width they were made for.
+    pub previews: Map<i64, (u32, ui.ImageId)> = Map.new()
     pub window_width: f32 = 1240.0
     pub queue_row: u64 = 0
     priv last_draft: u32 = 0
@@ -295,8 +297,9 @@ priv const READ_DELAY_MS: i64 = 400
 /// Relative to the selection: itself, then where `j` and `k` lead.
 pub const PRELOAD_ORDER: [i64; 3] = [0, 1, -1]
 
-/// Takes over an index read later, in which threads and folders have other numbers.
-pub fn State.take_index(mut s: State, move index: poscar.store.Index) {
+/// Takes over an index read later, in which threads and folders have other numbers, and returns the
+/// one it replaces.
+pub fn State.take_index(mut s: State, move index: poscar.store.Index) -> poscar.store.Index {
     let selected = s.selected_message()
     let missing = if s.is_open { s.missing(s.selected).len() } else { 0 }
     let marked: Vec<i64> = []
@@ -312,7 +315,7 @@ pub fn State.take_index(mut s: State, move index: poscar.store.Index) {
             }
         }
     }
-    s.index = move index
+    let old = std.mem.replace(mut s.index, move index)
     s.checked = Set.new()
     for id in marked {
         if s.index.position(id) is .Some(entry) { let _ = s.checked.insert(s.index.entries[entry.to_u64()].thread) }
@@ -321,6 +324,7 @@ pub fn State.take_index(mut s: State, move index: poscar.store.Index) {
     if s.wanted is .Some(message) { s.reveal(message) }
     // The text the reader waits for is here.
     if s.is_open && s.selected_message() == selected && s.missing(s.selected).len() < missing { s.pending.open = true }
+    old
 }
 
 pub fn State.show_window(mut s: State) {

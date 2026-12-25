@@ -85,11 +85,11 @@ test "an index read later moves the mailbox and drafts to the accounts' new plac
     s.mailbox = poscar.store.Mailbox { account: .Some(1), kind: .Sent }
     s.drafts.push(Draft.new(1, 1, s.index.accounts[1]))
     s.stored.swap(0, 1)
-    s.take_index(poscar.store.Index.of(s.new_roster().accounts))
+    let _ = s.take_index(poscar.store.Index.of(s.new_roster().accounts))
     assert s.mailbox == poscar.store.Mailbox { account: .Some(0), kind: .Sent } && s.drafts[0].account == 0
     s.stored = [s.stored[1].clone()]
     s.drafts = []
-    s.take_index(poscar.store.Index.of(s.new_roster().accounts))
+    let _ = s.take_index(poscar.store.Index.of(s.new_roster().accounts))
     assert s.mailbox.account is .None
 }
 
