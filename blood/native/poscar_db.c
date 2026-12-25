@@ -3,6 +3,16 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+// The window writes on every key press. SQLite's own waiting grows to 100 ms a time, which is felt;
+// writes here are short, so it looks again after half a millisecond, for ten seconds at most.
+static int wait_a_moment(void *unused, int tries) {
+    (void)unused;
+    if (tries > 20000) return 0;
+    usleep(500);
+    return 1;
+}
 
 int32_t poscar_db_open(const uint8_t *path, size_t path_len, int32_t read_only, uint64_t *out) {
     *out = 0;
@@ -16,7 +26,7 @@ int32_t poscar_db_open(const uint8_t *path, size_t path_len, int32_t read_only, 
         sqlite3_close_v2(db);
         return code;
     }
-    sqlite3_busy_timeout(db, 5000);
+    sqlite3_busy_handler(db, wait_a_moment, NULL);
     sqlite3_exec(db, "PRAGMA foreign_keys = ON", NULL, NULL, NULL);
     *out = (uint64_t)(uintptr_t)db;
     return SQLITE_OK;

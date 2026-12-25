@@ -165,14 +165,25 @@ pub fn missing_bodies(db: poscar.store.Database, owner: Owner, since: i64, limit
 priv const PREFETCH_MAX_BYTES: i64 = 10_000_000
 priv const SEARCHED_BYTES: u64 = 20_000
 
-pub fn store_body(db: poscar.store.Database, id: i64, raw: Vec<u8>) needs { poscar.store.SQLite, poscar.mail.Charsets } fails { poscar.store.StorageError } {
+/// What is kept about a body besides the body.
+pub struct Digest { priv snippet: str, priv searched: str, priv has_attachments: bool }
+
+/// Reading a big message takes a while, so this is done before the database is locked.
+pub fn digest(raw: Vec<u8>) -> Digest needs { poscar.mail.Charsets } {
     let message = poscar.mail.Message.parse(raw)
     let text = message.plain_text()
-    let searched = text[0..text.floor_char_boundary(std.num.min(text.len(), SEARCHED_BYTES))].clone()
+    Digest {
+        snippet: poscar.mail.snippet(text)
+        searched: text[0..text.floor_char_boundary(std.num.min(text.len(), SEARCHED_BYTES))].clone()
+        has_attachments: message.visible_count() > 0
+    }
+}
+
+pub fn store_body(db: poscar.store.Database, id: i64, raw: Vec<u8>, digest: Digest) needs { poscar.store.SQLite } fails { poscar.store.StorageError } {
     let _ = db.execute("INSERT OR REPLACE INTO body (messageRowId, raw) VALUES (?, ?)", [.Int(id), .Blob(raw.clone())])?
     // `attachmentsIndexed` stays 0: the attachment library indexes the message later.
-    let _ = db.execute("UPDATE message SET hasBody = 1, snippet = ?, hasAttachments = ? WHERE id = ?", [.Text(poscar.mail.snippet(text)), poscar.store.Value.bool(message.visible_count() > 0), .Int(id)])?
-    let _ = db.execute("UPDATE message_fts SET body = ? WHERE rowid = ?", [.Text(searched), .Int(id)])?
+    let _ = db.execute("UPDATE message SET hasBody = 1, snippet = ?, hasAttachments = ? WHERE id = ?", [.Text(digest.snippet.clone()), poscar.store.Value.bool(digest.has_attachments), .Int(id)])?
+    let _ = db.execute("UPDATE message_fts SET body = ? WHERE rowid = ?", [.Text(digest.searched.clone()), .Int(id)])?
 }
 
 /// Threads mail by the first Message-ID of the conversation.

@@ -274,13 +274,29 @@ priv fn Worker.check_folder(mut w: Worker, mut client: poscar.imap.Client, befor
     let is_same = state.max_uid == before.max_uid && state.mod_seq == before.mod_seq
     if is_same && flags.is_empty() && server is .None { return }
     let now = now_ms()
+    // The state is saved last, so whatever is cut off is done again.
+    insert_messages(db, owner, state.path, fresh, now)?
+    for from in 0..(flags.len() + WRITE_CHUNK - 1) / WRITE_CHUNK {
+        db.write { =>
+            let protected = poscar.store.protected_messages(db, owner.id)?
+            for i in from * WRITE_CHUNK..std.num.min((from + 1) * WRITE_CHUNK, flags.len()) { store_flags(db, owner, state.path, flags[i], protected)? }
+        }?
+    }
     db.write { =>
-        for f in fresh { let _ = insert_message(db, owner, state.path, f, now)? }
-        let protected = poscar.store.protected_messages(db, owner.id)?
-        for f in flags { store_flags(db, owner, state.path, f, protected)? }
         if server is .Some(uids) { delete_missing(db, owner, state.path, uids)? }
         if !is_same { save_state(db, owner, state)? }
     }?
+}
+
+/// The window waits for the database while this thread writes, so no write is long.
+priv const WRITE_CHUNK: u64 = 50
+
+priv fn insert_messages(db: poscar.store.Database, owner: Owner, path: str, messages: Vec<poscar.imap.Fetched>, now: i64) needs { poscar.store.SQLite, poscar.mail.Charsets } fails { poscar.store.StorageError } {
+    for from in 0..(messages.len() + WRITE_CHUNK - 1) / WRITE_CHUNK {
+        db.write { =>
+            for i in from * WRITE_CHUNK..std.num.min((from + 1) * WRITE_CHUNK, messages.len()) { let _ = insert_message(db, owner, path, messages[i], now)? }
+        }?
+    }
 }
 
 /// Downloads the headers of the next chunk of older mail, newest first. Returns whether there was one.
@@ -301,10 +317,8 @@ priv fn Worker.backfill_step(mut w: Worker, mut client: poscar.imap.Client, even
         state.is_complete = left.is_empty()
         state.cursor = if left.is_empty() { 0 } else { left[left.len() - 1].to_i64() + 1 }
         let now = now_ms()
-        db.write { =>
-            for f in fetched { let _ = insert_message(db, owner, state.path, f, now)? }
-            save_state(db, owner, state)?
-        }?
+        insert_messages(db, owner, state.path, fetched, now)?
+        db.write { => save_state(db, owner, state)? }?
         report(events, .Changed)
         if !left.is_empty() { report(events, .Status { account: w.number, text: "${w.login.name}: ${left.len()} older messages to go" }) }
         w.backfill.insert(state.path.clone(), left)
@@ -322,16 +336,15 @@ priv fn Worker.download(mut w: Worker, mut client: poscar.imap.Client, messages:
     let fetched = client.fetch(poscar.imap.uid_set(uids), "UID BODY.PEEK[]", 0)?
     let db = w.db
     let found: Set<i64> = Set.new()
-    db.write { =>
-        for m in messages {
-            for f in fetched {
-                if f.uid == m.uid && f.body is .Some(raw) {
-                    store_body(db, m.id, raw)?
-                    let _ = found.insert(m.id)
-                }
+    for m in messages {
+        for f in fetched {
+            if f.uid == m.uid && f.body is .Some(raw) {
+                let digest = digest(raw)
+                db.write { => store_body(db, m.id, raw, digest)? }?
+                let _ = found.insert(m.id)
             }
         }
-    }?
+    }
     for m in messages {
         if !found.contains(m.id) { let _ = w.skipped.insert(m.id) }
     }
