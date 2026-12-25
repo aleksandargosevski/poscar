@@ -2,29 +2,39 @@
 /// `blood build poscar.rehearsal.main -o FILE && FILE DIRECTORY STEP...`.
 ///
 /// A step is `~500` to wait that many milliseconds, `=text` to type into the menu, `enter`,
+/// `add PORT`, `password`, `edit` and `remove` to set accounts up, `accounts` to print them,
 /// `list` to print what is listed, `news` to print new mail that was announced, `page` to print which texts the open conversation misses,
 /// `read COUNT` to read on through that many conversations and time each, `star COUNT` to press `s`
 /// that many times while the account works and time each, or else keys to press.
 namespace poscar
 
-pub fn rehearse(directory: str, steps: Vec<str>) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, poscar.sync.Secrets, WebViews, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { poscar.store.StorageError, std.sys.IoError, std.Malformed, std.json.Bad } {
-    let (accounts, logins) = load_accounts(std.path.join(directory, "accounts.json"))?
+pub fn rehearse(directory: str, steps: Vec<str>) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, poscar.sync.Secrets, poscar.smtp.Streams, Editors, System, WebViews, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { poscar.store.StorageError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let state = State { index: poscar.store.Index.of([]), stored: read_accounts(directory)? }
+    let roster = std.sync.Mutex.new(state.new_roster())
+    defer { let _ = (move roster).into_inner() }
     let path = std.path.join(directory, "mail.sqlite")
     let db = poscar.store.open_mail(path)?
     defer db.close()
     let _ = db.execute("PRAGMA wal_autocheckpoint = 0", [])?
-    let state = State { index: poscar.store.Index.load(db, accounts.clone(), .None)? }
+    let accounts = roster.with { mut r => r.accounts.clone() }
+    state.index = poscar.store.Index.load(db, accounts, .None)?
     state.start_list()
     let _ = poscar.net.Queues.start()
     let events = std.sync.Channel.unbounded<poscar.sync.Event>()
     defer std.sync.Channel.release(move events)
+    let jobs = std.sync.Channel.unbounded<poscar.sync.Job>()
+    defer std.sync.Channel.release(move jobs)
     scope {
-        let loader = fork { poscar.sync.run_loader(path, accounts, events) }
+        let loader = fork { poscar.sync.run_loader(path, roster, events) }
+        let setup = fork { poscar.sync.run_setup(jobs, events) }
         let workers = fork {
-            std.tasks.for_n_unordered(logins.len(), logins.len()) { i => poscar.sync.run_account(i.to_u32(), logins[i], path, events) }
+            std.tasks.for_n_unordered(8, 8) { i => poscar.sync.run_slot(i.to_u32(), roster, path, events) }
         }
         let code: i32 = try {
-            for step in steps { take_step(mut state, step, db, events)? }
+            for step in steps {
+                take_step(mut state, step, db, events)?
+                run_settings_orders(mut state, directory, roster, jobs)?
+            }
             0
         } catch {
             poscar.store.StorageError { message } => {
@@ -35,6 +45,7 @@ pub fn rehearse(directory: str, steps: Vec<str>) needs { poscar.store.SQLite, po
         }
         poscar.sync.Secrets.quit(code)
         std.tasks.Task.cancel(move workers)
+        std.tasks.Task.cancel(move setup)
         std.tasks.Task.cancel(move loader)
     }
 }
@@ -51,6 +62,31 @@ priv fn take_step(mut s: State, step: str, db: poscar.store.Database, events: st
         let subjects: Vec<str> = []
         for thread in s.threads { subjects.push(s.index.entries[thread.latest.to_u64()].subject.clone()) }
         std.sys.Stdio.write_out("${s.threads.len()} [${s.toast}] ${std.text.join(subjects, ", ")}\n")?
+    } else if step.starts_with("add ") {
+        // The test server at this port, as someone would type it in.
+        let port = step[4..].clone()
+        s.update(.Settings { msg: .Open }, mut cmds)
+        s.update(.Settings { msg: .Go { page: .Add } }, mut cmds)
+        s.update(.Settings { msg: .Provider { index: OTHER_PROVIDER } }, mut cmds)
+        for (field, text) in [(FormField.Email, "me$port@example.com"), (FormField.ImapHost, poscar.sync.TEST_HOST.clone()), (FormField.SmtpHost, poscar.sync.TEST_HOST.clone()), (FormField.ImapPort, port.clone()), (FormField.SmtpPort, "${(std.num.parse_u64(port) ?? 0) + 1}")] {
+            s.update(.Settings { msg: .Fill { field, text: text.clone() } }, mut cmds)
+        }
+        s.update(.Settings { msg: .Continue }, mut cmds)
+    } else if step == "password" {
+        s.take_password("test")
+    } else if step == "edit" {
+        s.update(.Settings { msg: .Open }, mut cmds)
+    } else if step == "remove" {
+        s.remove_account()
+    } else if step == "accounts" {
+        let emails: Vec<str> = []
+        for a in s.index.accounts { emails.push("${a.email}@${a.slot}") }
+        let notes: Vec<str> = []
+        if s.settings is .Some(settings) {
+            if !settings.error.is_empty() { notes.push(settings.error.clone()) }
+            for item in settings.steps { notes.push("${item.title}: ${item.detail}") }
+        }
+        std.sys.Stdio.write_out("[${std.text.join(emails, " ")}] ${std.text.join(notes, "; ")}\n")?
     } else if step == "news" {
         for news in std.mem.take(mut s.news) { std.sys.Stdio.write_out("${news.from} | ${news.subject} | ${news.snippet}\n")? }
     } else if step == "page" {
@@ -97,7 +133,7 @@ namespace poscar.rehearsal
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Random } {
     let args = std.os.args()
-    provide { poscar.store.SQLite, poscar.net.Sockets, poscar.net.Queues, poscar.sync.Secrets, poscar.mail.Charsets, poscar.WebViews, std.tasks.PoolTasks } {
+    provide { poscar.store.SQLite, poscar.net.Sockets, poscar.net.Queues, poscar.sync.Secrets, poscar.mail.Charsets, poscar.smtp.Streams, poscar.Editors, poscar.System, poscar.WebViews, std.tasks.PoolTasks } {
         try {
             poscar.rehearse(args[0], args.slice(1, args.len()))?
             0

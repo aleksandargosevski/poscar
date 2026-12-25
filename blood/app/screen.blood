@@ -22,6 +22,8 @@ pub fn Palette.of(is_dark: bool) -> Palette {
 
 pub fn search_field_id() -> ui.Id { ui.key("root").child("window").child("main").child("top").child("search") }
 
+pub const SETTINGS_TITLE: str = "Settings"
+
 pub fn toast_id() -> ui.Id { ui.key("root").child("toast-line").child("toast") }
 
 pub fn declare_windows(s: State, mut shell: ui.app.Shell<Win, Msg>, web_events: i32, sync_events: i32) {
@@ -41,6 +43,13 @@ pub fn declare_windows(s: State, mut shell: ui.app.Shell<Win, Msg>, web_events: 
     // Keeps "3m ago" right.
     shell.every("tick", std.time.seconds(30), .Tick)
     if !s.toast.is_empty() { shell.every("toast ${s.toast_number}", std.time.seconds(5), .ToastDone(s.toast_number)) }
+    if s.settings is .Some(_) {
+        shell.window_with(Win.Settings, SETTINGS_TITLE, ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(800.0, 680.0), min: .Some(ui.app.Size.new(720.0, 640.0)), close: .Ask }
+            theme: if s.is_dark { .Dark } else { .Light }
+        })
+        shell.on_close(.Settings { msg: .Close })
+    }
     for d in s.drafts {
         shell.window_with(Win.Draft(d.number), d.window_title(), ui.app.WindowSpec {
             kind: .Standard { initial_size: ui.app.Size.new(720.0, 600.0), min: .Some(ui.app.Size.new(520.0, 380.0)), close: .Ask }
@@ -54,6 +63,7 @@ pub fn draw(window: Win, s: State, mut v: ui.View<Msg>) {
     match window {
         .Main => draw_mail(s, mut v)
         .Draft { number } => draw_draft(s, number, mut v)
+        .Settings => draw_settings(s, mut v)
     }
 }
 
@@ -86,6 +96,7 @@ priv fn bind_keys(s: State, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, .OpenMenu { mode: .Actions })
     v.key(ui.KeyIn.Char { ch: 'p' }, ui.Mods { cmd: true }, .OpenMenu { mode: .Commands })
     v.key(ui.KeyIn.Char { ch: 'w' }, ui.Mods { cmd: true }, .Hide)
+    v.key(ui.KeyIn.Char { ch: ',' }, ui.Mods { cmd: true }, .Settings { msg: .Open })
     v.key(ui.KeyIn.Escape, ui.Mods {}, .Escape)
     v.key(ui.KeyIn.Enter, ui.Mods {}, .Enter)
     v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, .Key('/'))
@@ -131,6 +142,7 @@ priv fn draw_scope(s: State, p: Palette, mut v: ui.View<Msg>, number: u64, title
         v.on_click(.ShowAccount(account))
         v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { bg: .Some(color), corners: .Circle }) })
         one_line(mut v, "title", title, .Fill, text_style(p.ink, 13.0, if is_focused { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }))
+        if account is .Some(i) && !s.problem_of(s.index.accounts[i.to_u64()].id).is_empty() { draw_warning(mut v) }
         draw_badge(p, mut v, s.unread[number])
         v.text("hint", hint, v.style(text_style(p.muted, 11.0, ui.FACE_REGULAR)))
     }
@@ -165,7 +177,7 @@ priv const MAILBOXES: [(poscar.store.Kind, str, str, str); 7] = [
     (.Trash, "Trash", "trash", "g #")
 ]
 
-priv fn side_row(p: Palette, mut v: ui.View<Msg>, is_selected: bool) -> ui.Box {
+pub fn side_row(p: Palette, mut v: ui.View<Msg>, is_selected: bool) -> ui.Box {
     let base = ui.Style { radius: 7.0, hover_bg: .Some(p.ink.with_alpha(0.04)) }
     let style = v.style(if is_selected { base.with_bg(p.ink.with_alpha(0.08)) } else { base })
     ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style }

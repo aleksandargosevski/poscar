@@ -142,6 +142,10 @@ void poscar_compose_detach(uint32_t number) {
     [drafts removeObjectForKey:@(number)];
 }
 
+void poscar_compose_set_text(uint32_t number, const uint8_t *text, size_t len) {
+    drafts[@(number)].text.string = [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding] ?: @"";
+}
+
 // Window points from the top left, as the UI lays them out.
 void poscar_compose_place(uint32_t number, float x, float y, float w, float h, int32_t shows_preview) {
     PoscarDraft *draft = drafts[@(number)];

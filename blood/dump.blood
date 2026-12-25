@@ -57,7 +57,8 @@ priv fn join(items: Vec<str>) -> str { std.text.join(items, " ") }
 priv fn dump_lists(directory: str) needs { poscar.store.SQLite, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { poscar.store.StorageError, std.sys.IoError, std.Malformed, std.json.Bad } {
     let db = poscar.store.Database.open(std.path.join(directory, "mail.sqlite"), true)?
     defer db.close()
-    let (accounts, _) = load_accounts(std.path.join(directory, "accounts.json"))?
+    let accounts: Vec<poscar.store.Account> = []
+    for a in read_accounts(directory)? { accounts.push(a.account(0)) }
     let index = poscar.store.Index.load(db, accounts, .None)?
     let out = std.bytes.Bytes.new()
     for scope in 0..index.accounts.len() + 1 {

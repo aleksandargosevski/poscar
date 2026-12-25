@@ -13,6 +13,7 @@ pub shareable extern service Streams {
 @derive(Copy, Eq)
 pub enum Security { Tls, StartTls, None }
 
+@derive(Eq)
 pub struct Server { pub host: str, pub port: u16, pub security: Security, pub username: str }
 
 /// Why the message was not sent, for the user.
@@ -32,19 +33,10 @@ pub fn send(server: Server, credential: poscar.imap.Credential, from: str, recip
             if c <= 32 || c == '<' || c == '>' || c == 127 { fail NotSent { message: "${address.email.trim()} is not a valid address" } }
         }
     }
-    let s = Session { handle: Streams.open(server.host, server.port, if server.security == .Tls { 1 } else { 0 }), host: server.host.clone(), pending: std.bytes.Bytes.new() }
+    let s = Session.open(server)
     let handle = s.handle
     defer Streams.close(handle)
-    let _ = s.answer(220)?
-    let offers = s.command("EHLO poscar.local", 250)?
-    if server.security == .StartTls {
-        let _ = s.command("STARTTLS", 220)?
-        // Anything received before the encryption could have been slipped in by someone else.
-        s.pending.clear()
-        Streams.start_tls(handle)
-        offers = s.command("EHLO poscar.local", 250)?
-    }
-    s.login(server.username, credential, std.text.ascii_upper_str(offers))?
+    s.greet(server, credential)?
     let _ = s.command("MAIL FROM:<$from>", 250)?
     for address in recipients { let _ = s.command("RCPT TO:<${address.email}>", 250)? }
     let _ = s.command("DATA", 354)?
@@ -52,6 +44,32 @@ pub fn send(server: Server, credential: poscar.imap.Credential, from: str, recip
     let _ = s.answer(250)?
     // It is sent; how the goodbye goes changes nothing.
     let _: Option<str> = try s.command("QUIT", 221)
+}
+
+/// Logs in and leaves, to find out whether sending would work.
+pub fn verify(server: Server, credential: poscar.imap.Credential) needs { Streams } fails { NotSent } {
+    let s = Session.open(server)
+    let handle = s.handle
+    defer Streams.close(handle)
+    s.greet(server, credential)?
+    let _: Option<str> = try s.command("QUIT", 221)
+}
+
+priv fn Session.open(server: Server) -> Session needs { Streams } {
+    Session { handle: Streams.open(server.host, server.port, if server.security == .Tls { 1 } else { 0 }), host: server.host.clone(), pending: std.bytes.Bytes.new() }
+}
+
+priv fn Session.greet(mut s: Session, server: Server, credential: poscar.imap.Credential) needs { Streams } fails { NotSent } {
+    let _ = s.answer(220)?
+    let offers = s.command("EHLO poscar.local", 250)?
+    if server.security == .StartTls {
+        let _ = s.command("STARTTLS", 220)?
+        // Anything received before the encryption could have been slipped in by someone else.
+        s.pending.clear()
+        Streams.start_tls(s.handle)
+        offers = s.command("EHLO poscar.local", 250)?
+    }
+    s.login(server.username, credential, std.text.ascii_upper_str(offers))?
 }
 
 /// The message as DATA wants it: leading dots doubled, and a line with a dot at the end.

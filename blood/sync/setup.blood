@@ -1,0 +1,113 @@
+/// Tries out and saves sign-ins on a thread of its own; servers and the browser take their time.
+namespace poscar.sync
+
+pub enum Job {
+    /// Logs in to both servers. A new password is saved when both take it.
+    Check { login: Login, password: Option<str> }
+    /// Signs in with Google in the browser and saves that for `id`. `email` is empty for a new
+    /// account, otherwise it has to be the one that signs in.
+    Google { id: str, email: str, taken: Vec<str> }
+    Forget { id: str }
+}
+
+pub struct Step { pub title: str, pub detail: str, pub is_ok: bool }
+
+pub enum Outcome {
+    Checked { id: str, steps: Vec<Step>, is_new_password: bool }
+    SignedIn { id: str, email: str, name: str }
+    Failed { id: str, reason: str }
+}
+
+@derive(std.Json)
+priv struct SignIn { email: str, name: str, refresh: str, access: str }
+
+pub fn run_setup(jobs: std.sync.Channel<Job>, events: std.sync.Channel<Event>) needs { poscar.net.Sockets, poscar.net.Queues, poscar.smtp.Streams, Secrets, std.sys.Poll, std.sys.Clock } {
+    while true {
+        wait_for_orders(SETUP_QUEUE, 3_600_000)
+        let order: i64 = 0
+        while poscar.net.Queues.pop(SETUP_QUEUE, mut order) != 0 {}
+        while (move jobs.try_recv()) is .Ok(job) {
+            match job {
+                .Check { login, password } => {
+                    let steps = check(login, password)
+                    report(events, .Setup { outcome: .Checked { id: login.owner.id.clone(), steps, is_new_password: password is .Some(_) } })
+                }
+                .Google { id, email, taken } => report(events, .Setup { outcome: sign_in(id, email, taken) })
+                .Forget { id } => Secrets.forget(id)
+            }
+        }
+    }
+}
+
+pub fn all_ok(steps: Vec<Step>) -> bool {
+    for step in steps {
+        if !step.is_ok { return false }
+    }
+    !steps.is_empty()
+}
+
+priv fn check(login: Login, password: Option<str>) -> Vec<Step> needs { poscar.net.Sockets, poscar.smtp.Streams, Secrets, std.sys.Poll, std.sys.Clock } {
+    let steps: Vec<Step> = []
+    let credential: poscar.imap.Credential = if password is .Some(typed) { .Password(typed.clone()) } else {
+        let token = Token {}
+        try { credential_for(login, mut token)? } catch {
+            poscar.net.ConnectionError { message } | poscar.imap.LoginFailed { message } => {
+                steps.push(Step { title: if login.uses_google { "Google sign-in" } else { "Saved password" }, detail: message, is_ok: false })
+                return steps
+            }
+        }
+    }
+    steps.push(step("Incoming mail (IMAP)", login.host, imap_problem(login, credential)))
+    let problem = try {
+        poscar.smtp.verify(login.smtp, credential)?
+        ""
+    } catch { poscar.smtp.NotSent { message } => message }
+    steps.push(step("Outgoing mail (SMTP)", login.smtp.host, problem))
+    // The test server takes any password, which has no place in the keychain.
+    if password is .Some(typed) && login.host != TEST_HOST && all_ok(steps) {
+        let saved = save(login.owner.id, typed)
+        if !saved.is_empty() { steps.push(Step { title: "Keychain", detail: saved, is_ok: false }) }
+    }
+    steps
+}
+
+priv fn step(title: str, host: str, problem: str) -> Step {
+    Step { title: title.clone(), detail: if problem.is_empty() { "$host works" } else { problem.clone() }, is_ok: problem.is_empty() }
+}
+
+/// Empty when the login works.
+priv fn imap_problem(login: Login, credential: poscar.imap.Credential) -> str needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } {
+    try {
+        connect(login, credential)?.close()
+        ""
+    } catch {
+        poscar.net.ConnectionError { message } => message
+        poscar.imap.LoginFailed { message } => message
+        poscar.imap.Refused { message } => message
+        poscar.imap.ProtocolError { message } => message
+    }
+}
+
+priv fn sign_in(id: str, email: str, taken: Vec<str>) -> Outcome needs { poscar.net.Sockets, Secrets, std.sys.Poll, std.sys.Clock } {
+    let buffer = std.bytes.Bytes.zeroed(16_384)
+    let len: u64 = 0
+    let is_done = Secrets.google_sign_in(email, mut buffer.slice_mut(0, 16_384), mut len) != 0
+    let answer = std.text.from_utf8_lossy(buffer.view_range(0, len))
+    if !is_done { return .Failed { id: id.clone(), reason: answer } }
+    let who = try { std.json.decode<SignIn>(answer)? } catch { std.json.Bad => return .Failed { id: id.clone(), reason: "Google's answer could not be read" } }
+    if !email.is_empty() && !who.email.eq_ignore_ascii_case(email) { return .Failed { id: id.clone(), reason: "You signed in as ${who.email}, but this account is $email" } }
+    for other in taken {
+        if who.email.eq_ignore_ascii_case(other) { return .Failed { id: id.clone(), reason: "${who.email} is already added" } }
+    }
+    let problem = save(id, who.refresh)
+    if !problem.is_empty() { return .Failed { id: id.clone(), reason: problem } }
+    .SignedIn { id: id.clone(), email: who.email.clone(), name: who.name.clone() }
+}
+
+/// Empty when it was saved.
+priv fn save(id: str, secret: str) -> str needs { Secrets } {
+    let buffer = std.bytes.Bytes.zeroed(1024)
+    let len: u64 = 0
+    if Secrets.save(id, secret, mut buffer.slice_mut(0, 1024), mut len) != 0 { return "" }
+    "Could not save to the keychain: ${std.text.from_utf8_lossy(buffer.view_range(0, len))}"
+}

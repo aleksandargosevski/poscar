@@ -1,0 +1,94 @@
+namespace poscar
+
+priv const SAVED: str = "[{\"authMethod\":\"googleOAuth\",\"colorIndex\":3,\"email\":\"a@x.rs\",\"id\":\"A\",\"imap\":{\"host\":\"imap.gmail.com\",\"port\":993,\"security\":\"tls\"},\"kind\":\"gmail\",\"name\":\"Aca\",\"notificationsEnabled\":false,\"signature\":\"**Aca**\",\"signatureFormat\":\"markdown\",\"smtp\":{\"host\":\"smtp.gmail.com\",\"port\":465,\"security\":\"tls\"},\"username\":\"a@x.rs\"},{\"colorIndex\":0,\"customColor\":\"#102030\",\"email\":\"b@x.rs\",\"hiddenFromUnified\":true,\"id\":\"B\",\"imap\":{\"host\":\"mail.x.rs\",\"port\":993,\"security\":\"tls\"},\"kind\":\"imap\",\"name\":\"B\",\"notificationsEnabled\":true,\"signature\":\"\",\"smtp\":{\"host\":\"mail.x.rs\",\"port\":587,\"security\":\"startTLS\"},\"username\":\"b\"}]"
+
+priv fn open() -> State {
+    let s = State { index: poscar.store.Index.of([]), stored: std.json.decode<Vec<StoredAccount>>(SAVED) ?? [] }
+    s.index = poscar.store.Index.of(s.new_roster().accounts)
+    s.start_list()
+    s.update_settings(.Open)
+    s
+}
+
+test "accounts are read from and written to the Swift app's format" {
+    let accounts = std.json.decode<Vec<StoredAccount>>(SAVED)?
+    assert accounts.len() == 2 && accounts[0].uses_google() && !accounts[1].is_unified()
+    assert accounts[1].color() == 0x102030 && accounts[0].color() == 0xec4899
+    assert accounts[1].login(5).smtp.security == .StartTls
+    assert std.json.decode<Vec<StoredAccount>>(std.json.encode_pretty(accounts))? == accounts
+}
+
+test "changes apply to the account on show" {
+    let s = open()
+    s.update_settings(.Rename { text: "Novo ime" })
+    s.update_settings(.Hex { text: "F97316" })
+    s.update_settings(.ToggleUnified)
+    assert s.stored[0].name == "Novo ime" && s.stored[0].color() == 0xf97316 && !s.stored[0].is_unified()
+    s.update_settings(.Hex { text: "#f97" })
+    assert s.stored[0].color() == 0xf97316
+    s.update_settings(.Color { index: 2 })
+    assert s.stored[0].customColor is .None && s.stored[0].color() == 0x22c55e
+    s.update_settings(.Step { by: 1 })
+    s.update_settings(.ToggleNews)
+    assert !s.stored[1].notificationsEnabled && s.stored[1].name == "B"
+    s.update_settings(.Step { by: 2 })
+    assert s.settings is .Some(settings) && settings.page == .General
+}
+
+test "the form says what is missing" {
+    assert Form { email: "nije adresa" }.account("n") is .Err(_)
+    assert Form { email: "c@gmail.com" }.account("n") is .Ok(a) && a.is_gmail() && a.imap.host == "imap.gmail.com" && a.name == "c@gmail.com"
+    assert Form { provider: 1, email: "c@icloud.com" }.account("n") is .Ok(a) && a.smtp.security == "startTLS" && a.smtp.port == 587
+    assert Form { provider: OTHER_PROVIDER, email: "c@x.rs" }.account("n") is .Err(_)
+    assert Form { provider: OTHER_PROVIDER, email: "c@x.rs", imap_host: "m", smtp_host: "m", smtp_port: "70000" }.account("n") is .Err(_)
+    assert Form { provider: OTHER_PROVIDER, email: "c@x.rs", imap_host: " m ", smtp_host: "m", is_start_tls: true, smtp_port: "587" }.account("n") is .Ok(a) && a.username == "c@x.rs" && a.imap.host == "m"
+}
+
+test "an account is added only once both servers take the password" {
+    let s = open()
+    s.update_settings(.Go { page: .Add })
+    s.update_settings(.Fill { field: .Email, text: "B@x.rs" })
+    s.update_settings(.Continue)
+    assert s.settings is .Some(settings) && settings.error == "B@x.rs is already added"
+    s.update_settings(.Fill { field: .Email, text: "c@gmail.com" })
+    s.update_settings(.Continue)
+    s.take_password("abcd efgh")
+    assert s.settings_orders[s.settings_orders.len() - 1] is .Try { job } && job is .Check { password, .. } && password == .Some("abcdefgh")
+    let bad: Vec<poscar.sync.Step> = [poscar.sync.Step { title: "IMAP", detail: "no", is_ok: false }]
+    let good: Vec<poscar.sync.Step> = [poscar.sync.Step { title: "IMAP", detail: "yes", is_ok: true }]
+    s.finish_try(.Checked { id: "new", steps: bad, is_new_password: true })
+    assert s.stored.len() == 2
+    s.take_password("abcdefgh")
+    s.finish_try(.Checked { id: "someone else", steps: good.clone(), is_new_password: true })
+    assert s.stored.len() == 2
+    s.finish_try(.Checked { id: "new", steps: good, is_new_password: true })
+    assert s.stored.len() == 3 && s.edited() == .Some(2) && s.stored[2].colorIndex == 2
+}
+
+test "accounts keep their threads when others leave or move" {
+    let s = open()
+    assert s.new_roster().logins[1].slot == 1
+    s.update_settings(.Move { by: 1 })
+    let moved = s.new_roster()
+    assert moved.accounts[0].id == "B" && moved.accounts[0].slot == 1 && moved.logins[1].slot == 0
+    assert !s.index.update_accounts(moved.accounts)
+    s.remove_account()
+    assert s.stored.len() == 1 && s.stored[0].id == "B" && s.edited() == .Some(0)
+    let left = s.new_roster()
+    assert left.logins.len() == 1 && left.logins[0].slot == 1
+    s.stored.push(StoredAccount { id: "C", ..s.stored[0].clone() })
+    assert s.new_roster().logins[1].slot == 0
+}
+
+test "an index read later moves the mailbox and drafts to the accounts' new places" {
+    let s = open()
+    s.mailbox = poscar.store.Mailbox { account: .Some(1), kind: .Sent }
+    s.drafts.push(Draft.new(1, 1, s.index.accounts[1]))
+    s.stored.swap(0, 1)
+    s.take_index(poscar.store.Index.of(s.new_roster().accounts))
+    assert s.mailbox == poscar.store.Mailbox { account: .Some(0), kind: .Sent } && s.drafts[0].account == 0
+    s.stored = [s.stored[1].clone()]
+    s.drafts = []
+    s.take_index(poscar.store.Index.of(s.new_roster().accounts))
+    assert s.mailbox.account is .None
+}

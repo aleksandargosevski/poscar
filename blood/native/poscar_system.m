@@ -12,6 +12,8 @@ enum { HOT_KEY_SIGNATURE = 'PSCB' };
 
 @interface PoscarSystem : NSObject <UNUserNotificationCenterDelegate>
 @property(nonatomic) NSStatusItem *item;
+@property(nonatomic) uint32_t unread;
+@property(nonatomic) NSString *password;
 @end
 
 static PoscarSystem *shared;
@@ -60,7 +62,6 @@ static OSStatus on_hot_key(EventHandlerCallRef next, EventRef event, void *conte
 @implementation PoscarSystem
 
 - (void)start {
-    [self addStatusItem];
     // The shell cannot tell quitting from closing a window, so quitting is taken over here.
     for (NSMenuItem *item in NSApp.mainMenu.itemArray.firstObject.submenu.itemArray) {
         if ([item.keyEquivalent isEqualToString:@"q"]) {
@@ -75,10 +76,7 @@ static OSStatus on_hot_key(EventHandlerCallRef next, EventRef event, void *conte
         usingBlock:^(NSNotification *note) { post(@"wake"); }];
 
     EventTypeSpec pressed = { kEventClassKeyboard, kEventHotKeyPressed };
-    EventHotKeyRef key;
     InstallApplicationEventHandler(on_hot_key, 1, &pressed, NULL, NULL);
-    OSStatus status = RegisterEventHotKey(kVK_ANSI_M, controlKey | optionKey, (EventHotKeyID){ HOT_KEY_SIGNATURE, 1 }, GetApplicationEventTarget(), 0, &key);
-    if (status != noErr) NSLog(@"Poscar: ⌃⌥M is taken by another app (%d)", (int)status);
 
     center().delegate = self;
     [center() requestAuthorizationWithOptions:UNAuthorizationOptionAlert | UNAuthorizationOptionSound | UNAuthorizationOptionBadge
@@ -94,12 +92,14 @@ static OSStatus on_hot_key(EventHandlerCallRef next, EventRef event, void *conte
     [menu addItemWithTitle:@"New Message" action:@selector(compose:) keyEquivalent:@""].target = self;
     [menu addItemWithTitle:@"Check for Mail" action:@selector(check:) keyEquivalent:@""].target = self;
     [menu addItem:NSMenuItem.separatorItem];
+    [menu addItemWithTitle:@"Settings…" action:@selector(settings:) keyEquivalent:@","].target = self;
     [menu addItemWithTitle:@"Quit Pošćar" action:@selector(quit:) keyEquivalent:@"q"].target = self;
     self.item.menu = menu;
-    [self showUnread:0];
+    [self showUnread:self.unread];
 }
 
 - (void)showUnread:(uint32_t)unread {
+    self.unread = unread;
     self.item.button.image = status_image(unread);
     self.item.button.accessibilityLabel = unread ? [NSString stringWithFormat:@"Pošćar, %u unread", unread] : @"Pošćar";
     NSApp.dockTile.badgeLabel = unread ? @(unread).stringValue : nil;
@@ -108,6 +108,10 @@ static OSStatus on_hot_key(EventHandlerCallRef next, EventRef event, void *conte
 - (void)show:(id)sender { post(@"show"); }
 - (void)compose:(id)sender { post(@"compose"); }
 - (void)check:(id)sender { post(@"check"); }
+- (void)settings:(id)sender {
+    [NSApp activateIgnoringOtherApps:YES];
+    post(@"settings");
+}
 - (void)quit:(id)sender { post(@"quit"); }
 
 - (void)userNotificationCenter:(UNUserNotificationCenter *)center
@@ -136,6 +140,77 @@ int32_t poscar_system_start(void) {
     shared = [PoscarSystem new];
     [shared start];
     return 1;
+}
+
+void poscar_system_menu_bar(int32_t is_on) {
+    if (is_on && !shared.item) [shared addStatusItem];
+    if (is_on || !shared.item) return;
+    [NSStatusBar.systemStatusBar removeStatusItem:shared.item];
+    shared.item = nil;
+}
+
+void poscar_system_hot_key(int32_t is_on) {
+    static EventHotKeyRef key;
+    if (key) UnregisterEventHotKey(key);
+    key = NULL;
+    if (!is_on) return;
+    OSStatus status = RegisterEventHotKey(kVK_ANSI_M, controlKey | optionKey, (EventHotKeyID){ HOT_KEY_SIGNATURE, 1 }, GetApplicationEventTarget(), 0, &key);
+    if (status != noErr) NSLog(@"Poscar: ⌃⌥M is taken by another app (%d)", (int)status);
+}
+
+void poscar_system_notification_settings(void) {
+    NSString *url = [@"x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=" stringByAppendingString:NSBundle.mainBundle.bundleIdentifier ?: @""];
+    [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:url]];
+}
+
+static NSWindow *settings_window(void) {
+    for (NSWindow *window in NSApp.windows) {
+        if (window.isVisible && [window.title isEqualToString:@"Settings"]) return window;
+    }
+    return nil;
+}
+
+// Asks in the settings window, and posts `answer` when the user agrees.
+void poscar_system_ask(const uint8_t *question, size_t question_len, const uint8_t *detail, size_t detail_len, const uint8_t *button, size_t button_len, const uint8_t *answer, size_t answer_len) {
+    NSWindow *window = settings_window();
+    if (!window || window.attachedSheet) return;
+    NSString *event = text(answer, answer_len);
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = text(question, question_len);
+    alert.informativeText = text(detail, detail_len);
+    [alert addButtonWithTitle:text(button, button_len)].hasDestructiveAction = YES;
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
+        if (response == NSAlertFirstButtonReturn) post(event);
+    }];
+}
+
+// A native field, so the password is typed under macOS's secure input and never drawn by the app.
+void poscar_system_ask_password(const uint8_t *title, size_t title_len, const uint8_t *help, size_t help_len) {
+    NSWindow *window = settings_window();
+    if (!window || window.attachedSheet) return;
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = text(title, title_len);
+    alert.informativeText = text(help, help_len);
+    NSSecureTextField *field = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+    alert.accessoryView = field;
+    [alert addButtonWithTitle:@"Sign In"];
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
+        if (response != NSAlertFirstButtonReturn) return;
+        shared.password = field.stringValue;
+        post(@"password");
+    }];
+    [alert.window makeFirstResponder:field];
+}
+
+// Gives the typed password out once.
+uint64_t poscar_system_take_password(uint8_t *out, size_t cap) {
+    NSData *data = [shared.password dataUsingEncoding:NSUTF8StringEncoding];
+    shared.password = nil;
+    size_t len = MIN(cap, data.length);
+    memcpy(out, data.bytes, len);
+    return len;
 }
 
 void poscar_system_unread(uint32_t count) { [shared showUnread:count]; }

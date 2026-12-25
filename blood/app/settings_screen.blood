@@ -1,0 +1,215 @@
+/// Draws the settings window. The signature is written in a native editor laid over its slot.
+namespace poscar
+
+priv const LIST_WIDTH: f32 = 230.0
+priv const NAME_WIDTH: f32 = 130.0
+priv const SIGNATURE_HEIGHT: f32 = 120.0
+
+pub fn draw_settings(s: State, mut v: ui.View<Msg>) {
+    let .Some(settings) = s.settings else { return }
+    let p = Palette.of(s.is_dark)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Settings { msg: .Close })
+    v.key(ui.KeyIn.Char { ch: 'w' }, ui.Mods { cmd: true }, .Settings { msg: .Close })
+    v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true }, .Settings { msg: .Go { page: .Add } })
+    v.key(ui.KeyIn.Down, ui.Mods {}, .Settings { msg: .Step { by: 1 } })
+    v.key(ui.KeyIn.Up, ui.Mods {}, .Settings { msg: .Step { by: -1 } })
+    v.row("settings", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.canvas) }) }) { mut v =>
+        draw_pages(s, settings, p, mut v)
+        v.col("page", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets { left: 26.0, top: 44.0, right: 26.0, bottom: 18.0 } }) { mut v =>
+            match settings.page {
+                .Account { id } => if s.account_position(id) is .Some(at) { draw_account(s, settings, s.stored[at], p, mut v) }
+                .Add => draw_form(s, settings, p, mut v)
+                .General => draw_general(s, p, mut v)
+            }
+        }
+    }
+}
+
+priv fn msg(move msg: SettingsMsg) -> Msg { .Settings { msg } }
+
+priv fn draw_pages(s: State, settings: Settings, p: Palette, mut v: ui.View<Msg>) {
+    v.col("pages", ui.Box { w: .Fixed(LIST_WIDTH), h: .Fill, gap: 2.0, pad: ui.Insets { left: 10.0, top: 44.0, right: 10.0, bottom: 12.0 }, style: v.style(ui.Style { bg: .Some(p.sidebar) }) }) { mut v =>
+        for i in 0..s.stored.len() {
+            let a = s.stored[i]
+            v.row_at("account", i, side_row(p, mut v, settings.page is .Account { id } && id == a.id)) { mut v =>
+                v.on_click(msg(.Go { page: .Account { id: a.id.clone() } }))
+                v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(a.color(), 1.0)), corners: .Circle }) })
+                one_line(mut v, "email", a.email, .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
+                if !s.problem_of(a.id).is_empty() { draw_warning(mut v) }
+            }
+        }
+        v.row("add", side_row(p, mut v, settings.page == .Add)) { mut v =>
+            v.on_click(msg(.Go { page: .Add }))
+            v.system_symbol("icon", "plus", 10.0, 11.0, 0, .Color { color: p.muted })
+            one_line(mut v, "name", "Add account", .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
+            draw_hint("⌘N", p, mut v)
+        }
+        v.space()
+        v.row("general", side_row(p, mut v, settings.page == .General)) { mut v =>
+            v.on_click(msg(.Go { page: .General }))
+            v.system_symbol("icon", "gearshape", 14.0, 12.0, 0, .Color { color: p.muted })
+            one_line(mut v, "name", "General", .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
+            draw_hint("↑ ↓", p, mut v)
+        }
+    }
+}
+
+pub fn draw_warning(mut v: ui.View<Msg>) { v.system_symbol("warning", "exclamationmark.triangle.fill", 14.0, 11.0, 0, .Color { color: ui.Color.srgb(217, 119, 6, 1.0) }) }
+
+priv fn draw_hint(text: str, p: Palette, mut v: ui.View<Msg>) { v.text("hint", text, v.style(text_style(p.muted, 11.0, ui.FACE_REGULAR))) }
+
+priv fn draw_title(text: str, p: Palette, mut v: ui.View<Msg>) {
+    v.row("title", ui.Box { h: .Fixed(30.0) }) { mut v => v.text("text", text, v.style(text_style(p.ink, 17.0, ui.FACE_SEMIBOLD))) }
+}
+
+priv fn draw_name(text: str, p: Palette, mut v: ui.View<Msg>) {
+    v.row("label", ui.Box { w: .Fixed(NAME_WIDTH) }) { mut v => v.text("text", text, v.style(text_style(p.muted, 13.0, ui.FACE_REGULAR))) }
+}
+
+priv fn setting_row() -> ui.Box { ui.Box { h: .Fixed(32.0), gap: 8.0, align: .Center } }
+
+/// A label and a text field.
+priv fn draw_entry(key: str, name: str, value: str, p: Palette, mut v: ui.View<Msg>, send: |move str| -> SettingsMsg) {
+    v.row(key, setting_row()) { mut v =>
+        draw_name(name, p, mut v)
+        let style = v.style(ui.Style { bg: .Some(p.card), radius: 7.0, border_w: 0.5, border: .Some(p.line), color: .Some(p.ink), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+        v.field("field", NO_PLACEHOLDER, value, ui.FieldSpec { h: .Fixed(28.0), style }, { move text => msg(send(move text)) })
+        v.describe(0, "$name: $value")
+    }
+}
+
+priv fn draw_switch(key: str, name: str, note: str, is_on: bool, move what: SettingsMsg, p: Palette, mut v: ui.View<Msg>) {
+    v.row(key, setting_row()) { mut v =>
+        one_line(mut v, "name", name, .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
+        if !note.is_empty() { draw_hint(note, p, mut v) }
+        let track = v.style(ui.Style { corners: .Capsule, bg: .Some(if is_on { p.unread } else { p.ink.with_alpha(0.18) }) })
+        v.row("switch", ui.Box { w: .Fixed(34.0), h: .Fixed(20.0), align: .Center, justify: if is_on { .End } else { .Start }, pad: ui.Insets.xy(2.0, 0.0), style: track }) { mut v =>
+            v.on_click(msg(move what))
+            v.describe(if is_on { ui.CHECKED } else { 0 }, name)
+            v.rect("thumb", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.srgb(255, 255, 255, 1.0)) }) })
+        }
+    }
+}
+
+priv fn draw_account(s: State, settings: Settings, a: StoredAccount, p: Palette, mut v: ui.View<Msg>) {
+    draw_title(a.email, p, mut v)
+    draw_entry("name", "Your name", a.name, p, mut v, { move text => .Rename { text } })
+    v.row("colors", setting_row()) { mut v =>
+        draw_name("Color", p, mut v)
+        for i in 0..ACCOUNT_COLORS.len() {
+            let is_chosen = a.customColor is .None && a.colorIndex % ACCOUNT_COLORS.len() == i
+            let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(ACCOUNT_COLORS[i], 1.0)), radius: 5.0, border_w: if is_chosen { 2.0 } else { 0.0 }, border: .Some(p.ink) })
+            v.row_ix(i, ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style }) { mut v => v.on_click(msg(.Color { index: i })) }
+        }
+    }
+    draw_entry("hex", "Or #hex", settings.hex, p, mut v, { move text => .Hex { text } })
+    draw_switch("news", "Notifications for new mail", "", a.notificationsEnabled, .ToggleNews, p, mut v)
+    draw_switch("unified", "Show in All Accounts", "", a.is_unified(), .ToggleUnified, p, mut v)
+    v.row("signature", setting_row()) { mut v =>
+        one_line(mut v, "name", "Signature", .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
+        draw_button("format", if a.is_signature_html() { "HTML  ⇅" } else { "Markdown  ⇅" }, "", msg(.ToggleHtml), p, mut v)
+        draw_button("preview", if settings.shows_preview { "Edit" } else { "Preview" }, "", msg(.TogglePreview), p, mut v)
+    }
+    v.col("editor", ui.Box { h: .Fixed(SIGNATURE_HEIGHT), style: v.style(ui.Style { bg: .Some(p.card), radius: 7.0, border_w: 0.5, border: .Some(p.line) }), pad: ui.Insets.all(1.0) }) { mut v => v.surface("text", EDITOR_SLOT, .Fill, .Fill) }
+    v.row("sign-in", setting_row()) { mut v =>
+        one_line(mut v, "how", "${if a.uses_google() { "Google sign-in" } else { "Password" }} · ${a.imap.host} · ${a.smtp.host}:${a.smtp.port}", .Fill, text_style(p.muted, 12.0, ui.FACE_REGULAR))
+    }
+    v.row("connection", setting_row()) { mut v =>
+        draw_button("check", "Check connection", "", msg(.Check), p, mut v)
+        if a.is_gmail() && s.has_google { draw_button("google", "Sign in with Google", "", msg(.SignIn), p, mut v) }
+        draw_button("password", "New password", "", msg(.NewPassword), p, mut v)
+    }
+    draw_progress(settings, s.problem_of(a.id), p, mut v)
+    v.space()
+    v.row("rest", setting_row()) { mut v =>
+        draw_button("up", "Move up", "", msg(.Move { by: -1 }), p, mut v)
+        draw_button("down", "Move down", "", msg(.Move { by: 1 }), p, mut v)
+        v.row("space", ui.Box {}) { mut v => v.space() }
+        draw_button("remove", "Remove account", "", msg(.Remove), p, mut v)
+    }
+}
+
+/// What is going on with the sign-in, and what came of it.
+priv fn draw_progress(settings: Settings, problem: str, p: Palette, mut v: ui.View<Msg>) {
+    if !settings.busy.is_empty() {
+        v.row("busy", setting_row()) { mut v =>
+            v.text("text", settings.busy, v.style(text_style(p.muted, 13.0, ui.FACE_REGULAR)))
+            draw_button("cancel", "Cancel", "", msg(.Cancel), p, mut v)
+        }
+        return
+    }
+    let red = ui.Color.srgb(217, 87, 63, 1.0)
+    if !settings.error.is_empty() { draw_note("error", "xmark.circle.fill", red, settings.error, p, mut v) }
+    for i in 0..settings.steps.len() {
+        let step = settings.steps[i]
+        draw_note("step$i", if step.is_ok { "checkmark.circle.fill" } else { "xmark.circle.fill" }, if step.is_ok { ui.Color.srgb(34, 160, 84, 1.0) } else { red }, "${step.title}: ${step.detail}", p, mut v)
+    }
+    if settings.steps.is_empty() && settings.error.is_empty() && !problem.is_empty() { draw_note("problem", "exclamationmark.triangle.fill", ui.Color.srgb(217, 119, 6, 1.0), problem, p, mut v) }
+}
+
+priv fn draw_note(key: str, icon: str, color: ui.Color, text: str, p: Palette, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+        v.system_symbol("icon", icon, 16.0, 12.0, 0, .Color { color })
+        v.row("text", ui.Box {}) { mut v => v.text_box("words", text, .Fill, .Hug, v.style(text_style(p.ink, 12.5, ui.FACE_REGULAR))) }
+    }
+}
+
+priv fn draw_form(s: State, settings: Settings, p: Palette, mut v: ui.View<Msg>) {
+    let f = settings.form
+    draw_title(if s.stored.is_empty() { "Welcome! Add your first account" } else { "Add account" }, p, mut v)
+    v.row("providers", setting_row()) { mut v =>
+        for i in 0..PROVIDERS.len() {
+            let base = ui.Style { radius: 7.0, hover_bg: .Some(p.ink.with_alpha(0.06)) }
+            let style = v.style(if i == f.provider { base.with_bg(p.ink.with_alpha(0.1)) } else { base })
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style }) { mut v =>
+                v.on_click(msg(.Provider { index: i }))
+                v.text("name", PROVIDERS[i].0, v.style(text_style(p.ink, 13.0, ui.FACE_MEDIUM)))
+            }
+        }
+    }
+    if f.provider == 0 && s.has_google {
+        draw_paragraph("google-note", "Choose your account in the browser and allow Poscar to read and send mail. No password is stored.", p, mut v)
+        v.row("google", setting_row()) { mut v => draw_main_button("sign-in", "Sign in with Google", msg(.SignIn), p, mut v) }
+        draw_paragraph("or", "Or use an App Password:", p, mut v)
+    }
+    draw_entry("name", "Your name", f.name, p, mut v, { move text => .Fill { field: .Name, text } })
+    draw_entry("email", "Email", f.email, p, mut v, { move text => .Fill { field: .Email, text } })
+    if f.provider == OTHER_PROVIDER {
+        draw_entry("username", "User, if not email", f.username, p, mut v, { move text => .Fill { field: .Username, text } })
+        draw_entry("imap", "IMAP server", f.imap_host, p, mut v, { move text => .Fill { field: .ImapHost, text } })
+        draw_entry("imap-port", "IMAP port", f.imap_port, p, mut v, { move text => .Fill { field: .ImapPort, text } })
+        draw_entry("smtp", "SMTP server", f.smtp_host, p, mut v, { move text => .Fill { field: .SmtpHost, text } })
+        draw_entry("smtp-port", "SMTP port", f.smtp_port, p, mut v, { move text => .Fill { field: .SmtpPort, text } })
+        draw_switch("start-tls", "SMTP uses STARTTLS", "usually on port 587", f.is_start_tls, .ToggleStartTls, p, mut v)
+    }
+    draw_paragraph("help", PROVIDERS[f.provider].5, p, mut v)
+    v.row("continue", setting_row()) { mut v =>
+        v.key(ui.KeyIn.Enter, ui.Mods { cmd: true }, msg(.Continue))
+        draw_main_button("button", "Enter password…  ⌘↩", msg(.Continue), p, mut v)
+    }
+    draw_progress(settings, "", p, mut v)
+}
+
+priv fn draw_paragraph(key: str, text: str, p: Palette, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { pad: ui.Insets.xy(0.0, 3.0) }) { mut v => v.text_box("text", text, .Fill, .Hug, v.style(text_style(p.muted, 12.5, ui.FACE_REGULAR))) }
+}
+
+priv fn draw_main_button(key: str, text: str, move msg: Msg, p: Palette, mut v: ui.View<Msg>) {
+    let style = v.style(ui.Style { radius: 7.0, bg: .Some(p.unread), hover_bg: .Some(p.unread.with_alpha(0.9)) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style }) { mut v =>
+        v.on_click(move msg)
+        v.text("text", text, v.style(text_style(ui.Color.srgb(255, 255, 255, 1.0), 13.0, ui.FACE_SEMIBOLD)))
+    }
+}
+
+priv fn draw_general(s: State, p: Palette, mut v: ui.View<Msg>) {
+    draw_title("General", p, mut v)
+    draw_switch("menu-bar", "Show in the menu bar", "", s.preferences.is_in_menu_bar, .ToggleMenuBar, p, mut v)
+    draw_switch("hot-key", "Show or hide Poscar from anywhere", "⌃⌥M", s.preferences.has_hot_key, .ToggleHotKey, p, mut v)
+    draw_switch("images", "Always load remote images", "", s.preferences.loads_images, .ToggleImages, p, mut v)
+    draw_paragraph("images-note", "Remote images can tell senders when you opened a message. When this is off, i loads them for one conversation.", p, mut v)
+    v.row("buttons", setting_row()) { mut v =>
+        draw_button("notifications", "Notification settings…", "", msg(.OpenNotifications), p, mut v)
+        draw_button("files", "Show mail in Finder", "", msg(.ShowFiles), p, mut v)
+    }
+}

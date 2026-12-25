@@ -42,6 +42,12 @@ pub fn open_mail(path: str) -> Database needs { SQLite } fails { StorageError } 
     db
 }
 
+/// Deletes what is kept about a removed account, a little at a time so the window never waits.
+pub fn forget_account(db: Database, account: str) needs { SQLite } fails { StorageError } {
+    while db.execute("DELETE FROM message WHERE id IN (SELECT id FROM message WHERE accountId = ? LIMIT 200)", [.Text(account.clone())])? > 0 {}
+    for table in ["folder", "outbox", "pending_action", "attachment"] { let _ = db.execute("DELETE FROM $table WHERE accountId = ?", [.Text(account.clone())])? }
+}
+
 priv fn create(db: Database) needs { SQLite } fails { StorageError } {
     db.write { =>
         for statement in TABLES { let _ = db.execute(statement, [])? }

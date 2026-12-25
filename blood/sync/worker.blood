@@ -2,16 +2,16 @@
 /// the window are looked at between them, so a long first sync never holds up an action.
 namespace poscar.sync
 
+@derive(Eq)
 pub struct Login {
+    /// Which thread and queue the account has.
+    pub slot: u32
     pub owner: Owner
-    pub name: str
     pub host: str
     pub port: u16
     pub username: str
     pub uses_google: bool
     pub smtp: poscar.smtp.Server
-    /// Whether new mail is announced.
-    pub notifies: bool = true
 }
 
 /// A new message to announce.
@@ -29,31 +29,41 @@ pub enum Event {
     Problem { account: u32, text: str }
     /// The account was checked without problems.
     Checked { account: u32 }
-    Loaded { index: poscar.store.Index, revision: i64 }
+    Loaded { index: poscar.store.Index, revision: i64, roster: u64 }
     Sent { outbox: i64 }
     /// The message waits in the outbox with the reason.
     NotSent { outbox: i64 }
     OutboxChanged
-    NewMail { messages: Vec<News> }
+    Setup { outcome: Outcome }
+    NewMail { account: u32, messages: Vec<News> }
 }
 
 pub shareable extern service Secrets {
     fn read(account: [u8], mut out: [u8], mut out_len: u64) -> i32 = "poscar_secret"
     fn google_token(refresh: [u8], mut out: [u8], mut out_len: u64, mut lifetime_s: i64) -> i32 = "poscar_google_token"
+    fn save(account: [u8], secret: [u8], mut out: [u8], mut len: u64) -> i32 = "poscar_secret_save"
+    fn forget(account: [u8]) = "poscar_secret_forget"
+    fn google_sign_in(email: [u8], mut out: [u8], mut len: u64) -> i32 = "poscar_google_sign_in"
+    fn google_cancel() = "poscar_google_cancel"
+    fn has_google() -> i32 = "poscar_google_is_configured"
     fn quit(code: i32) = "poscar_quit"
 }
 
-/// Queues: the window's, the index loader's, the sender's, then one per account.
+/// Queues: the window's, the index loader's, the sender's, the one for account setup, then one per account.
 pub const WINDOW_QUEUE: u32 = 0
 pub const LOADER_QUEUE: u32 = 1
 pub const SENDER_QUEUE: u32 = 2
-pub const FIRST_ACCOUNT_QUEUE: u32 = 3
+pub const SETUP_QUEUE: u32 = 3
+pub const FIRST_ACCOUNT_QUEUE: u32 = 4
+/// The account of events that are about none.
+pub const NO_ACCOUNT: u32 = 0xffff
 
 /// Orders for an account. Any other number is the row id of a message whose body is wanted.
 pub const CHECK_MAIL: i64 = -1
 pub const SEND_ACTIONS: i64 = -2
 /// Ends the thread, also the loader's.
-pub const STOP: i64 = -3
+/// The account was changed or removed.
+pub const RELOAD: i64 = -3
 
 /// The only host reached without TLS and the keychain: a test server on this Mac.
 pub const TEST_HOST: str = "127.0.0.1"
@@ -89,7 +99,9 @@ priv struct Worker {
     news: Vec<i64> = []
 }
 
-pub fn run_account(number: u32, login: Login, path: str, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, Secrets, std.sys.Poll, std.sys.Clock } {
+/// Keeps one account up to date until it is told to reload.
+priv fn run_account(login: Login, path: str, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, Secrets, std.sys.Poll, std.sys.Clock } {
+    let number = login.slot
     let db = try { poscar.store.open_mail(path)? } catch {
         poscar.store.StorageError { message } => return report(events, .Problem { account: number, text: message })
     }
@@ -105,7 +117,7 @@ pub fn run_account(number: u32, login: Login, path: str, events: std.sync.Channe
         let slept_ms = now_ms() - from - ((std.sys.Clock.now() - awake_from) / 1_000_000).to_i64()
         if slept_ms > 30_000 {
             w.is_check_due = true
-            w.wait_for_orders(AFTER_SLEEP_MS)
+            wait_for_orders(w.queue(), AFTER_SLEEP_MS)
             continue
         }
         // A connection that worked for a while starts over with short waits.
@@ -113,7 +125,7 @@ pub fn run_account(number: u32, login: Login, path: str, events: std.sync.Channe
         report(events, .Status { account: number, text: "" })
         report(events, .Problem { account: number, text: problem })
         // Any order, such as ⌘R, tries again right away.
-        w.wait_for_orders(retry_ms)
+        wait_for_orders(w.queue(), retry_ms)
         w.take_orders()
         if w.is_stopping { return }
         w.is_check_due = true
@@ -183,7 +195,7 @@ priv fn Worker.serve(mut w: Worker, mut client: poscar.imap.Client, events: std.
 /// Tells the window about new mail, with the start of its text.
 priv fn Worker.announce(mut w: Worker, mut client: poscar.imap.Client, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, poscar.imap.ProtocolError, poscar.imap.Refused, poscar.store.StorageError } {
     let ids = std.mem.take(mut w.news)
-    if ids.is_empty() || !w.login.notifies { return }
+    if ids.is_empty() { return }
     if ids.len() > MAX_NEWS { ids = ids.slice(ids.len() - MAX_NEWS, ids.len()) }
     let small: Vec<i64> = []
     for id in ids {
@@ -196,7 +208,7 @@ priv fn Worker.announce(mut w: Worker, mut client: poscar.imap.Client, events: s
         defer query.finish()
         if query.next()? { messages.push(News { id, from: query.text(0), subject: query.text(1), snippet: if query.text(2).is_empty() { w.login.owner.email.clone() } else { query.text(2) } }) }
     }
-    if !messages.is_empty() { report(events, .NewMail { messages }) }
+    if !messages.is_empty() { report(events, .NewMail { account: w.number, messages }) }
 }
 
 /// Bigger mail is announced without waiting for its text.
@@ -213,7 +225,7 @@ priv fn Worker.rest(mut w: Worker, mut client: poscar.imap.Client) needs { posca
         let deadline = std.sys.Clock.now() + (wait_ms + 1).to_u64() * 1_000_000
         has_news = client.idle(poscar.net.Queues.fd(w.queue()), deadline)?
     } else {
-        w.wait_for_orders(wait_ms + 1)
+        wait_for_orders(w.queue(), wait_ms + 1)
     }
     if has_news || now_ms() - w.checked_at >= CHECK_EVERY_MS { w.is_check_due = true }
 }
@@ -224,14 +236,14 @@ priv fn Worker.take_orders(mut w: Worker) needs { poscar.net.Queues } {
     let order: i64 = 0
     while poscar.net.Queues.pop(w.queue(), mut order) != 0 {
         if order == CHECK_MAIL { w.is_check_due = true }
-        if order == STOP { w.is_stopping = true }
+        if order == RELOAD { w.is_stopping = true }
         if order > 0 { w.wanted.push(order) }
     }
 }
 
-priv fn Worker.wait_for_orders(w: Worker, ms: i64) needs { poscar.net.Queues, std.sys.Poll, std.sys.Clock } {
+priv fn wait_for_orders(queue: u32, ms: i64) needs { poscar.net.Queues, std.sys.Poll, std.sys.Clock } {
     let deadline = std.sys.Clock.now() + ms.to_u64() * 1_000_000
-    let _ = poscar.net.wait_any([poscar.net.Queues.fd(w.queue())], deadline) ?? .None
+    let _ = poscar.net.wait_any([poscar.net.Queues.fd(queue)], deadline) ?? .None
 }
 
 pub fn connect(login: Login, credential: poscar.imap.Credential) -> poscar.imap.Client needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, poscar.imap.ProtocolError, poscar.imap.Refused, poscar.imap.LoginFailed } {
@@ -370,7 +382,7 @@ priv fn Worker.backfill_step(mut w: Worker, mut client: poscar.imap.Client, even
         let _ = insert_messages(db, owner, state.path, fetched, now)?
         db.write { => save_state(db, owner, state)? }?
         report(events, .Changed)
-        if !left.is_empty() { report(events, .Status { account: w.number, text: "${w.login.name}: ${left.len()} older messages to go" }) }
+        if !left.is_empty() { report(events, .Status { account: w.number, text: "${w.login.owner.email}: ${left.len()} older messages to go" }) }
         w.backfill.insert(state.path.clone(), left)
         return true
     }
@@ -479,13 +491,12 @@ priv fn highest(uids: Vec<u32>) -> i64 {
 }
 
 /// Reads a fresh index whenever it is asked to, away from the window's thread.
-pub fn run_loader(path: str, accounts: Vec<poscar.store.Account>, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.net.Queues, std.sys.Poll, std.sys.Clock } {
-    loop {
+pub fn run_loader(path: str, roster: std.sync.Mutex<Roster>, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.net.Queues, std.sys.Poll, std.sys.Clock } {
+    while true {
         let _ = poscar.net.wait_any([poscar.net.Queues.fd(LOADER_QUEUE)], std.sys.Clock.now() + 3_600_000_000_000) ?? .None
         let order: i64 = 0
         let is_asked = false
         while poscar.net.Queues.pop(LOADER_QUEUE, mut order) != 0 {
-            if order == STOP { return }
             is_asked = true
         }
         if !is_asked { continue }
@@ -495,10 +506,11 @@ pub fn run_loader(path: str, accounts: Vec<poscar.store.Account>, events: std.sy
             // One snapshot, so that the revision matches what was read.
             let _ = db.execute("BEGIN", [])?
             let revision = poscar.store.revision(db)?
-            let index = poscar.store.Index.load(db, accounts.clone(), .None)?
-            report(events, .Loaded { index, revision })
+            let (accounts, version) = roster.with { mut r => (r.accounts.clone(), r.version) }
+            let index = poscar.store.Index.load(db, accounts, .None)?
+            report(events, .Loaded { index, revision, roster: version })
         } catch {
-            poscar.store.StorageError { message } => report(events, .Problem { account: 0, text: message })
+            poscar.store.StorageError { message } => report(events, .Problem { account: NO_ACCOUNT, text: message })
         }
     }
 }

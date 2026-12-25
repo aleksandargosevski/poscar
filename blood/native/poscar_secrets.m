@@ -1,10 +1,16 @@
-// Saved passwords and Google sign-in. These calls block; only background threads make them.
+// Saved passwords and Google refresh tokens. These calls block; only background threads make them.
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
 
 static NSString *const SERVICE = @"io.github.aleksandargosevski.poscar";
-// All secrets share one item, so macOS asks for access once instead of once per account.
-static NSString *const VAULT = @"poscar.secrets";
+// All secrets of an app share one item, so macOS asks for access once instead of once per account.
+// This version writes only its own; the Swift app's is read for accounts that came from there.
+static NSString *const OWN_VAULT = @"poscar.blood.secrets";
+static NSString *const SWIFT_VAULT = @"poscar.secrets";
+
+static NSString *text_of(const uint8_t *bytes, size_t len) {
+    return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding] ?: @"";
+}
 
 static uint64_t copy_text(NSString *text, uint8_t *out, size_t cap) {
     NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
@@ -13,110 +19,101 @@ static uint64_t copy_text(NSString *text, uint8_t *out, size_t cap) {
     return len;
 }
 
+static NSString *reason(OSStatus status) { return CFBridgingRelease(SecCopyErrorMessageString(status, NULL)) ?: @"unknown error"; }
+
+static NSDictionary *item_named(NSString *account) {
+    return @{ (id)kSecClass : (id)kSecClassGenericPassword, (id)kSecAttrService : SERVICE, (id)kSecAttrAccount : account };
+}
+
 static NSData *read_item(NSString *account, OSStatus *status) {
-    NSDictionary *query = @{
-        (id)kSecClass : (id)kSecClassGenericPassword,
-        (id)kSecAttrService : SERVICE,
-        (id)kSecAttrAccount : account,
-        (id)kSecReturnData : @YES,
-    };
+    NSMutableDictionary *query = [item_named(account) mutableCopy];
+    query[(id)kSecReturnData] = @YES;
     CFTypeRef found = NULL;
     *status = SecItemCopyMatching((CFDictionaryRef)query, &found);
     return *status == errSecSuccess ? CFBridgingRelease(found) : nil;
 }
 
+static NSMutableDictionary<NSString *, NSDictionary *> *vaults;
+static NSLock *lock;
+
+__attribute__((constructor)) static void prepare(void) {
+    vaults = [NSMutableDictionary new];
+    lock = [NSLock new];
+}
+
+// Call with the lock held. A failed read is not remembered, so a later call can ask again.
+static NSDictionary *vault(NSString *name, OSStatus *status) {
+    *status = errSecSuccess;
+    if (vaults[name]) return vaults[name];
+    NSData *data = read_item(name, status);
+    id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    if (*status == errSecSuccess && ![parsed isKindOfClass:NSDictionary.class]) *status = errSecDecode;
+    if (*status == errSecItemNotFound) {
+        *status = errSecSuccess;
+        parsed = @{};
+    }
+    if (*status == errSecSuccess) vaults[name] = parsed;
+    return vaults[name];
+}
+
+// Changes one entry of the app's own vault, or deletes it for nil. A vault that cannot be read is
+// left alone, since writing would lose what is in it.
+static OSStatus change_own(NSString *account, NSString *secret) {
+    OSStatus status;
+    NSMutableDictionary *secrets = [vault(OWN_VAULT, &status) mutableCopy];
+    if (status != errSecSuccess) return status;
+    if (!secret && !secrets[account]) return errSecSuccess;
+    secrets[account] = secret;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:secrets options:0 error:NULL];
+    NSDictionary *item = item_named(OWN_VAULT);
+    status = SecItemUpdate((CFDictionaryRef)item, (CFDictionaryRef) @{ (id)kSecValueData : data });
+    if (status == errSecItemNotFound) {
+        NSMutableDictionary *added = [item mutableCopy];
+        added[(id)kSecValueData] = data;
+        added[(id)kSecAttrAccessible] = (id)kSecAttrAccessibleAfterFirstUnlock;
+        added[(id)kSecAttrLabel] = @"Poscar mail accounts";
+        status = SecItemAdd((CFDictionaryRef)added, NULL);
+    }
+    if (status == errSecSuccess) vaults[OWN_VAULT] = secrets;
+    return status;
+}
+
 // Returns 1 with the secret in `out`, or 0 with the reason.
 int32_t poscar_secret(const uint8_t *account, size_t account_len, uint8_t *out, size_t cap, uint64_t *out_len) {
     @autoreleasepool {
-        static NSDictionary *vault;
-        static NSLock *lock;
-        static dispatch_once_t once;
-        dispatch_once(&once, ^{ lock = [NSLock new]; });
-        NSString *name = [[NSString alloc] initWithBytes:account length:account_len encoding:NSUTF8StringEncoding] ?: @"";
-
-        OSStatus status = errSecSuccess;
+        NSString *name = text_of(account, account_len);
+        OSStatus status;
         [lock lock];
-        if (!vault) {
-            NSData *data = read_item(VAULT, &status);
-            id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
-            if ([parsed isKindOfClass:NSDictionary.class]) vault = parsed;
-        }
-        id secret = vault[name];
+        id secret = vault(OWN_VAULT, &status)[name];
+        if (!secret) secret = vault(SWIFT_VAULT, &status)[name];
         [lock unlock];
         if (![secret isKindOfClass:NSString.class]) {
             // Accounts from before the shared item had an item each.
-            NSData *own = status == errSecSuccess || status == errSecItemNotFound ? read_item(name, &status) : nil;
+            NSData *own = status == errSecSuccess ? read_item(name, &status) : nil;
             secret = own ? [[NSString alloc] initWithData:own encoding:NSUTF8StringEncoding] : nil;
         }
-        if (secret) {
-            *out_len = copy_text(secret, out, cap);
-            return 1;
-        }
-        NSString *reason = CFBridgingRelease(SecCopyErrorMessageString(status, NULL)) ?: @"unknown error";
-        *out_len = copy_text(reason, out, cap);
-        return 0;
+        *out_len = copy_text(secret ?: reason(status), out, cap);
+        return secret != nil;
     }
 }
 
-static NSString *client_value(NSString *plist_key, const char *variable) {
-    NSString *value = [NSBundle.mainBundle objectForInfoDictionaryKey:plist_key];
-    if (value.length > 0) return value;
-    const char *from_environment = getenv(variable);
-    return from_environment ? @(from_environment) : @"";
-}
-
-static NSString *form_encoded(NSString *value) {
-    NSCharacterSet *plain = [NSCharacterSet characterSetWithCharactersInString:@"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~"];
-    return [value stringByAddingPercentEncodingWithAllowedCharacters:plain];
-}
-
-// Trades a refresh token for an access token. Returns 1 with the token in `out`, 0 when Google
-// could not be reached, or -1 when it refused, with the reason.
-int32_t poscar_google_token(const uint8_t *refresh, size_t refresh_len, uint8_t *out, size_t cap, uint64_t *out_len, int64_t *lifetime_s) {
+// Returns 1, or 0 with the reason in `out`.
+int32_t poscar_secret_save(const uint8_t *account, size_t account_len, const uint8_t *secret, size_t secret_len, uint8_t *out, size_t cap, uint64_t *out_len) {
     @autoreleasepool {
-        *lifetime_s = 0;
-        NSString *client = client_value(@"PoscarGoogleClientID", "POSCAR_GOOGLE_CLIENT_ID");
-        NSString *secret = client_value(@"PoscarGoogleClientSecret", "POSCAR_GOOGLE_CLIENT_SECRET");
-        if (client.length == 0 || secret.length == 0) {
-            *out_len = copy_text(@"Google sign-in is not configured in this build", out, cap);
-            return -1;
-        }
-        NSString *token = [[NSString alloc] initWithBytes:refresh length:refresh_len encoding:NSUTF8StringEncoding] ?: @"";
-        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:@"https://oauth2.googleapis.com/token"]];
-        request.HTTPMethod = @"POST";
-        request.timeoutInterval = 25;
-        [request setValue:@"application/x-www-form-urlencoded" forHTTPHeaderField:@"Content-Type"];
-        request.HTTPBody = [[NSString stringWithFormat:@"grant_type=refresh_token&refresh_token=%@&client_id=%@&client_secret=%@",
-            form_encoded(token), form_encoded(client), form_encoded(secret)] dataUsingEncoding:NSUTF8StringEncoding];
+        [lock lock];
+        OSStatus status = change_own(text_of(account, account_len), text_of(secret, secret_len));
+        [lock unlock];
+        *out_len = status == errSecSuccess ? 0 : copy_text(reason(status), out, cap);
+        return status == errSecSuccess;
+    }
+}
 
-        __block NSDictionary *reply = nil;
-        __block NSInteger code = 0;
-        __block NSString *failure = nil;
-        dispatch_semaphore_t done = dispatch_semaphore_create(0);
-        NSURLSession *session = [NSURLSession sessionWithConfiguration:NSURLSessionConfiguration.ephemeralSessionConfiguration];
-        [[session dataTaskWithRequest:request completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-            failure = error.localizedDescription;
-            code = [response isKindOfClass:NSHTTPURLResponse.class] ? ((NSHTTPURLResponse *)response).statusCode : 0;
-            id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
-            if ([parsed isKindOfClass:NSDictionary.class]) reply = parsed;
-            dispatch_semaphore_signal(done);
-        }] resume];
-        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
-        [session finishTasksAndInvalidate];
-
-        id access = reply[@"access_token"];
-        if (code == 200 && [access isKindOfClass:NSString.class]) {
-            id lifetime = reply[@"expires_in"];
-            *lifetime_s = [lifetime isKindOfClass:NSNumber.class] ? [lifetime longLongValue] : 3600;
-            *out_len = copy_text(access, out, cap);
-            return 1;
-        }
-        if ([reply[@"error"] isEqual:@"invalid_grant"]) {
-            *out_len = copy_text(@"Google sign-in expired or was revoked; sign in again in Settings", out, cap);
-            return -1;
-        }
-        *out_len = copy_text(failure ?: [NSString stringWithFormat:@"Google answered %ld", (long)code], out, cap);
-        return code >= 400 && code < 500 ? -1 : 0;
+void poscar_secret_forget(const uint8_t *account, size_t account_len) {
+    @autoreleasepool {
+        [lock lock];
+        OSStatus status = change_own(text_of(account, account_len), nil);
+        [lock unlock];
+        if (status != errSecSuccess) NSLog(@"Poscar: a saved password was not deleted: %@", reason(status));
     }
 }
 

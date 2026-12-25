@@ -24,6 +24,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
                         s.say("Archived · 3 conversations")
                         s.can_undo_toast = true
                     }
+                    if name == "settings" || name == "add-account" || name == "general" {
+                        s.stored = [poscar.StoredAccount { id: "a", kind: "gmail", name: "Aleksandar", email: "me@x.rs", username: "", imap: poscar.StoredEndpoint { host: "imap.gmail.com", port: 993 }, smtp: poscar.StoredEndpoint { host: "smtp.gmail.com", port: 465 }, signature: "**Aca**" }]
+                        s.has_google = true
+                        s.update_settings(.Open)
+                        if name == "general" { s.update_settings(.Go { page: .General }) }
+                        if name == "add-account" {
+                            s.update_settings(.Go { page: .Add })
+                            s.update_settings(.Provider { index: 3 })
+                            s.update_settings(.Continue)
+                        }
+                        s.set_problem("a", "Login failed: the password was changed")
+                        save(s, .Settings, std.path.join(args[0], "$name$suffix.bmp"))?
+                        continue
+                    }
                     save(s, .Main, std.path.join(args[0], "$name$suffix.bmp"))?
                 }
             }
@@ -38,7 +52,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
 }
 
 /// A name and the keys that lead there; `P` stands for ⌘K and `C` for ⌘P.
-priv const SCREENS: [(str, str); 7] = [("list", "jj"), ("actions", "jP"), ("commands", "C"), ("labels", "L"), ("shortcuts", "?"), ("selected", "xjxjjx"), ("toast", "j")]
+priv const SCREENS: [(str, str) ; 10] = [("settings", ""), ("add-account", ""), ("general", ""), ("list", "jj"), ("actions", "jP"), ("commands", "C"), ("labels", "L"), ("shortcuts", "?"), ("selected", "xjxjjx"), ("toast", "j")]
 
 priv fn message_for(ch: u32) -> poscar.Msg {
     match ch {
@@ -49,9 +63,10 @@ priv fn message_for(ch: u32) -> poscar.Msg {
 }
 
 priv fn save(s: poscar.State, window: poscar.Win, path: str) needs { ui.WindowHost, std.sys.Fs } fails { std.sys.IoError } {
-    let host = ui.Window.open(WIDTH, HEIGHT, "Poscar", if s.is_dark { .Dark } else { .Light }, .Headless {})
+    let (width, height) = if window == .Settings { (800.0f32, 680.0f32) } else { (WIDTH, HEIGHT) }
+    let host = ui.Window.open(width, height, "Poscar", if s.is_dark { .Dark } else { .Light }, .Headless {})
     defer host.close()
-    let scene = ui.Scene.open<poscar.Msg>(1024, WIDTH, HEIGHT)
+    let scene = ui.Scene.open<poscar.Msg>(1024, width, height)
     // Text measured in one frame is laid out in the next.
     for _ in 0..3 {
         scene.pending = .Rebuild(.Msg)

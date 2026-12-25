@@ -4,6 +4,7 @@ namespace poscar
 pub extern service Editors {
     fn attach(draft: u32, title: [u8], body: [u8]) -> i32 = "poscar_compose_attach"
     fn detach(draft: u32) = "poscar_compose_detach"
+    fn set_text(draft: u32, text: [u8]) = "poscar_compose_set_text"
     fn place(draft: u32, x: f32, y: f32, w: f32, h: f32, shows_preview: i32) = "poscar_compose_place"
     fn hide(draft: u32) = "poscar_compose_hide"
     fn focus(draft: u32, in_text: i32) = "poscar_compose_focus"
@@ -85,22 +86,27 @@ priv fn place_editors(mut s: State, mut runner: ui.app.Runner<Win, Msg>) -> Vec<
             s.drafts[i].is_attached = true
             started.push(number)
         }
-        let .Some(index) = runner.find_slot(.Draft(number)) else { continue }
-        let leased = runner.take_slot(index)
-        if move leased is .Some(slot) {
-            let is_shown = false
-            for surface in slot.session.scene.slab.shown.surfaces {
-                let r = surface.rect
-                if surface.slot_id == EDITOR_SLOT && surface.visible {
-                    Editors.place(number, r.x, r.y, r.w, r.h, if s.drafts[i].shows_preview { 1 } else { 0 })
-                    is_shown = true
-                }
-            }
-            if !is_shown { Editors.hide(number) }
-            runner.restore_slot(index, move slot)
-        }
+        place_editor(mut runner, .Draft(number), number, s.drafts[i].shows_preview)
     }
     started
+}
+
+/// Lays an editor onto the slot its window has for it, or hides it when there is none.
+priv fn place_editor(mut runner: ui.app.Runner<Win, Msg>, window: Win, number: u32, shows_preview: bool) needs { Editors } {
+    let .Some(index) = runner.find_slot(window) else { return }
+    let leased = runner.take_slot(index)
+    if move leased is .Some(slot) {
+        let is_shown = false
+        for surface in slot.session.scene.slab.shown.surfaces {
+            let r = surface.rect
+            if surface.slot_id == EDITOR_SLOT && surface.visible {
+                Editors.place(number, r.x, r.y, r.w, r.h, if shows_preview { 1 } else { 0 })
+                is_shown = true
+            }
+        }
+        if !is_shown { Editors.hide(number) }
+        runner.restore_slot(index, move slot)
+    }
 }
 
 /// Carries out what the keys and buttons of compose windows asked for.

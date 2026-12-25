@@ -14,6 +14,7 @@ pub struct FolderState {
 }
 
 /// What an account's mail looks like to the rest of the sync.
+@derive(Eq)
 pub struct Owner { pub id: str, pub email: str, pub is_gmail: bool }
 
 priv const FOLDER_COLUMNS: str = "path, COALESCE(role, ''), synced, uidValidity, maxUid, backfillCursor, backfillDone, highestModSeq"

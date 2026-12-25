@@ -1,0 +1,53 @@
+/// The accounts as every thread sees them. The window changes them, then wakes whom it concerns.
+namespace poscar.sync
+
+/// Threads are started for this many accounts; those without one sleep.
+pub const MAX_ACCOUNTS: u32 = 24
+
+pub struct Roster {
+    pub accounts: Vec<poscar.store.Account> = []
+    /// In the same order as `accounts`.
+    pub logins: Vec<Login> = []
+    /// Grows with every change, which tells whether an index was read before or after it.
+    pub version: u64 = 0
+}
+
+/// The thread of one slot: works for whichever account has it, until that changes.
+pub fn run_slot(slot: u32, roster: std.sync.Mutex<Roster>, path: str, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, Secrets, std.sys.Poll, std.sys.Clock } {
+    let last = ""
+    while true {
+        let login = login_where(roster) { l => l.slot == slot }
+        let previous = login_where(roster) { l => l.owner.id == last }
+        if !last.is_empty() && previous is .None { forget(last, path, events) }
+        if login is .Some(l) {
+            last = l.owner.id.clone()
+            run_account(l, path, events)
+        } else {
+            last = ""
+            wait_for_orders(FIRST_ACCOUNT_QUEUE + slot, 3_600_000)
+            let order: i64 = 0
+            while poscar.net.Queues.pop(FIRST_ACCOUNT_QUEUE + slot, mut order) != 0 {}
+        }
+    }
+}
+
+pub fn login_where(roster: std.sync.Mutex<Roster>, fits: |Login| -> bool) -> Option<Login> {
+    roster.with { mut r =>
+        let found: Option<Login> = .None
+        for l in r.logins {
+            if fits(l) { found = .Some(l.clone()) }
+        }
+        found
+    }
+}
+
+/// Deletes the local mail of a removed account.
+priv fn forget(account: str, path: str, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.net.Queues } {
+    try {
+        let db = poscar.store.open_mail(path)?
+        defer db.close()
+        poscar.store.forget_account(db, account)?
+    } catch {
+        poscar.store.StorageError { message } => report(events, .Problem { account: NO_ACCOUNT, text: "Could not delete the account's mail: $message" })
+    }
+}

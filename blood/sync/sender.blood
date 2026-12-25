@@ -2,21 +2,18 @@
 /// new mail or actions.
 namespace poscar.sync
 
-pub fn run_sender(logins: Vec<Login>, path: str, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, poscar.smtp.Streams, Secrets, std.sys.Poll, std.sys.Clock } {
+pub fn run_sender(roster: std.sync.Mutex<Roster>, path: str, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, poscar.smtp.Streams, Secrets, std.sys.Poll, std.sys.Clock } {
     try {
         let db = poscar.store.open_mail(path)?
         defer db.close()
         poscar.store.mark_interrupted(db)?
         report(events, .OutboxChanged)
-        let tokens: Vec<Token> = []
-        for _ in logins { tokens.push(Token {}) }
-        loop {
+        let tokens: Map<str, Token> = Map.new()
+        while true {
             let order: i64 = 0
-            while poscar.net.Queues.pop(SENDER_QUEUE, mut order) != 0 {
-                if order == STOP { return }
-            }
+            while poscar.net.Queues.pop(SENDER_QUEUE, mut order) != 0 {}
             if poscar.store.claim_message(db, now_ms())? is .Some(queued) {
-                deliver(db, logins, mut tokens, queued, events)?
+                deliver(db, login_where(roster) { l => l.owner.id == queued.account }, mut tokens, queued, events)?
                 // Quitting waits for this, so the copy in Sent is not cut off.
                 report(events, .OutboxChanged)
                 continue
@@ -26,7 +23,7 @@ pub fn run_sender(logins: Vec<Login>, path: str, events: std.sync.Channel<Event>
             let _ = poscar.net.wait_any([poscar.net.Queues.fd(SENDER_QUEUE)], deadline) ?? .None
         }
     } catch {
-        poscar.store.StorageError { message } => report(events, .Problem { account: 0, text: message })
+        poscar.store.StorageError { message } => report(events, .Problem { account: NO_ACCOUNT, text: message })
     }
 }
 
@@ -34,12 +31,9 @@ pub fn run_sender(logins: Vec<Login>, path: str, events: std.sync.Channel<Event>
 /// real time is looked at this often.
 priv const LONGEST_WAIT_MS: i64 = 30_000
 
-priv fn deliver(db: poscar.store.Database, logins: Vec<Login>, mut tokens: Vec<Token>, queued: poscar.store.Queued, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.net.Sockets, poscar.net.Queues, poscar.smtp.Streams, Secrets, std.sys.Poll, std.sys.Clock } fails { poscar.store.StorageError } {
-    let found: Option<u64> = .None
-    for i in 0..logins.len() {
-        if logins[i].owner.id == queued.account { found = .Some(i) }
-    }
-    let error = if found is .Some(i) { send_error(logins[i], mut tokens[i], queued) } else { "Its account is no longer in Poscar" }
+priv fn deliver(db: poscar.store.Database, found: Option<Login>, mut tokens: Map<str, Token>, queued: poscar.store.Queued, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.net.Sockets, poscar.net.Queues, poscar.smtp.Streams, Secrets, std.sys.Poll, std.sys.Clock } fails { poscar.store.StorageError } {
+    let token: Token = tokens.remove(queued.account) ?? Token {}
+    let error = if found is .Some(l) { send_error(l, mut token, queued) } else { "Its account is no longer in Poscar" }
     if !error.is_empty() {
         poscar.store.message_failed(db, queued, error)?
         report(events, .NotSent { outbox: queued.id })
@@ -48,15 +42,15 @@ priv fn deliver(db: poscar.store.Database, logins: Vec<Login>, mut tokens: Vec<T
     }
     poscar.store.message_sent(db, queued.id)?
     report(events, .Sent { outbox: queued.id })
-    let .Some(i) = found else { return }
-    let login = logins[i]
-    if !login.owner.is_gmail { file_copy(db, login, mut tokens[i], queued, events)? }
+    let .Some(login) = found else { return }
+    if !login.owner.is_gmail { file_copy(db, login, mut token, queued, events)? }
     if queued.reply_to is .Some(id) && poscar.store.load_original(db, id)? is .Some(original) && original.uid > 0 {
         let plan = poscar.store.Plan { operations: [.Store { folder: original.folder.clone(), uids: [original.uid.to_u32()], operation: "+FLAGS.SILENT (\\Answered)" }] }
         let _ = poscar.store.add_action(db, "answered-${queued.id}", login.owner.id, plan, "The original was not marked as answered", now_ms())?
     }
     // Brings the sent copy, which takes the place of the one shown while sending.
-    poscar.net.Queues.push(FIRST_ACCOUNT_QUEUE + i.to_u32(), CHECK_MAIL)
+    poscar.net.Queues.push(FIRST_ACCOUNT_QUEUE + login.slot, CHECK_MAIL)
+    tokens.insert(queued.account.clone(), move token)
 }
 
 /// Empty when the server took the message.
@@ -95,5 +89,5 @@ priv fn file_copy(db: poscar.store.Database, login: Login, mut token: Token, que
         poscar.imap.Refused { message } => message
         poscar.imap.ProtocolError { message } => message
     }
-    if !problem.is_empty() { report(events, .Problem { account: 0, text: "Sent, but no copy was saved in Sent: $problem" }) }
+    if !problem.is_empty() { report(events, .Problem { account: NO_ACCOUNT, text: "Sent, but no copy was saved in Sent: $problem" }) }
 }

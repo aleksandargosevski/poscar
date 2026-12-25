@@ -8,11 +8,12 @@ priv const DAY_MS: i64 = 86_400_000
 
 /// The windows: the mail, and one per message being written.
 @derive(Copy, Eq)
-pub enum Win { Main, Draft { number: u32 } }
+pub enum Win { Main, Settings, Draft { number: u32 } }
 
 @derive(Eq)
 pub enum Msg {
     Draft { number: u32, msg: DraftMsg }
+    Settings { msg: SettingsMsg }
     /// Opens a queued message for changes, or sends it now.
     Requeue { row: u64, is_now: bool }
     ShowQueue
@@ -127,6 +128,21 @@ pub struct State {
     priv last_draft: u32 = 0
     pub menu: Option<Menu> = .None
     pub is_hidden: bool = false
+    /// The accounts as they are saved, and the id of the account each thread works for.
+    pub stored: Vec<StoredAccount> = []
+    pub slots: Vec<str> = []
+    /// Version of the accounts the threads know; an index read with others is out of date.
+    pub roster: u64 = 0
+    /// Why accounts cannot be reached, by id.
+    pub problems: Vec<(str, str)> = []
+    pub preferences: Preferences = Preferences {}
+    pub has_google: bool = false
+    pub settings: Option<Settings> = .None
+    pub settings_orders: Vec<SettingsOrder> = []
+    /// The account whose signature is in the native editor, when that is there.
+    pub signature_of: Option<str> = .None
+    /// The page its preview shows.
+    pub signature_preview: str = ""
     pub is_quitting: bool = false
     /// Quit without waiting for anything.
     pub must_quit: bool = false
@@ -189,6 +205,7 @@ pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Hide => s.is_hidden = true
         .ShowWindow => s.show_window()
         .Quit => s.quit()
+        .Settings { msg } => s.update_settings(move msg)
         .Reveal { message } => s.reveal(message)
         .Read(selection) => if selection == s.selection && s.is_open { s.pending.is_read = true }
         .ToastDone(number) => if number == s.toast_number { s.toast = "" }
@@ -224,6 +241,14 @@ pub fn State.take_index(mut s: State, move index: poscar.store.Index) {
         if s.checked.contains(thread.id) { marked.push(s.index.entries[thread.latest.to_u64()].id) }
     }
     s.mailbox = s.index.translate(s.mailbox, index)
+    for i in 0..s.drafts.len() {
+        for j in 0..index.accounts.len() {
+            if index.accounts[j].id == s.index.accounts[s.drafts[i].account.to_u64()].id {
+                s.drafts[i].account = j.to_u32()
+                break
+            }
+        }
+    }
     s.index = move index
     s.checked = Set.new()
     for id in marked {
@@ -638,7 +663,7 @@ priv fn State.open(mut s: State) {
     s.is_open = true
     s.selection += 1
     s.focused = 0
-    s.shows_images = false
+    s.shows_images = s.preferences.loads_images
     s.pending.open = true
 }
 

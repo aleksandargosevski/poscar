@@ -16,7 +16,8 @@ pub enum Kind {
 @derive(Copy, Eq)
 pub struct Mailbox { pub account: Option<u32> = .None, pub kind: Kind = .Inbox }
 
-pub struct Account { pub id: str, pub email: str, pub name: str, pub color: u32, pub is_gmail: bool, pub is_unified: bool = true, pub signature: str = "", pub is_signature_html: bool = false }
+@derive(Eq)
+pub struct Account { pub id: str, pub email: str, pub name: str, pub color: u32, pub is_gmail: bool, pub is_unified: bool = true, pub signature: str = "", pub is_signature_html: bool = false, pub slot: u32 = 0 }
 
 /// What new mail from this account ends with.
 pub fn Account.composed_signature(a: Account) -> Option<poscar.mail.Signature> {
@@ -149,6 +150,13 @@ pub fn Index.load(db: Database, move accounts: Vec<Account>, limit: Option<u64>)
     index
 }
 
+/// An index without mail.
+pub fn Index.of(accounts: Vec<Account>) -> Index {
+    let index = Index { accounts: accounts.clone() }
+    for _ in accounts { index.label_ids.push(Map.new()) }
+    index
+}
+
 /// `count` unread one-message conversations in one Gmail inbox, a minute apart; for tests.
 pub fn Index.sample(count: i64) -> Index {
     let index = Index { accounts: [Account { id: "a", email: "me@x.rs", name: "Me", color: 0, is_gmail: true }], label_ids: [Map.new()], label_sets: [[]] }
@@ -249,6 +257,18 @@ pub fn Index.apply(mut index: Index, id: i64, flags: Flags) {
     index.entries[position.to_u64()] = Entry { seen: flags.seen, flagged: flags.flagged, is_hidden: flags.hidden, is_in_inbox: flags.labels.contains(LABEL_INBOX), labels, ..entry }
 }
 
+/// Takes over names, colours and the like, and accounts added at the end, which have no mail yet.
+/// Returns whether that was all; other changes need the index read again.
+pub fn Index.update_accounts(mut index: Index, accounts: Vec<Account>) -> bool {
+    if accounts.len() < index.accounts.len() { return false }
+    for i in 0..index.accounts.len() {
+        if accounts[i].id != index.accounts[i].id { return false }
+    }
+    for _ in index.accounts.len()..accounts.len() { index.label_ids.push(Map.new()) }
+    index.accounts = accounts.clone()
+    true
+}
+
 /// Where a message is in `entries`.
 pub fn Index.position(index: Index, id: i64) -> Option<u32> { index.positions.get_cloned(id) }
 
@@ -267,13 +287,19 @@ pub fn Index.labels(index: Index, account: Option<u32>) -> Vec<u32> {
 
 /// The same mailbox in an index read later, where folders may have other positions.
 pub fn Index.translate(index: Index, mailbox: Mailbox, newer: Index) -> Mailbox {
-    let .Label { folder } = mailbox.kind else { return mailbox }
+    let account: Option<u32> = .None
+    if mailbox.account is .Some(number) {
+        for i in 0..newer.accounts.len() {
+            if newer.accounts[i].id == index.accounts[number.to_u64()].id { account = .Some(i.to_u32()) }
+        }
+    }
+    let .Label { folder } = mailbox.kind else { return Mailbox { account, ..mailbox } }
     let old = index.folders[folder.to_u64()]
     for i in 0..newer.folders.len() {
-        if newer.folders[i].account == old.account && newer.folders[i].path == old.path { return Mailbox { kind: .Label { folder: i.to_u32() }, ..mailbox } }
+        if account == .Some(newer.folders[i].account) && newer.folders[i].path == old.path { return Mailbox { account, kind: .Label { folder: i.to_u32() } } }
     }
     // The label was deleted on the server.
-    Mailbox { kind: .Inbox, ..mailbox }
+    Mailbox { account, kind: .Inbox }
 }
 
 /// The folders actions of this account move mail between, while `viewed` is on screen.

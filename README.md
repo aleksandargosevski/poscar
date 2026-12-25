@@ -180,8 +180,8 @@ opening mail is immediate. Preloading never marks mail as read or loads remote i
 
 ### Blood version
 
-`blood/` is a rewrite in [Blood](https://github.com/anomalyco/blood) that is still missing
-settings, account setup and the attachment library. It needs macOS 15 and works on its own copy of the mail:
+`blood/` is a rewrite in [Blood](https://github.com/anomalyco/blood) that still lacks
+custom shortcuts and the attachment library. It needs macOS 15 and works on its own copy of the mail:
 
 ```sh
 ./scripts/build-blood.sh --seed --run   # copy the Swift app's accounts and mail, build and start
@@ -199,6 +199,10 @@ windows are drawn in Blood, with a native text editor laid over them (`native/po
 
 Closing the window leaves the app running in the menu bar (`native/poscar_system.m`), which also has
 notifications and the global ⌃⌥M. That shortcut stays with the Swift app while both run.
+
+Accounts are added, changed and removed while the app runs: threads look theirs up in a shared roster
+(`sync/roster.blood`). New passwords and Google sign-ins go to a keychain item of its own; the Swift
+app's is only read.
 
 Two tools check the app without opening a window: `tools/pictures.blood` draws its screens into files
 and `tools/rehearsal.blood` presses keys against `tools/imap_server.py`.

@@ -163,3 +163,21 @@ test "keys and clicks work while something is said at the bottom" {
     d.input(.Up { x: 700.0, y: 180.0 })
     assert d.state.is_open && d.state.selected == 0
 }
+
+test "settings are typed into, and their keys work" {
+    let s = State.sample(1, 600.0)
+    s.stored = [StoredAccount { id: "a", kind: "imap", name: "Aca", email: "me@x.rs", username: "", imap: StoredEndpoint { host: "m", port: 993 }, smtp: StoredEndpoint { host: "m", port: 465 } }]
+    s.update_settings(.Open)
+    let scene = ui.Scene.open<Msg>(256, 800.0, 680.0)
+    let shell = ui.FakeShell {}
+    let inputs: Vec<ui.Input> = [.Focus { id: ui.key("settings").child("page").child("name").child("field") }, .Key { key: ui.KeyIn.End }, .Commit { text: " G" }, .Key { key: ui.KeyIn.Char { ch: 'n' }, mods: ui.Mods { cmd: true } }]
+    for input in inputs {
+        let _ = scene.step_with(s, mut shell, ui.OutlineText {}, { s, mut v => draw(.Settings, s, mut v) })
+        scene.input_with(mut s, input, { s, mut v => draw(.Settings, s, mut v) }, { mut s, move msg, move cmds =>
+            s.update(move msg, mut cmds)
+            cmds
+        })
+    }
+    assert s.stored[0].name == "Aca G"
+    assert s.settings is .Some(settings) && settings.page == .Add
+}

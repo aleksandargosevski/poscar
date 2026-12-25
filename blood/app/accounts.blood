@@ -1,0 +1,110 @@
+/// The accounts and preferences on disk. `accounts.json` has the Swift app's format.
+namespace poscar
+
+@derive(std.Json, Eq)
+pub struct StoredEndpoint { pub host: str, pub port: u16, pub security: str = "tls" }
+
+@derive(std.Json, Eq)
+pub struct StoredAccount {
+    pub id: str
+    pub kind: str
+    pub name: str
+    pub email: str
+    pub username: str
+    pub imap: StoredEndpoint
+    pub smtp: StoredEndpoint
+    pub signature: str = ""
+    pub signatureFormat: Option<str> = .None
+    pub authMethod: Option<str> = .None
+    pub colorIndex: u64 = 0
+    pub customColor: Option<str> = .None
+    pub hiddenFromUnified: Option<bool> = .None
+    pub notificationsEnabled: bool = true
+}
+
+@derive(std.Json, Eq)
+pub struct Preferences { pub loads_images: bool = false, pub is_in_menu_bar: bool = true, pub has_hot_key: bool = true }
+
+/// Indices are stored in accounts.json, so colours are only ever appended.
+pub const ACCOUNT_COLORS: [u32; 13] = [0x3b82f6, 0xf97316, 0x22c55e, 0xec4899, 0x8b5cf6, 0x14b8a6, 0xef4444, 0xa16207, 0x4f46e5, 0x0ea5e9, 0x84cc16, 0xf59e0b, 0x64748b]
+
+pub fn StoredAccount.is_gmail(a: StoredAccount) -> bool { a.kind == "gmail" }
+pub fn StoredAccount.uses_google(a: StoredAccount) -> bool { (a.authMethod ?? "") == "googleOAuth" }
+pub fn StoredAccount.is_unified(a: StoredAccount) -> bool { !(a.hiddenFromUnified ?? false) }
+pub fn StoredAccount.is_signature_html(a: StoredAccount) -> bool { (a.signatureFormat ?? "") == "html" }
+
+pub fn StoredAccount.color(a: StoredAccount) -> u32 {
+    if a.customColor is .Some(hex) && parse_color(hex) is .Some(color) { return color }
+    ACCOUNT_COLORS[a.colorIndex % ACCOUNT_COLORS.len()]
+}
+
+pub fn StoredAccount.account(a: StoredAccount, slot: u32) -> poscar.store.Account {
+    poscar.store.Account {
+        id: a.id.clone()
+        email: a.email.clone()
+        name: a.name.clone()
+        color: a.color()
+        is_gmail: a.is_gmail()
+        is_unified: a.is_unified()
+        signature: a.signature.clone()
+        is_signature_html: a.is_signature_html()
+        slot
+    }
+}
+
+pub fn StoredAccount.login(a: StoredAccount, slot: u32) -> poscar.sync.Login {
+    poscar.sync.Login {
+        slot
+        owner: poscar.sync.Owner { id: a.id.clone(), email: a.email.clone(), is_gmail: a.is_gmail() }
+        host: a.imap.host.clone()
+        port: a.imap.port
+        username: a.username.clone()
+        uses_google: a.uses_google()
+        smtp: poscar.smtp.Server {
+            host: a.smtp.host.clone()
+            port: a.smtp.port
+            security: if a.smtp.host == poscar.sync.TEST_HOST { .None } else if a.smtp.security == "startTLS" { .StartTls } else { .Tls }
+            username: a.username.clone()
+        }
+    }
+}
+
+/// `#f97316` as a number.
+pub fn parse_color(hex: str) -> Option<u32> {
+    if hex.len() != 7 || !hex.starts_with("#") { return .None }
+    let at: u64 = 1
+    let value: Option<u64> = try std.bytes.parse_u64(hex, 16, mut at)
+    if value is .Some(rgb) && at == 7 { .Some(rgb.to_u32()) } else { .None }
+}
+
+/// No file means no accounts yet. One that cannot be read is an error, not an empty list, which
+/// would be saved over it.
+pub fn read_accounts(directory: str) -> Vec<StoredAccount> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = std.path.join(directory, "accounts.json")
+    if !std.sys.Fs.exists(path)? { return [] }
+    std.json.decode<Vec<StoredAccount>>(std.sys.Fs.read_text(path)?)?
+}
+
+pub fn write_accounts(directory: str, accounts: Vec<StoredAccount>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_whole(std.path.join(directory, "accounts.json"), std.json.encode_pretty(accounts))?
+}
+
+/// Preferences that cannot be read are the usual ones.
+pub fn read_preferences(directory: str) -> Preferences needs { std.sys.Fs } {
+    try { std.json.decode<Preferences>(std.sys.Fs.read_text(std.path.join(directory, "preferences.json"))?)? } catch {
+        std.sys.IoError { .. } | std.Malformed | std.json.Bad => Preferences {}
+    }
+}
+
+pub fn write_preferences(directory: str, preferences: Preferences) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_whole(std.path.join(directory, "preferences.json"), std.json.encode_pretty(preferences))?
+}
+
+/// The old file stays whole until the new one is.
+priv fn write_whole(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let draft = "$path.new"
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(text)
+    std.sys.Fs.write(draft, bytes.into_vec())?
+    std.sys.Fs.rename(draft, path)?
+}

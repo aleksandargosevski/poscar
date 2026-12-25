@@ -1,0 +1,405 @@
+/// The settings window: accounts, a new account and preferences. Changes apply at once.
+namespace poscar
+
+@derive(Eq)
+pub enum Page { Account { id: str }, Add, General }
+
+@derive(Copy, Eq)
+pub enum FormField { Name, Email, Username, ImapHost, ImapPort, SmtpHost, SmtpPort }
+
+/// A new account as it is typed in.
+pub struct Form {
+    pub provider: u64 = 0
+    pub name: str = ""
+    pub email: str = ""
+    pub username: str = ""
+    pub imap_host: str = ""
+    pub imap_port: str = "993"
+    pub smtp_host: str = ""
+    pub smtp_port: str = "465"
+    pub is_start_tls: bool = false
+}
+
+pub struct Settings {
+    pub page: Page
+    pub form: Form = Form {}
+    /// What is waited for, empty for nothing.
+    pub busy: str = ""
+    pub steps: Vec<poscar.sync.Step> = []
+    pub error: str = ""
+    /// The account whose sign-in is being tried, when it is not among the others yet.
+    pub adding: Option<StoredAccount> = .None
+    /// The id the current try is for; answers to earlier ones are ignored.
+    pub trying: str = ""
+    pub hex: str = ""
+    pub shows_preview: bool = false
+}
+
+@derive(Eq)
+pub enum SettingsMsg {
+    Open
+    Close
+    Go { page: Page }
+    /// To the page this far down the list.
+    Step { by: i64 }
+    Rename { text: str }
+    Color { index: u64 }
+    Hex { text: str }
+    ToggleNews
+    ToggleUnified
+    ToggleHtml
+    TogglePreview
+    /// Up or down in the list of accounts.
+    Move { by: i64 }
+    Check
+    NewPassword
+    /// Through Google, for this account or a new one.
+    SignIn
+    Cancel
+    Remove
+    Provider { index: u64 }
+    Fill { field: FormField, text: str }
+    ToggleStartTls
+    /// The form is filled in; ask for the password.
+    Continue
+    ToggleImages
+    ToggleMenuBar
+    ToggleHotKey
+    OpenNotifications
+    ShowFiles
+}
+
+/// What the main loop does for the settings.
+pub enum SettingsOrder {
+    /// Write the accounts and tell the threads; `restart` is an account whose sign-in changed.
+    Save { restart: str }
+    SavePreferences
+    AskPassword { title: str, help: str }
+    Ask { question: str, detail: str, button: str, answer: str }
+    Try { job: poscar.sync.Job }
+    /// Signs in with Google; empty for a new account.
+    Google { id: str, email: str }
+    Cancel
+    OpenNotifications
+    ShowFiles
+}
+
+/// Name, IMAP host, SMTP host, port and security, and where its password comes from.
+pub const PROVIDERS: [(str, str, str, u16, str, str); 4] = [
+    ("Gmail", "imap.gmail.com", "smtp.gmail.com", 465, "tls", "Use an App Password: Google Account → Security → 2-Step Verification → App passwords.")
+    ("iCloud", "imap.mail.me.com", "smtp.mail.me.com", 587, "startTLS", "Use an app-specific password from account.apple.com.")
+    ("Fastmail", "imap.fastmail.com", "smtp.fastmail.com", 465, "tls", "Use an app password: Fastmail → Settings → Privacy & Security.")
+    ("Other", "", "", 465, "tls", "The password is kept in the macOS keychain.")
+]
+pub const OTHER_PROVIDER: u64 = 3
+
+pub fn State.account_position(s: State, id: str) -> Option<u64> {
+    for i in 0..s.stored.len() {
+        if s.stored[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// The account whose page is open.
+pub fn State.edited(s: State) -> Option<u64> {
+    if s.settings is .Some(settings) && settings.page is .Account { id } { s.account_position(id) } else { .None }
+}
+
+pub fn State.problem_of(s: State, id: str) -> str {
+    for (account, text) in s.problems {
+        if account == id { return text.clone() }
+    }
+    ""
+}
+
+pub fn State.set_problem(mut s: State, id: str, text: str) {
+    s.problems.retain { entry => entry.0 != id }
+    if !text.is_empty() { s.problems.push((id.clone(), text.clone())) }
+}
+
+pub fn State.update_settings(mut s: State, move msg: SettingsMsg) {
+    if msg == .Open && s.settings is .None {
+        let page: Page = if s.stored.is_empty() { .Add } else { .Account { id: s.stored[(s.mailbox.account ?? 0).to_u64() % s.stored.len()].id.clone() } }
+        s.settings = .Some(Settings { page })
+        s.fill_page()
+        return
+    }
+    if msg == .Close {
+        if s.settings is .Some(settings) && !settings.busy.is_empty() { s.settings_orders.push(.Cancel) }
+        s.settings = .None
+        return
+    }
+    if s.settings is .None { return }
+    match move msg {
+        .Open | .Close => {}
+        .Go { page } => s.go_to(page)
+        .Step { by } => {
+            let pages = s.pages()
+            for i in 0..pages.len() {
+                if s.settings is .Some(now) && now.page == pages[i] {
+                    let target = i.to_i64() + by
+                    if target >= 0 && target < pages.len().to_i64() { s.go_to(pages[target.to_u64()]) }
+                    break
+                }
+            }
+        }
+        .Rename { text } => s.edit { mut a => a.name = text.clone() }
+        .Color { index } => {
+            s.edit { mut a =>
+                a.colorIndex = index
+                a.customColor = .None
+            }
+            s.fill_page()
+        }
+        .Hex { text } => {
+            let hex = std.text.lower(text.trim())
+            if !hex.is_empty() && !hex.starts_with("#") { hex = "#$hex" }
+            if parse_color(hex) is .Some(_) { s.edit { mut a => a.customColor = .Some(hex.clone()) } }
+            s.change_settings { mut now => now.hex = text.clone() }
+        }
+        .ToggleNews => s.edit { mut a => a.notificationsEnabled = !a.notificationsEnabled }
+        .ToggleUnified => s.edit { mut a => a.hiddenFromUnified = if a.is_unified() { .Some(true) } else { .None } }
+        .ToggleHtml => s.edit { mut a => a.signatureFormat = .Some(if a.is_signature_html() { "markdown" } else { "html" }) }
+        .TogglePreview => s.change_settings { mut now => now.shows_preview = !now.shows_preview }
+        .Move { by } => if s.edited() is .Some(at) {
+            let target = at.to_i64() + by
+            if target >= 0 && target < s.stored.len().to_i64() {
+                s.stored.swap(at, target.to_u64())
+                s.settings_orders.push(.Save { restart: "" })
+            }
+        }
+        .Check => if s.edited() is .Some(at) {
+            let account = s.stored[at].clone()
+            s.start_try(account.id, "Checking…")
+            s.settings_orders.push(.Try { job: .Check { login: account.login(0), password: .None } })
+        }
+        .NewPassword => if s.edited() is .Some(at) {
+            let account = s.stored[at].clone()
+            s.settings_orders.push(.AskPassword { title: "New password for ${account.email}", help: PROVIDERS[provider_of(account)].5.clone() })
+        }
+        .SignIn => {
+            let (id, email) = if s.edited() is .Some(at) { (s.stored[at].id.clone(), s.stored[at].email.clone()) } else { ("", "") }
+            s.start_try(id, "Waiting for the browser…")
+            s.settings_orders.push(.Google { id, email })
+        }
+        .Cancel => {
+            s.settings_orders.push(.Cancel)
+            s.start_try("", "")
+        }
+        .Remove => if s.edited() is .Some(at) {
+            let email = s.stored[at].email.clone()
+            for d in s.drafts {
+                if s.index.accounts[d.account.to_u64()].id == s.stored[at].id {
+                    return s.change_settings { mut now => now.error = "Send or discard the message you are writing from $email first" }
+                }
+            }
+            s.settings_orders.push(.Ask { question: "Remove $email?", detail: "Its mail and password are deleted from this Mac. Nothing changes on the server.", button: "Remove", answer: "remove" })
+        }
+        .Provider { index } => s.change_settings { mut now =>
+            now.form.provider = index
+            now.error = ""
+            now.steps = []
+        }
+        .Fill { field, text } => s.change_settings { mut now => now.form.fill(field, text) }
+        .ToggleStartTls => s.change_settings { mut now =>
+            now.form.is_start_tls = !now.form.is_start_tls
+            now.form.smtp_port = if now.form.is_start_tls { "587" } else { "465" }
+        }
+        .Continue => s.start_adding()
+        .ToggleImages => {
+            s.preferences.loads_images = !s.preferences.loads_images
+            s.settings_orders.push(.SavePreferences)
+        }
+        .ToggleMenuBar => {
+            s.preferences.is_in_menu_bar = !s.preferences.is_in_menu_bar
+            s.settings_orders.push(.SavePreferences)
+        }
+        .ToggleHotKey => {
+            s.preferences.has_hot_key = !s.preferences.has_hot_key
+            s.settings_orders.push(.SavePreferences)
+        }
+        .OpenNotifications => s.settings_orders.push(.OpenNotifications)
+        .ShowFiles => s.settings_orders.push(.ShowFiles)
+    }
+}
+
+/// The password from the sheet, for the new account or a new one for the open page.
+pub fn State.take_password(mut s: State, password: str) {
+    if password.is_empty() { return }
+    let adding: Option<StoredAccount> = if s.settings is .Some(settings) { settings.adding.clone() } else { .None }
+    let account = if s.edited() is .Some(at) { s.stored[at].clone() } else if adding is .Some(a) { a.clone() } else { return }
+    // App passwords are shown in groups, and pasted with the spaces.
+    let typed = if account.is_gmail() { password.replace(" ", "") } else { password.clone() }
+    account.authMethod = .Some("password")
+    s.start_try(account.id, "Signing in…")
+    s.settings_orders.push(.Try { job: .Check { login: account.login(0), password: .Some(typed) } })
+}
+
+pub fn State.finish_try(mut s: State, outcome: poscar.sync.Outcome) {
+    let .Some(settings) = s.settings else { return }
+    let adding = settings.adding.clone()
+    let trying = settings.trying.clone()
+    match outcome {
+        .Failed { id, reason } => if id == trying {
+            s.start_try("", "")
+            s.change_settings { mut now => now.error = reason.clone() }
+        }
+        .Checked { id, steps, is_new_password } => {
+            if id != trying { return }
+            s.start_try("", "")
+            s.change_settings { mut now => now.steps = steps.clone() }
+            if !poscar.sync.all_ok(steps) { return }
+            if adding is .Some(account) && account.id == id { return s.add_account(account) }
+            if s.account_position(id) is .Some(at) {
+                if is_new_password { s.stored[at].authMethod = .Some("password") }
+                s.set_problem(id, "")
+                s.settings_orders.push(.Save { restart: id.clone() })
+            }
+        }
+        .SignedIn { id, email, name } => {
+            if id != trying { return }
+            s.start_try("", "")
+            if s.account_position(id) is .Some(at) {
+                s.stored[at].authMethod = .Some("googleOAuth")
+                s.set_problem(id, "")
+                s.settings_orders.push(.Save { restart: id.clone() })
+            } else {
+                s.add_account(gmail_account(id, email, if name.is_empty() { email } else { name }, "googleOAuth"))
+            }
+        }
+    }
+}
+
+/// Removes the account whose page is open; its thread deletes the mail.
+pub fn State.remove_account(mut s: State) {
+    let .Some(at) = s.edited() else { return }
+    let id = s.stored[at].id.clone()
+    s.stored.retain { a => a.id != id }
+    s.set_problem(id, "")
+    s.settings_orders.push(.Save { restart: "" })
+    s.settings_orders.push(.Try { job: .Forget { id } })
+    s.go_to(if s.stored.is_empty() { .Add } else { .Account { id: s.stored[std.num.min(at, s.stored.len() - 1)].id.clone() } })
+}
+
+/// The account from the form, or what is missing in it.
+pub fn Form.account(f: Form, id: str) -> Result<StoredAccount, str> {
+    let email = f.email.trim()
+    if !(poscar.mail.Address { email: email.clone() }).is_valid() { return .Err("Enter a valid email address") }
+    let name = if f.name.trim_view().is_empty() { email.clone() } else { f.name.trim() }
+    if f.provider == 0 { return .Ok(gmail_account(id, email, name, "password")) }
+    let (_, imap, smtp, port, security, _) = PROVIDERS[f.provider]
+    if f.provider != OTHER_PROVIDER {
+        return .Ok(StoredAccount { id: id.clone(), kind: "imap", name, username: email.clone(), email, imap: StoredEndpoint { host: imap.clone(), port: 993 }, smtp: StoredEndpoint { host: smtp.clone(), port, security: security.clone() } })
+    }
+    let imap_port = std.num.parse_u64(f.imap_port.trim()) ?? 0
+    let smtp_port = std.num.parse_u64(f.smtp_port.trim()) ?? 0
+    if f.imap_host.trim_view().is_empty() || f.smtp_host.trim_view().is_empty() { return .Err("Enter the IMAP and SMTP servers") }
+    if imap_port == 0 || imap_port > 65535 || smtp_port == 0 || smtp_port > 65535 { return .Err("Enter valid ports") }
+    .Ok(StoredAccount {
+        id: id.clone(), kind: "imap", name, username: if f.username.trim_view().is_empty() { email.clone() } else { f.username.trim() }, email
+        imap: StoredEndpoint { host: f.imap_host.trim(), port: imap_port.to_u16() }
+        smtp: StoredEndpoint { host: f.smtp_host.trim(), port: smtp_port.to_u16(), security: if f.is_start_tls { "startTLS" } else { "tls" } }
+    })
+}
+
+/// The pages in the order they are listed.
+pub fn State.pages(s: State) -> Vec<Page> {
+    let out: Vec<Page> = []
+    for a in s.stored { out.push(.Account { id: a.id.clone() }) }
+    out.push(.Add)
+    out.push(.General)
+    out
+}
+
+/// Position in `PROVIDERS`.
+pub fn provider_of(a: StoredAccount) -> u64 {
+    for i in 0..OTHER_PROVIDER {
+        if PROVIDERS[i].1 == a.imap.host { return i }
+    }
+    OTHER_PROVIDER
+}
+
+priv fn gmail_account(id: str, email: str, name: str, method: str) -> StoredAccount {
+    let (_, imap, smtp, port, security, _) = PROVIDERS[0]
+    StoredAccount { id: id.clone(), kind: "gmail", name: name.clone(), email: email.clone(), username: email.clone(), imap: StoredEndpoint { host: imap.clone(), port: 993 }, smtp: StoredEndpoint { host: smtp.clone(), port, security: security.clone() }, authMethod: .Some(method.clone()) }
+}
+
+priv fn Form.fill(mut f: Form, field: FormField, text: str) {
+    match field {
+        .Name => f.name = text.clone()
+        .Email => f.email = text.clone()
+        .Username => f.username = text.clone()
+        .ImapHost => f.imap_host = text.clone()
+        .ImapPort => f.imap_port = text.clone()
+        .SmtpHost => f.smtp_host = text.clone()
+        .SmtpPort => f.smtp_port = text.clone()
+    }
+}
+
+priv fn State.start_adding(mut s: State) {
+    let .Some(settings) = s.settings else { return }
+    match settings.form.account("new") {
+        .Err(problem) => s.change_settings { mut now => now.error = problem.clone() }
+        .Ok(account) => {
+            for other in s.stored {
+                if other.email.eq_ignore_ascii_case(account.email) { return s.change_settings { mut now => now.error = "${account.email} is already added" } }
+            }
+            let provider = settings.form.provider
+            s.change_settings { mut now =>
+                now.adding = .Some(account.clone())
+                now.error = ""
+            }
+            s.settings_orders.push(.AskPassword { title: "Password for ${account.email}", help: PROVIDERS[provider].5.clone() })
+        }
+    }
+}
+
+priv fn State.add_account(mut s: State, account: StoredAccount) {
+    if s.stored.len() >= poscar.sync.MAX_ACCOUNTS.to_u64() { return s.change_settings { mut now => now.error = "Poscar has room for ${poscar.sync.MAX_ACCOUNTS} accounts" } }
+    let added = account.clone()
+    added.colorIndex = s.stored.len() % ACCOUNT_COLORS.len()
+    s.stored.push(added)
+    s.settings_orders.push(.Save { restart: account.id.clone() })
+    s.change_settings { mut now =>
+        now.adding = .None
+        now.form = Form {}
+    }
+    s.go_to(.Account { id: account.id.clone() })
+}
+
+priv fn State.start_try(mut s: State, id: str, busy: str) {
+    s.change_settings { mut now =>
+        now.trying = id.clone()
+        now.busy = busy.clone()
+        now.steps = []
+        now.error = ""
+    }
+}
+
+priv fn State.go_to(mut s: State, page: Page) {
+    s.change_settings { mut now =>
+        now.page = page.clone()
+        now.steps = []
+        now.error = ""
+        now.shows_preview = false
+    }
+    s.fill_page()
+}
+
+priv fn State.fill_page(mut s: State) {
+    let hex = if s.edited() is .Some(at) { s.stored[at].customColor ?? "" } else { "" }
+    s.change_settings { mut now => now.hex = hex.clone() }
+}
+
+/// Changes the account whose page is open.
+priv fn State.edit(mut s: State, change: |mut StoredAccount| -> ()) {
+    let .Some(at) = s.edited() else { return }
+    change(mut s.stored[at])
+    s.settings_orders.push(.Save { restart: "" })
+}
+
+pub fn State.change_settings(mut s: State, change: |mut Settings| -> ()) {
+    let .Some(settings) = std.mem.replace(mut s.settings, .None) else { return }
+    change(mut settings)
+    s.settings = .Some(move settings)
+}

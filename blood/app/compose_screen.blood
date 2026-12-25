@@ -4,7 +4,7 @@ namespace poscar
 pub const EDITOR_SLOT: u32 = 2
 priv const LABEL_WIDTH: f32 = 64.0
 /// Fields show their name while they are empty; here it already stands beside them.
-priv const NO_PLACEHOLDER: str = " "
+pub const NO_PLACEHOLDER: str = " "
 priv const LINE_HEIGHT: f32 = 36.0
 priv const TOKEN_HEIGHT: f32 = 24.0
 

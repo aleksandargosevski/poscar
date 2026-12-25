@@ -1,0 +1,141 @@
+/// What the settings need from the disk, the threads and macOS.
+namespace poscar
+
+/// The number the signature editor has among the compose windows, which start at 1.
+pub const SIGNATURE_EDITOR: u32 = 0
+
+/// The accounts as the threads get them. Every account keeps its thread for as long as it exists.
+pub fn State.new_roster(mut s: State) -> poscar.sync.Roster {
+    for i in 0..s.slots.len() {
+        if s.account_position(s.slots[i]) is .None { s.slots[i] = "" }
+    }
+    s.roster += 1
+    let out = poscar.sync.Roster { version: s.roster }
+    for a in s.stored {
+        let slot = slot_of(mut s.slots, a.id)
+        out.accounts.push(a.account(slot))
+        out.logins.push(a.login(slot))
+    }
+    out
+}
+
+priv fn slot_of(mut slots: Vec<str>, id: str) -> u32 {
+    let free: Option<u64> = .None
+    for i in 0..slots.len() {
+        if slots[i] == id { return i.to_u32() }
+        if slots[i].is_empty() && free is .None { free = .Some(i) }
+    }
+    if free is .Some(i) {
+        slots[i] = id.clone()
+        return i.to_u32()
+    }
+    slots.push(id.clone())
+    (slots.len() - 1).to_u32()
+}
+
+/// Writes the accounts and hands them to the threads. Those whose sign-in changed start over.
+priv fn save_accounts(mut s: State, directory: str, roster: std.sync.Mutex<poscar.sync.Roster>, restart: str) needs { poscar.net.Queues, std.sys.Fs } {
+    try { write_accounts(directory, s.stored)? } catch {
+        std.sys.IoError { path, .. } => s.change_settings { mut now => now.error = "Could not write $path" }
+    }
+    let newer = s.new_roster()
+    let older = roster.with { mut r => std.mem.replace(mut r.logins, newer.logins.clone()) }
+    roster.with { mut r =>
+        r.accounts = newer.accounts.clone()
+        r.version = newer.version
+    }
+    for slot in 0..poscar.sync.MAX_ACCOUNTS {
+        let before = login_in(older, slot)
+        let after = login_in(newer.logins, slot)
+        let is_restarted = after is .Some(l) && l.owner.id == restart
+        if before != after || is_restarted { poscar.net.Queues.push(poscar.sync.FIRST_ACCOUNT_QUEUE + slot, poscar.sync.RELOAD) }
+    }
+    if s.index.update_accounts(newer.accounts) { s.relist() }
+    poscar.net.Queues.push(poscar.sync.LOADER_QUEUE, 0)
+}
+
+priv fn login_in(logins: Vec<poscar.sync.Login>, slot: u32) -> Option<poscar.sync.Login> {
+    for l in logins {
+        if l.slot == slot { return .Some(l.clone()) }
+    }
+    .None
+}
+
+priv fn run_settings_orders(mut s: State, directory: str, roster: std.sync.Mutex<poscar.sync.Roster>, jobs: std.sync.Channel<poscar.sync.Job>) needs { poscar.store.SQLite, poscar.net.Queues, poscar.sync.Secrets, Editors, WebViews, System, std.sys.Fs, std.sys.Random } fails { poscar.store.StorageError } {
+    for order in std.mem.take(mut s.settings_orders) {
+        match order {
+            .Save { restart } => save_accounts(mut s, directory, roster, restart)
+            .SavePreferences => {
+                apply_preferences(s)
+                try { write_preferences(directory, s.preferences)? } catch {
+                    std.sys.IoError { path, .. } => s.change_settings { mut now => now.error = "Could not write $path" }
+                }
+            }
+            .AskPassword { title, help } => {
+                // Only now does a new account need an id of its own.
+                let id = new_action_id()?
+                s.change_settings { mut now => if now.adding is .Some(a) { now.adding = .Some(StoredAccount { id: id.clone(), ..a.clone() }) } }
+                System.ask_password(title, help)
+            }
+            .Ask { question, detail, button, answer } => System.ask(question, detail, button, answer)
+            .Try { job } => start_job(jobs, job.clone())
+            .Google { id, email } => {
+                let account = if id.is_empty() { new_action_id()? } else { id.clone() }
+                s.change_settings { mut now => now.trying = account.clone() }
+                let taken: Vec<str> = []
+                for a in s.stored {
+                    if a.id != id { taken.push(a.email.clone()) }
+                }
+                start_job(jobs, .Google { id: account, email: email.clone(), taken })
+            }
+            .Cancel => poscar.sync.Secrets.google_cancel()
+            .OpenNotifications => System.open_notifications()
+            .ShowFiles => { let _ = WebViews.open_file(std.path.join(directory, "mail.sqlite"), 1) }
+        }
+    }
+}
+
+priv fn start_job(jobs: std.sync.Channel<poscar.sync.Job>, move job: poscar.sync.Job) needs { poscar.net.Queues } {
+    let _ = jobs.send(move job)
+    poscar.net.Queues.push(poscar.sync.SETUP_QUEUE, 0)
+}
+
+priv fn apply_preferences(s: State) needs { System } {
+    System.set_menu_bar(if s.preferences.is_in_menu_bar { 1 } else { 0 })
+    System.set_hot_key(if s.preferences.has_hot_key { 1 } else { 0 })
+}
+
+/// Keeps the native signature editor with the account on show, and what is typed with the account.
+priv fn tend_signature(mut s: State, mut runner: ui.app.Runner<Win, Msg>) needs { Editors } {
+    if s.signature_of is .Some(id) {
+        let typed = editor_text(SIGNATURE_EDITOR)
+        if s.account_position(id) is .Some(at) && s.stored[at].signature != typed {
+            s.stored[at].signature = typed
+            s.settings_orders.push(.Save { restart: "" })
+            runner.wake_now()
+        }
+    }
+    let .Some(settings) = s.settings else {
+        if s.signature_of is .Some(_) { Editors.detach(SIGNATURE_EDITOR) }
+        s.signature_of = .None
+        s.signature_preview = ""
+        return
+    }
+    if s.signature_of is .None {
+        if Editors.attach(SIGNATURE_EDITOR, SETTINGS_TITLE, "") == 0 { return runner.wake_now() }
+        s.signature_of = .Some("")
+    }
+    if s.edited() is .Some(at) {
+        let a = s.stored[at]
+        if s.signature_of != .Some(a.id.clone()) {
+            Editors.set_text(SIGNATURE_EDITOR, a.signature)
+            s.signature_of = .Some(a.id.clone())
+        }
+        let page = preview_page(Draft.new(SIGNATURE_EDITOR, 0, a.account(0)), "")
+        if settings.shows_preview && page != s.signature_preview {
+            Editors.preview(SIGNATURE_EDITOR, page)
+            s.signature_preview = page
+        }
+    }
+    place_editor(mut runner, .Settings, SIGNATURE_EDITOR, settings.shows_preview)
+}
