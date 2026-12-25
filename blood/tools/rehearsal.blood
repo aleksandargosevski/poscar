@@ -2,7 +2,7 @@
 /// `blood build poscar.rehearsal.main -o FILE && FILE DIRECTORY STEP...`.
 ///
 /// A step is `~500` to wait that many milliseconds, `=text` to type into the menu, `enter`,
-/// `add PORT`, `password`, `edit` and `remove` to set accounts up, `accounts` to print them,
+/// `add PORT`, `password`, `check` to check mail, `edit` and `remove` to set accounts up, `accounts` to print them,
 /// `/WORDS` to search and ask the servers, `list` to print what is listed, `news` to print new mail that was announced, `page` to print which texts the open conversation misses,
 /// `read COUNT` to read on through that many conversations and time each, `star COUNT` to press `s`
 /// that many times while the account works and time each, or else keys to press.
@@ -74,6 +74,10 @@ priv fn take_step(mut s: State, step: str, db: poscar.store.Database, roster: st
         s.update(.Settings { msg: .Continue }, mut cmds)
     } else if step == "password" {
         s.take_password("test")
+    } else if step == "check" {
+        s.update(.Do { command: .Refresh }, mut cmds)
+        let _ = work(mut s, db, roster, false)?
+        std.sys.Stdio.write_out("checking ${s.checking.len()}\n")?
     } else if step == "edit" {
         s.update(.Settings { msg: .Open }, mut cmds)
     } else if step == "remove" {

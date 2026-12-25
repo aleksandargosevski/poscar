@@ -11,7 +11,9 @@ pub struct MenuItem {
     pub title: str
     pub detail: str = ""
     pub icon: str
-    pub hint: str = ""
+    pub keys: Vec<str> = []
+    /// Actions of a kind stand together.
+    pub section: str = ""
     pub msg: Msg
 }
 
@@ -52,6 +54,14 @@ pub fn State.open_menu(mut s: State, mode: MenuMode, mut cmds: ui.Cmds<Msg>) {
 pub fn State.close_menu(mut s: State, mut cmds: ui.Cmds<Msg>) {
     s.menu = .None
     cmds.focus(if s.is_typing { search_field_id() } else { ui.NO_KEY })
+}
+
+/// What the actions are about.
+pub fn State.actions_title(s: State) -> str {
+    if s.checked.len() > 1 { return counted(s.checked.len(), "conversation") }
+    let targets = s.targets()
+    let subject = if targets.is_empty() { "" } else { s.index.entries[s.threads[targets[0]].latest.to_u64()].subject.clone() }
+    if subject.is_empty() { "Pošćar" } else { subject }
 }
 
 /// Moves the choice, going around at the ends.
@@ -107,7 +117,7 @@ pub fn match_score(needle: str, text: str) -> i64 {
 priv fn fold(text: str) -> str { std.text.lower(text).replace("š", "s").replace("č", "c").replace("ć", "c").replace("ž", "z").replace("đ", "dj") }
 
 priv fn State.command_item(s: State, info: CommandInfo, title: str, detail: str) -> MenuItem {
-    MenuItem { title: title.clone(), detail: detail.clone(), icon: info.icon.clone(), hint: s.keymap.hint(info.command), msg: .Do { command: info.command } }
+    MenuItem { title: title.clone(), detail: detail.clone(), icon: info.icon.clone(), keys: s.keymap.caps(info.command), msg: .Do { command: info.command } }
 }
 
 priv fn State.command_items(s: State) -> Vec<MenuItem> {
@@ -173,7 +183,7 @@ priv fn State.action_items(s: State) -> Vec<MenuItem> {
                 .NextMessage => "Older message"
                 _ => info.title.clone()
             }
-            out.push(s.command_item(info, title, section))
+            out.push(MenuItem { section: section.clone(), ..s.command_item(info, title, "") })
         }
     }
     out
@@ -181,7 +191,7 @@ priv fn State.action_items(s: State) -> Vec<MenuItem> {
 
 priv fn State.label_items(s: State, mode: MenuMode, account: Option<u32>) -> Vec<MenuItem> {
     let out: Vec<MenuItem> = []
-    if mode == .MoveTo && s.mailbox.kind != .Inbox { out.push(MenuItem { title: "Inbox", icon: "tray.and.arrow.down", hint: s.keymap.hint(.MoveToInbox), msg: .Act { action: .MoveToInbox } }) }
+    if mode == .MoveTo && s.mailbox.kind != .Inbox { out.push(MenuItem { title: "Inbox", icon: "tray.and.arrow.down", keys: s.keymap.caps(.MoveToInbox), msg: .Act { action: .MoveToInbox } }) }
     for folder in s.index.labels(account) {
         let label = s.index.label(folder)
         let owner = s.index.folders[folder.to_u64()].account

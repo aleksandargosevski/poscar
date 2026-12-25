@@ -88,6 +88,7 @@ priv fn run_settings_orders(mut s: State, directory: str, roster: std.sync.Mutex
                 let _ = WebViews.open_file(keymap_path(), 0)
             }
             .Record { is_on } => WebViews.record_keys(if is_on { 1 } else { 0 })
+            .Colors { color, is_on } => System.colors(color, if is_on { 1 } else { 0 })
             .AskPassword { title, help } => {
                 // Only now does a new account need an id of its own.
                 let id = new_action_id()?
@@ -164,11 +165,18 @@ priv fn tend_signature(mut s: State, mut runner: ui.app.Runner<Win, Msg>) needs 
             Editors.set_text(SIGNATURE_EDITOR, a.signature)
             s.signature_of = .Some(a.id.clone())
         }
-        let page = preview_page(Draft.new(SIGNATURE_EDITOR, 0, a.account(0)), "")
-        if settings.shows_preview && page != s.signature_preview {
+        // An empty tab would show the page before it.
+        let page = if settings.tab == 2 { preview_page(Draft.new(SIGNATURE_EDITOR, 0, a.account(0)), "") } else { source_page(derived_signature(a), s.is_dark) }
+        if settings.tab != written_in(a) && page != s.signature_preview {
             Editors.preview(SIGNATURE_EDITOR, page)
             s.signature_preview = page
         }
     }
-    place_editor(mut runner, .Settings, SIGNATURE_EDITOR, settings.shows_preview)
+    let is_written = if s.edited() is .Some(at) { settings.tab == written_in(s.stored[at]) } else { true }
+    place_editor(mut runner, .Settings, SIGNATURE_EDITOR, !is_written)
+}
+
+/// Source text to look at and copy.
+priv fn source_page(text: str, is_dark: bool) -> str {
+    "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body style=\"margin:0;padding:12px 14px;background:${if is_dark { "#2a2826" } else { "#f6f4f0" }};color:${if is_dark { "#9a948c" } else { "#76706a" }}\"><pre style=\"margin:0;white-space:pre-wrap;word-break:break-word;font:12px ui-monospace,Menlo,monospace\">${poscar.mail.escape_html(text)}</pre></body></html>"
 }

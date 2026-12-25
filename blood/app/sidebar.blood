@@ -1,0 +1,153 @@
+/// Draws the sidebar: accounts, the mailboxes of the one in view, and the library.
+namespace poscar
+
+/// Where the window's own three buttons end.
+pub const WINDOW_BUTTONS: f32 = 84.0
+priv const HANDLE_WIDTH: f32 = 6.0
+
+pub fn sidebar_button_id(hides_sidebar: bool) -> ui.Id {
+    let window = ui.key("root").child("window")
+    if hides_sidebar { window.child("main").child("toolbar").child("tools").child("sidebar") } else { window.child("sidebar").child("inside").child("head").child("sidebar") }
+}
+
+pub fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
+    v.row("sidebar", ui.Box { w: .Fixed(s.preferences.sidebar_width), h: .Fill, style: v.style(ui.Style { bg: .Some(p.sidebar) }) }) { mut v =>
+        v.col("inside", ui.Box { h: .Fill }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(TOOLBAR_HEIGHT), align: .Center, pad: ui.Insets { left: WINDOW_BUTTONS } }) { mut v =>
+                draw_tool("sidebar", "sidebar.left", "", s.keymap.caps(.ToggleSidebar), false, .Do { command: .ToggleSidebar }, p, mut v)
+            }
+            v.scroll("list", ui.Box { h: .Fill, gap: 1.0, pad: ui.Insets { left: 12.0, right: 12.0 - HANDLE_WIDTH, bottom: 12.0 } }) { mut v =>
+                if s.index.accounts.len() != 1 { draw_scope(s, p, mut v, 0, "All Accounts", .None) }
+                for i in 0..s.index.accounts.len() { draw_scope(s, p, mut v, i + 1, s.account_title(i), .Some(i.to_u32())) }
+                v.row("library", ui.Box { h: .Fixed(34.0), align: .End, pad: ui.Insets { left: 8.0, bottom: 6.0 } }) { mut v => v.text("title", "Library", v.style(text_style(p.muted, 11.5, ui.FACE_SEMIBOLD))) }
+                draw_place("files", "Attachments", "paperclip", s.files is .Some(_), "", s.keymap.caps(.GoAttachments), .Do { command: .GoAttachments }, p, mut v)
+                if !s.queued.is_empty() { draw_place("queue", "Scheduled", "clock", s.shows_queue, "${s.queued.len()}", s.keymap.caps(.GoScheduled), .ShowQueue, p, mut v) }
+            }
+            draw_line("foot-line", p, mut v)
+            v.row("foot", ui.Box { h: .Fixed(FOOTER_HEIGHT - 0.5), gap: 6.0, align: .Center, pad: ui.Insets { left: 12.0, right: 12.0 - HANDLE_WIDTH } }) { mut v =>
+                draw_tool("compose", "square.and.pencil", "Compose", s.keymap.caps(.Compose), true, .Do { command: .Compose }, p, mut v)
+                v.row("space", ui.Box {}) { mut v => v.space() }
+                // A narrow sidebar has no room for the words.
+                let title = if s.preferences.sidebar_width < 290.0 { "" } else if s.checking.is_empty() { "Check mail" } else { "Checking…" }
+                draw_tool("check", "arrow.clockwise", title, s.keymap.caps(.Refresh), true, .Do { command: .Refresh }, p, mut v)
+            }
+        }
+        let grip = v.style(ui.Style { hover_bg: .Some(p.tint(0.08)) })
+        v.row("handle", ui.Box { w: .Fixed(HANDLE_WIDTH), h: .Fill, justify: .End, style: grip }) { mut v =>
+            v.on_drag { event =>
+                let width = std.num.clamp(event.x + event.rect.x + event.rect.w - event.start_x, MIN_SIDEBAR, MAX_SIDEBAR)
+                match event.kind {
+                    .Move => .Some(.ResizeSidebar { width, is_done: false })
+                    .End => .Some(.ResizeSidebar { width, is_done: true })
+                    _ => .None
+                }
+            }
+            v.rect("line", ui.Box { w: .Fixed(0.5), h: .Fill, style: v.style(ui.Style { bg: .Some(p.line) }) })
+        }
+    }
+}
+
+/// An account, with its mailboxes under it while it is the one in view.
+priv fn draw_scope(s: State, p: Palette, mut v: ui.View<Msg>, number: u64, title: str, account: Option<u32>) {
+    let is_only = s.index.accounts.len() == 1
+    let is_focused = is_only || s.mailbox.account == account
+    let is_hidden = if account is .Some(i) { !s.index.accounts[i.to_u64()].is_unified } else { false }
+    let count = s.counts[number]
+    v.row_at("scope", number, side_row(p, mut v, false)) { mut v =>
+        v.on_click(.ShowAccount(account))
+        v.row("mark", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+            if account is .Some(i) { v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(s.index.accounts[i.to_u64()].color, 1.0)), corners: .Circle }) }) } else {
+                v.system_symbol("icon", "tray.2", 18.0, 13.0, 0, .Color { color: p.muted })
+            }
+        }
+        one_line(mut v, "title", title, .Fill, text_style(if is_hidden { p.muted } else { p.ink }, 13.0, if is_focused { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }))
+        if account is .Some(i) {
+            if !s.problem_of(s.index.accounts[i.to_u64()].id).is_empty() { draw_warning(mut v) }
+            if !is_only { draw_eye(i, is_hidden, p, mut v) }
+        }
+        if !is_focused { draw_badge(p, mut v, count.total, count.unread > 0) }
+        draw_keys_of("keys", if number == 0 { s.keymap.caps(.GoUnified) } else if number < 10 { s.keymap.caps(.GoAccount { number: number.to_u32() }) } else { [] }, p.muted, mut v)
+    }
+    if !is_focused { return }
+    for i in 0..MAILBOXES.len() {
+        let (kind, name, icon, command) = MAILBOXES[i]
+        // As in the Swift app, each account has its own Spam and Trash.
+        if account is .None && !is_only && kind is .Spam | .Trash { continue }
+        v.row_at("mailbox", i, side_row(p, mut v, s.is_listing() && s.mailbox.kind == kind)) { mut v =>
+            v.on_click(.Show(poscar.store.Mailbox { account, kind }))
+            v.system_symbol("icon", icon, 18.0, 13.0, 0, .Color { color: p.muted })
+            one_line(mut v, "name", name, .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
+            if kind == .Inbox { draw_badge(p, mut v, count.unread, true) }
+            draw_keys_of("keys", s.keymap.caps(command), p.muted, mut v)
+        }
+    }
+    if account is .Some(i) { draw_labels(s, i, p, mut v) }
+}
+
+priv fn draw_labels(s: State, account: u32, p: Palette, mut v: ui.View<Msg>) {
+    let labels = s.index.labels(.Some(account))
+    if labels.is_empty() { return }
+    let icon = if s.index.accounts[account.to_u64()].is_gmail { "tag" } else { "folder" }
+    v.row("labels", side_row(p, mut v, false)) { mut v =>
+        v.on_click(.ToggleLabels)
+        v.system_symbol("icon", if s.shows_labels { "chevron.down" } else { "chevron.right" }, 18.0, 10.0, 2, .Color { color: p.muted })
+        one_line(mut v, "name", "Labels", .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
+        draw_keys_of("keys", s.keymap.caps(.GoLabel), p.muted, mut v)
+    }
+    for folder in labels {
+        let is_shown = s.is_listing() && s.mailbox.kind == .Label { folder }
+        // The open one shows even while the rest are folded away.
+        if !s.shows_labels && !is_shown { continue }
+        let row = side_row(p, mut v, is_shown)
+        v.row_at("label", folder.to_u64(), ui.Box { pad: ui.Insets { left: 26.0, right: 8.0 }, ..row }) { mut v =>
+            v.on_click(.Show(poscar.store.Mailbox { account: .Some(account), kind: .Label { folder } }))
+            v.system_symbol("icon", icon, 18.0, 12.0, 0, .Color { color: p.muted })
+            one_line(mut v, "name", s.index.folders[folder.to_u64()].name, .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
+        }
+    }
+}
+
+priv fn draw_place(key: str, name: str, icon: str, is_shown: bool, count: str, keys: Vec<str>, move msg: Msg, p: Palette, mut v: ui.View<Msg>) {
+    v.row(key, side_row(p, mut v, is_shown)) { mut v =>
+        v.on_click(move msg)
+        v.system_symbol("icon", icon, 18.0, 13.0, 0, .Color { color: p.muted })
+        one_line(mut v, "name", name, .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
+        if !count.is_empty() { v.text("count", count, v.style(text_style(p.muted, 12.0, ui.FACE_REGULAR))) }
+        draw_keys_of("keys", keys, p.muted, mut v)
+    }
+}
+
+/// Shows or hides an account in All Accounts. Crossed out it stays visible, otherwise it takes the
+/// pointer to bring it up, so the sidebar stays quiet.
+priv fn draw_eye(account: u32, is_hidden: bool, p: Palette, mut v: ui.View<Msg>) {
+    let style = v.style(if is_hidden { ui.Style {} } else { ui.Style { opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true } })
+    v.row("eye", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center, style }) { mut v =>
+        v.on_click(.ToggleUnified { account })
+        v.system_symbol("icon", if is_hidden { "eye.slash" } else { "eye" }, 16.0, 11.0, 0, .Color { color: p.muted })
+    }
+}
+
+/// Blue while something is unread.
+priv fn draw_badge(p: Palette, mut v: ui.View<Msg>, count: u64, is_unread: bool) {
+    if count == 0 { return }
+    let pill = v.style(ui.Style { bg: .Some(if is_unread { p.unread } else { p.tint(0.08) }), corners: .Capsule })
+    v.row("badge", ui.Box { w: .Hug, h: .Fixed(17.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: pill }) { mut v =>
+        v.text("count", "$count", v.style(text_style(if is_unread { ui.Color.srgb(255, 255, 255, 1.0) } else { p.muted }, 11.0, ui.FACE_SEMIBOLD)))
+    }
+}
+
+pub fn side_row(p: Palette, mut v: ui.View<Msg>, is_selected: bool) -> ui.Box {
+    let base = ui.Style { radius: 7.0, hover_bg: .Some(p.tint(0.04)) }
+    let style = v.style(if is_selected { base.with_bg(p.tint(0.08)) } else { base })
+    ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style }
+}
+
+pub const MAILBOXES: [(poscar.store.Kind, str, str, Command); 7] = [
+    (.Inbox, "Inbox", "tray", .GoInbox)
+    (.Starred, "Starred", "star", .GoStarred)
+    (.Sent, "Sent", "paperplane", .GoSent)
+    (.Drafts, "Drafts", "doc", .GoDrafts)
+    (.Archive, "All Mail", "archivebox", .GoAllMail)
+    (.Spam, "Spam", "xmark.octagon", .GoSpam)
+    (.Trash, "Trash", "trash", .GoTrash)
+]

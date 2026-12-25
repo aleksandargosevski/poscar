@@ -125,3 +125,19 @@ test "the app stays in the Dock or the menu bar" {
     assert s.preferences.is_in_dock && !s.preferences.is_in_menu_bar
     assert std.json.decode<Preferences>("{\"loads_images\":true,\"has_hot_key\":true}")?.hot_key == "ctrl+opt+m"
 }
+
+test "a signature can go on in the other format" {
+    let s = State.sample(1, 600.0)
+    s.stored = [StoredAccount { id: "a", kind: "imap", name: "Aca", email: "me@x.rs", username: "", imap: StoredEndpoint { host: "m", port: 993 }, smtp: StoredEndpoint { host: "m", port: 465 }, signature: "**Aca**" }]
+    s.update_settings(.Open)
+    assert s.settings is .Some(settings) && settings.tab == 0
+    s.update_settings(.Tab { index: 1 })
+    s.update_settings(.WriteHere)
+    assert s.stored[0].is_signature_html() && s.stored[0].signature.contains("<strong>Aca</strong>")
+    assert s.settings is .Some(settings) && settings.tab == 1
+    s.update_settings(.Tab { index: 0 })
+    s.update_settings(.WriteHere)
+    assert s.stored[0].is_signature_html()
+    s.convert_signature()
+    assert !s.stored[0].is_signature_html() && s.stored[0].signature.trim() == "Aca"
+}

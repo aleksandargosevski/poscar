@@ -2,24 +2,46 @@
 namespace poscar
 
 pub const READER_SLOT: u32 = 1
-priv const MARGIN: f32 = 32.0
-pub const TOAST_RADIUS: f32 = 9.0
+pub const LIST_MARGIN: f32 = 32.0
+pub const TOAST_RADIUS: f32 = 12.0
 
 /// Warm, flat look: paper-toned surfaces and hairlines instead of shadows.
 @derive(Copy)
-pub struct Palette { canvas: ui.Color, sidebar: ui.Color, card: ui.Color, ink: ui.Color, muted: ui.Color, line: ui.Color, unread: ui.Color }
+pub struct Palette {
+    canvas: ui.Color, sidebar: ui.Color, bar: ui.Color, card: ui.Color
+    /// A button under the pointer, and the edge of one.
+    hover: ui.Color, edge: ui.Color
+    selection: ui.Color, selection_edge: ui.Color
+    ink: ui.Color, muted: ui.Color, line: ui.Color, unread: ui.Color, accent: ui.Color
+    is_dark: bool
+}
+
+/// A veil of ink over what is below, as strong as `amount` looks on paper. Colours are mixed as
+/// light, which makes the same veil faint on white and glaring on black.
+pub fn Palette.tint(p: Palette, amount: f32) -> ui.Color { p.ink.with_alpha(veil(amount, p.is_dark)) }
+
+priv fn veil(amount: f32, is_dark: bool) -> f32 { amount * if is_dark { 0.28 } else { 1.8 } }
 
 pub fn Palette.of(is_dark: bool) -> Palette {
     let unread = ui.Color.srgb(69, 133, 242, 1.0)
+    let accent = ui.Color.srgb(224, 92, 69, 1.0)
     if is_dark {
         let ink = ui.Color.srgb(240, 236, 230, 1.0)
-        return Palette { canvas: ui.Color.srgb(30, 29, 28, 1.0), sidebar: ui.Color.srgb(38, 36, 34, 1.0), card: ui.Color.srgb(42, 40, 38, 1.0), ink, muted: ui.Color.srgb(154, 148, 140, 1.0), line: ink.with_alpha(0.10), unread }
+        return Palette {
+            canvas: ui.Color.srgb(30, 29, 28, 1.0), sidebar: ui.Color.srgb(38, 36, 34, 1.0), bar: ui.Color.srgb(44, 42, 40, 1.0), card: ui.Color.srgb(42, 40, 38, 1.0)
+            hover: ui.Color.srgb(58, 55, 52, 1.0), edge: ink.with_alpha(veil(0.16, true)), selection: ui.Color.srgb(65, 51, 41, 1.0), selection_edge: ui.Color.srgb(199, 128, 84, 0.6)
+            ink, muted: ui.Color.srgb(154, 148, 140, 1.0), line: ink.with_alpha(veil(0.10, true)), unread, accent, is_dark
+        }
     }
     let ink = ui.Color.srgb(42, 38, 34, 1.0)
-    Palette { canvas: ui.Color.srgb(249, 247, 244, 1.0), sidebar: ui.Color.srgb(241, 238, 233, 1.0), card: ui.Color.srgb(255, 254, 252, 1.0), ink, muted: ui.Color.srgb(138, 132, 124, 1.0), line: ink.with_alpha(0.09), unread }
+    Palette {
+        canvas: ui.Color.srgb(249, 247, 244, 1.0), sidebar: ui.Color.srgb(241, 238, 233, 1.0), bar: ui.Color.srgb(251, 249, 247, 1.0), card: ui.Color.srgb(255, 254, 252, 1.0)
+        hover: ui.Color.srgb(244, 241, 236, 1.0), edge: ink.with_alpha(veil(0.13, false)), selection: ui.Color.srgb(252, 239, 227, 1.0), selection_edge: ui.Color.srgb(227, 153, 107, 0.55)
+        ink, muted: ui.Color.srgb(138, 132, 124, 1.0), line: ink.with_alpha(veil(0.09, false)), unread, accent, is_dark
+    }
 }
 
-pub fn search_field_id() -> ui.Id { ui.key("root").child("window").child("main").child("top").child("search") }
+pub fn search_field_id() -> ui.Id { ui.key("root").child("window").child("main").child("top").child("search").child("field") }
 
 pub const SETTINGS_TITLE: str = "Settings"
 
@@ -41,6 +63,7 @@ pub fn declare_windows(s: State, mut shell: ui.app.Shell<Win, Msg>, web_events: 
     shell.fd(sync_events, .SyncEvent)
     // Keeps "3m ago" right.
     shell.every("tick", std.time.seconds(30), .Tick)
+    if !s.checking.is_empty() { shell.every("checking", std.time.millis(33), .Tick) }
     if !s.toast.is_empty() { shell.every("toast ${s.toast_number}", std.time.seconds(if s.is_toast_error { 8 } else { 5 }), .ToastDone(s.toast_number)) }
     if s.settings is .Some(_) {
         shell.window_with(Win.Settings, SETTINGS_TITLE, ui.app.WindowSpec {
@@ -72,20 +95,22 @@ priv fn draw_mail(s: State, mut v: ui.View<Msg>) {
     v.stack("root", ui.Box { h: .Fill }) { mut v =>
         v.row("window", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.canvas) }) }) { mut v =>
             if !s.hides_sidebar { draw_sidebar(s, p, mut v) }
-            if s.is_open {
-                v.surface("reader", READER_SLOT, .Fill, .Fill)
-            } else {
-                v.col("main", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-                    if s.files is .Some(_) { return draw_files(s, p, mut v) }
-                draw_search(s, p, mut v)
-                    draw_suggestions_for_search(s, p, mut v)
-                if s.shows_queue { draw_queue(s, p, mut v) } else { draw_list(s, p, mut v) }
+            v.col("main", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                draw_toolbar(s, p, mut v)
+                if s.is_open {
+                    draw_header(s, p, mut v)
+                    v.surface("reader", READER_SLOT, .Fill, .Fill)
+                } else if s.files is .Some(_) { draw_files(s, p, mut v) } else {
+                    draw_search(s, p, mut v)
+                    if s.shows_queue { draw_queue(s, p, mut v) } else { draw_list(s, p, mut v) }
                 }
-                v.on_input { move event =>
-                    if event.kind is .Wheel { dy, precise, .. } { .Send(.Scroll(if precise { dy } else { dy * 3.0 })) } else { .Pass }
-                }
+                draw_footer(s, p, mut v)
+            }
+            v.on_input { move event =>
+                if !s.is_open && event.kind is .Wheel { dy, precise, .. } { .Send(.Scroll(if precise { dy } else { dy * 3.0 })) } else { .Pass }
             }
         }
+        draw_suggestions_for_search(s, p, mut v)
         draw_toast(s, p, mut v)
         draw_menu(s, p, mut v)
     }
@@ -117,141 +142,101 @@ priv fn bind_keys(s: State, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Up, ui.Mods {}, .Do { command: .PreviousThread })
 }
 
-priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
-    let box = ui.Box { w: .Fixed(s.preferences.sidebar_width), h: .Fill, gap: 2.0, pad: ui.Insets { left: 12.0, top: 52.0, right: 12.0 }, style: v.style(ui.Style { bg: .Some(p.sidebar) }) }
-    v.col("sidebar", box) { mut v =>
-        draw_scope(s, p, mut v, 0, "All Accounts", .None)
-        for i in 0..s.index.accounts.len() {
-            draw_scope(s, p, mut v, i + 1, s.index.accounts[i].email, .Some(i.to_u32()))
-        }
-        v.row("files", side_row(p, mut v, s.files is .Some(_))) { mut v =>
-            v.on_click(.Do { command: .GoAttachments })
-            v.system_symbol("icon", "paperclip", 18.0, 13.0, 0, .Color { color: p.muted })
-            one_line(mut v, "name", "Attachments", .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
-            v.text("hint", s.keymap.hint(.GoAttachments), v.style(text_style(p.muted, 11.0, ui.FACE_REGULAR)))
-        }
-        if !s.queued.is_empty() {
-            v.row("queue", side_row(p, mut v, s.shows_queue)) { mut v =>
-                v.on_click(.ShowQueue)
-                v.system_symbol("icon", "clock", 18.0, 13.0, 0, .Color { color: p.muted })
-                one_line(mut v, "name", "Scheduled  ${s.queued.len()}", .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
-                v.text("hint", s.keymap.hint(.GoScheduled), v.style(text_style(p.muted, 11.0, ui.FACE_REGULAR)))
-            }
-        }
-        v.space()
-        if !s.status.is_empty() { one_line(mut v, "status", s.status, .Fill, text_style(p.muted, 11.0, ui.FACE_REGULAR)) }
-    }
-}
-
-/// An account with its mailboxes under it while it is the selected one.
-priv fn draw_scope(s: State, p: Palette, mut v: ui.View<Msg>, number: u64, title: str, account: Option<u32>) {
-    let is_focused = s.mailbox.account == account
-    let color = if account is .Some(i) { ui.Color.from_rgb(s.index.accounts[i.to_u64()].color, 1.0) } else { p.muted }
-    let hint = if number == 0 { s.keymap.hint(.GoUnified) } else if number < 10 { s.keymap.hint(.GoAccount { number: number.to_u32() }) } else { "" }
-    v.row_at("scope", number, side_row(p, mut v, false)) { mut v =>
-        v.on_click(.ShowAccount(account))
-        v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { bg: .Some(color), corners: .Circle }) })
-        one_line(mut v, "title", title, .Fill, text_style(p.ink, 13.0, if is_focused { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }))
-        if account is .Some(i) && !s.problem_of(s.index.accounts[i.to_u64()].id).is_empty() { draw_warning(mut v) }
-        draw_badge(p, mut v, s.unread[number])
-        v.text("hint", hint, v.style(text_style(p.muted, 11.0, ui.FACE_REGULAR)))
-    }
-    if !is_focused { return }
-    if s.mailbox.kind is .Label { folder } && s.query.is_empty() && !s.shows_queue {
-        v.row("label", side_row(p, mut v, true)) { mut v =>
-            v.on_click(.OpenMenu { mode: .GoToLabel })
-            v.system_symbol("icon", "tag", 18.0, 13.0, 0, .Color { color: p.muted })
-            one_line(mut v, "name", s.index.folders[folder.to_u64()].name, .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
-            v.text("hint", s.keymap.hint(.GoLabel), v.style(text_style(p.muted, 11.0, ui.FACE_REGULAR)))
-        }
-    }
-    for i in 0..MAILBOXES.len() {
-        let (kind, name, icon, command) = MAILBOXES[i]
-        let is_shown = s.query.is_empty() && !s.shows_queue && s.files is .None && s.mailbox.kind == kind
-        v.row_at("mailbox", i, side_row(p, mut v, is_shown)) { mut v =>
-            v.on_click(.Show(poscar.store.Mailbox { account, kind }))
-            v.system_symbol("icon", icon, 18.0, 13.0, 0, .Color { color: p.muted })
-            one_line(mut v, "name", name, .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
-            v.text("hint", s.keymap.hint(command), v.style(text_style(p.muted, 11.0, ui.FACE_REGULAR)))
-        }
-    }
-}
-
-priv const MAILBOXES: [(poscar.store.Kind, str, str, Command); 7] = [
-    (.Inbox, "Inbox", "tray", .GoInbox)
-    (.Starred, "Starred", "star", .GoStarred)
-    (.Sent, "Sent", "paperplane", .GoSent)
-    (.Drafts, "Drafts", "doc", .GoDrafts)
-    (.Archive, "All Mail", "archivebox", .GoAllMail)
-    (.Spam, "Spam", "xmark.octagon", .GoSpam)
-    (.Trash, "Trash", "trash", .GoTrash)
-]
-
-pub fn side_row(p: Palette, mut v: ui.View<Msg>, is_selected: bool) -> ui.Box {
-    let base = ui.Style { radius: 7.0, hover_bg: .Some(p.ink.with_alpha(0.04)) }
-    let style = v.style(if is_selected { base.with_bg(p.ink.with_alpha(0.08)) } else { base })
-    ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style }
-}
-
-priv fn draw_badge(p: Palette, mut v: ui.View<Msg>, count: u64) {
-    if count == 0 { return }
-    let pill = v.style(ui.Style { bg: .Some(p.unread), corners: .Capsule })
-    v.row("badge", ui.Box { w: .Hug, h: .Fixed(17.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: pill }) { mut v =>
-        v.text("count", "$count", v.style(text_style(ui.Color.srgb(255, 255, 255, 1.0), 11.0, ui.FACE_SEMIBOLD)))
-    }
-}
-
 priv fn draw_search(s: State, p: Palette, mut v: ui.View<Msg>) {
-    v.col("top", ui.Box { h: .Fixed(LIST_TOP), pad: ui.Insets { left: MARGIN, top: 44.0, right: MARGIN } }) { mut v =>
-        let style = v.style(ui.Style { bg: .Some(p.card), radius: 10.0, border_w: 0.5, border: .Some(p.line), color: .Some(p.ink), font: ui.Font.sized(13.5, ui.FACE_REGULAR) })
-        v.field("search", "Search all mail  ${s.keymap.hint(.Search)}", s.query, ui.FieldSpec { h: .Fixed(36.0), style }, { move text => Msg.Typed(move text) })
-        if !s.suggestions.is_empty() {
-            v.on_key(ui.KeyIn.Down, ui.Mods {}, .Suggest { step: 1 })
-            v.on_key(ui.KeyIn.Up, ui.Mods {}, .Suggest { step: -1 })
-            v.on_key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { ctrl: true }, .Suggest { step: 1 })
-            v.on_key(ui.KeyIn.Char { ch: 'p' }, ui.Mods { ctrl: true }, .Suggest { step: -1 })
-            v.on_key(ui.KeyIn.Tab, ui.Mods {}, .AcceptSuggestion { at: CHOSEN })
-            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .AcceptSuggestion { at: CHOSEN })
-            v.on_key(ui.KeyIn.Escape, ui.Mods {}, .CloseSuggestions)
+    v.col("top", ui.Box { h: .Fixed(LIST_TOP - TOOLBAR_HEIGHT), pad: ui.Insets { left: LIST_MARGIN, top: 16.0, right: LIST_MARGIN } }) { mut v =>
+        let card = v.style(ui.Style { bg: .Some(p.card), radius: 10.0, border_w: 0.5, border: .Some(p.edge) })
+        v.row("search", ui.Box { h: .Fixed(36.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: card }) { mut v =>
+            v.system_symbol("icon", "magnifyingglass", 16.0, 13.0, 0, .Color { color: p.muted })
+            let style = v.style(ui.Style { bg: .Some(p.card), color: .Some(if s.query.is_empty() { p.muted } else { p.ink }), caret_ink: .Some(p.ink), font: ui.Font.sized(13.5, ui.FACE_REGULAR) })
+            v.field("field", "Search all mail", s.query, ui.FieldSpec { h: .Fixed(28.0), style }, { move text => Msg.Typed(move text) })
+            bind_suggestion_keys(s, mut v)
+            if s.searching > 0 { v.text("searching", "Searching…", v.style(text_style(p.muted, 12.0, ui.FACE_REGULAR))) }
+            if !s.query.is_empty() {
+                v.row("clear", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v =>
+                    v.on_click(.ClearSearch)
+                    v.system_symbol("icon", "xmark.circle.fill", 16.0, 13.0, 0, .Color { color: p.muted })
+                }
+            }
+            for i in 0..FILTER_BUTTONS.len() {
+                let (title, filter) = FILTER_BUTTONS[i]
+                let pill = v.style(ui.Style { corners: .Capsule, bg: .Some(p.tint(0.06)), hover_bg: .Some(p.tint(0.11)) })
+                v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(19.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: pill }) { mut v =>
+                    v.on_click(.Filter { filter: filter.clone() })
+                    v.text("title", title, v.style(text_style(p.ink, 11.0, ui.FACE_MEDIUM)))
+                }
+            }
+            draw_keys_of("keys", s.keymap.caps(.Search), p.muted, mut v)
         }
     }
 }
 
-/// People and folders for the filter being typed, between the field and the list.
+priv const FILTER_BUTTONS: [(str, str); 3] = [("From:", "from:"), ("To:", "to:"), ("In:", "in:")]
+
+/// For the field drawn last.
+priv fn bind_suggestion_keys(s: State, mut v: ui.View<Msg>) {
+    if s.suggestions.is_empty() { return }
+    v.on_key(ui.KeyIn.Down, ui.Mods {}, .Suggest { step: 1 })
+    v.on_key(ui.KeyIn.Up, ui.Mods {}, .Suggest { step: -1 })
+    v.on_key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { ctrl: true }, .Suggest { step: 1 })
+    v.on_key(ui.KeyIn.Char { ch: 'p' }, ui.Mods { ctrl: true }, .Suggest { step: -1 })
+    v.on_key(ui.KeyIn.Tab, ui.Mods {}, .AcceptSuggestion { at: CHOSEN })
+    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .AcceptSuggestion { at: CHOSEN })
+    v.on_key(ui.KeyIn.Escape, ui.Mods {}, .CloseSuggestions)
+}
+
+/// People and folders for the filter being typed, over the list.
 priv fn draw_suggestions_for_search(s: State, p: Palette, mut v: ui.View<Msg>) {
-    if s.suggestions.is_empty() || !s.is_typing { return }
-    v.col("suggestions", ui.Box { pad: ui.Insets { left: MARGIN, right: MARGIN, bottom: 8.0 } }) { mut v =>
-        for i in 0..s.suggestions.len() {
-            let one = s.suggestions[i]
-            let base = ui.Style { radius: 7.0, hover_bg: .Some(p.ink.with_alpha(0.04)) }
-            let style = v.style(if i == s.suggestion { base.with_bg(p.ink.with_alpha(0.08)) } else { base })
-            v.row_ix(i, ui.Box { h: .Fixed(30.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style }) { mut v =>
-                v.on_click(.AcceptSuggestion { at: i })
-                v.system_symbol("icon", if one.icon.is_empty() { "person" } else { one.icon }, 18.0, 12.0, 0, .Color { color: p.muted })
-                v.text("title", one.title, v.style(text_style(p.ink, 13.0, ui.FACE_REGULAR)))
-                one_line(mut v, "detail", one.detail, .Fill, text_style(p.muted, 13.0, ui.FACE_REGULAR))
-                if i == s.suggestion { v.text("hint", "⇥", v.style(text_style(p.muted, 11.0, ui.FACE_MEDIUM))) }
+    if s.suggestions.is_empty() || !s.is_typing || s.is_open || s.files is .Some(_) { return }
+    v.row("suggestions", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: s.window_width - s.content_width() + LIST_MARGIN, top: LIST_TOP - 4.0, right: LIST_MARGIN }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        let panel = v.style(ui.Style { bg: .Some(p.card), radius: 10.0, border_w: 0.5, border: .Some(p.edge), shadow_blur: 12.0, shadow_dy: 5.0, shadow_alpha: 0.12 })
+        v.col("panel", ui.Box { max_w: 460.0, pad: ui.Insets.all(5.0), style: panel }) { mut v =>
+            for i in 0..s.suggestions.len() {
+                let one = s.suggestions[i]
+                let base = ui.Style { radius: 7.0, hover_bg: .Some(p.tint(0.04)) }
+                let style = v.style(if i == s.suggestion { base.with_bg(p.selection) } else { base })
+                v.row_ix(i, ui.Box { h: .Fixed(32.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style }) { mut v =>
+                    v.on_click(.AcceptSuggestion { at: i })
+                    if one.icon.is_empty() { draw_avatar(mut v, one.title, p.unread, 22.0) } else { v.system_symbol("icon", one.icon, 22.0, 13.0, 0, .Color { color: p.muted }) }
+                    v.text("title", one.title, v.style(text_style(p.ink, 13.0, ui.FACE_REGULAR)))
+                    one_line(mut v, "detail", one.detail, .Fill, text_style(p.muted, 13.0, ui.FACE_REGULAR))
+                    if i == s.suggestion { draw_keys_of("keys", ["⇥"], p.muted, mut v) }
+                }
             }
         }
     }
 }
 
 priv fn draw_list(s: State, p: Palette, mut v: ui.View<Msg>) {
-    if s.rows.is_empty() {
-        let text = if s.query.is_empty() { "All done here" } else { if s.searching > 0 { "Searching…" } else { "No results" } }
-        v.row("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            v.text("text", text, v.style(text_style(p.muted, 17.0, ui.FACE_REGULAR)))
+    v.stack("list", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        if !s.mascot.is_none() && s.preferences.shows_mascot {
+            v.row("mascot", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => v.image_styled("image", ui.Size { w: MASCOT_WIDTH, h: MASCOT_HEIGHT }, s.mascot, v.style(ui.Style { opacity: if p.is_dark { 0.05 } else { 0.15 } })) }
         }
-        return
+        if s.rows.is_empty() { draw_nothing(s, p, mut v) } else { draw_rows(s, p, mut v) }
     }
+}
+
+/// Žuća the postman, faintly behind the list.
+pub const MASCOT_WIDTH: f32 = 376.0
+pub const MASCOT_HEIGHT: f32 = 400.0
+
+priv fn draw_nothing(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let is_syncing = !s.status.is_empty() || !s.checking.is_empty()
+    v.col("empty", ui.Box { h: .Fill, gap: 12.0, align: .Center, justify: .Center }) { mut v =>
+        if s.query.is_empty() { v.system_symbol("icon", if is_syncing { "tray.and.arrow.down" } else { "tray" }, 52.0, 42.0, 1, .Color { color: p.muted.with_alpha(0.6) }) }
+        let text = if !s.query.is_empty() { if s.searching > 0 { "Searching…" } else { "No results" } } else if is_syncing { "Downloading mail…" } else { "All done here" }
+        v.text("text", text, v.style(text_style(p.muted, 15.0, ui.FACE_REGULAR)))
+    }
+}
+
+priv fn draw_rows(s: State, p: Palette, mut v: ui.View<Msg>) {
     let first = (s.offset / ROW_HEIGHT).to_u64()
     let end = std.num.min(first + (s.list_height / ROW_HEIGHT).to_u64() + 2, s.rows.len())
     let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * ROW_HEIGHT - s.offset, sticky: .None, count: s.rows.len() }
-    v.list("rows", ui.Box { h: .Fill, pad: ui.Insets.xy(MARGIN, 0.0) }, at) { mut v =>
+    v.list("rows", ui.Box { h: .Fill, pad: ui.Insets { left: LIST_MARGIN - MARK_WIDTH, right: LIST_MARGIN } }, at) { mut v =>
         for i in first..end {
             match s.rows[i] {
                 .Heading(title) => {
-                    v.row_ix(i, ui.Box { h: .Fixed(ROW_HEIGHT), align: .End, pad: ui.Insets { bottom: 12.0 } }) { mut v =>
+                    v.row_ix(i, ui.Box { h: .Fixed(ROW_HEIGHT), align: .End, pad: ui.Insets { left: MARK_WIDTH, bottom: 12.0 } }) { mut v =>
                         v.text("title", title, v.style(text_style(p.muted, 12.5, ui.FACE_MEDIUM)))
                     }
                 }
@@ -262,87 +247,83 @@ priv fn draw_list(s: State, p: Palette, mut v: ui.View<Msg>) {
 }
 
 priv fn draw_queue(s: State, p: Palette, mut v: ui.View<Msg>) {
-    v.col("queue", ui.Box { h: .Fill, gap: 4.0, pad: ui.Insets.xy(MARGIN, 0.0) }) { mut v =>
+    v.col("queue", ui.Box { h: .Fill, gap: 4.0, pad: ui.Insets.xy(LIST_MARGIN, 0.0) }) { mut v =>
         if s.queued.is_empty() { v.text("none", "Nothing scheduled", v.style(text_style(p.muted, 17.0, ui.FACE_REGULAR))) }
         for i in 0..s.queued.len() {
             let q = s.queued[i]
-            let base = ui.Style { radius: 8.0, hover_bg: .Some(p.ink.with_alpha(0.025)) }
-            let style = v.style(if i == s.queue_row { base.with_bg(p.ink.with_alpha(0.055)) } else { base })
+            let base = ui.Style { radius: 8.0, hover_bg: .Some(p.tint(0.025)) }
+            let style = v.style(if i == s.queue_row { base.with_bg(p.tint(0.055)) } else { base })
             v.row_ix(i, ui.Box { h: .Fixed(ROW_HEIGHT), gap: 14.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style }) { mut v =>
                 v.on_click(.Requeue { row: i, is_now: false })
                 one_line(mut v, "to", "To: ${poscar.mail.format_addresses(q.message.to)}", .Fixed(230.0), text_style(p.ink, 13.5, ui.FACE_REGULAR))
                 one_line(mut v, "subject", if q.message.subject.is_empty() { "(no subject)" } else { q.message.subject }, .Fill, text_style(p.ink, 13.5, ui.FACE_REGULAR))
                 let note = if q.error.is_empty() { long_date(q.send_at, s.zone_ms) } else { q.error.clone() }
                 v.text("note", note, v.style(text_style(if q.error.is_empty() { p.muted } else { ui.Color.srgb(217, 87, 63, 1.0) }, 12.5, ui.FACE_REGULAR)))
-                draw_button("now", "Send now", "", .Requeue { row: i, is_now: true }, p, mut v)
+                draw_button("edit", "Edit", ["↩"], .Requeue { row: i, is_now: false }, p, mut v)
+                draw_button("now", "Send now", [], .Requeue { row: i, is_now: true }, p, mut v)
             }
         }
     }
 }
 
+/// The unread dot and the check mark stand in the margin, left of the row.
+priv const MARK_WIDTH: f32 = 20.0
+
 priv fn draw_thread(s: State, p: Palette, mut v: ui.View<Msg>, row: u64, position: u64) {
     let thread = s.threads[position]
     let latest = s.index.entries[thread.latest.to_u64()]
-    let account = s.index.accounts[latest.account.to_u64()]
+    let kind = s.viewed_kind()
     let is_unread = thread.unread > 0
-    let ink = if is_unread { p.ink } else { p.muted }
-    let strong = text_style(ink, 13.5, if is_unread { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+    let is_checked = s.checked.contains(thread.id)
+    let strong = text_style(if is_unread { p.ink } else { p.muted }, 13.5, if is_unread { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
     let quiet = text_style(p.muted, 13.5, ui.FACE_REGULAR)
-    let base = ui.Style { radius: 8.0, hover_bg: .Some(p.ink.with_alpha(0.025)) }
-    let style = v.style(if position == s.selected { base.with_bg(p.ink.with_alpha(0.055)) } else { base })
-    v.row_ix(row, ui.Box { h: .Fixed(ROW_HEIGHT), gap: 14.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style }) { mut v =>
-        v.on_click(.Pick(position))
-        let people = s.index.participants(thread, s.viewed_kind())
-        if s.checked.contains(thread.id) { draw_check(p, mut v) } else { draw_avatar(mut v, if latest.from_name.is_empty() { latest.from_email } else { latest.from_name }, ui.Color.from_rgb(account.color, 1.0)) }
-        v.row("people", ui.Box { w: .Fixed(230.0), gap: 6.0, align: .Center }) { mut v =>
-            one_line(mut v, "names", people, .Fill, strong)
-            if thread.count > 1 { v.text("count", "${thread.count}", v.style(text_style(p.muted, 11.0, ui.FACE_MEDIUM))) }
+    let base = ui.Style { radius: 8.0, hover_bg: .Some(p.tint(0.025)) }
+    let style = v.style(if position == s.selected { base.with_bg(p.tint(0.055)) } else if is_checked { base.with_bg(p.selection.with_alpha(0.6)) } else { base })
+    v.row_ix(row, ui.Box { h: .Fixed(ROW_HEIGHT), align: .Center }) { mut v =>
+        v.row("mark", ui.Box { w: .Fixed(MARK_WIDTH), h: .Fixed(18.0), align: .Center, pad: ui.Insets { left: 1.0 } }) { mut v =>
+            if is_checked {
+                v.system_symbol("check", "checkmark.circle", 17.0, 15.0, 1, .Color { color: p.muted })
+            } else if is_unread { v.rect("dot", ui.Box { w: .Fixed(9.0), h: .Fixed(9.0), style: v.style(ui.Style { bg: .Some(p.unread), corners: .Circle }) }) }
         }
-        if thread.has_attachments { v.system_symbol("clip", "paperclip", 14.0, 12.0, 0, .Color { color: p.muted }) }
-        let subject = if latest.subject.is_empty() { "(no subject)" } else { latest.subject.clone() }
-        one_line(mut v, "subject", subject, .Hug, strong)
-        one_line(mut v, "snippet", latest.snippet, .Fill, quiet)
-        if thread.flagged { v.system_symbol("star", "star.fill", 14.0, 11.0, 0, .Color { color: ui.Color.srgb(245, 158, 11, 1.0) }) }
-        v.text("date", short_date(latest.date, s.now, s.zone_ms), v.style(quiet))
+        v.col("body", ui.Box { h: .Fill }) { mut v =>
+            v.row("line", ui.Box { h: .Fill, gap: 14.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style }) { mut v =>
+                v.on_click(.Pick(position))
+                // In a mixed list the disc has the account's colour, which tells accounts apart.
+                let is_mixed = s.index.accounts.len() > 1 && (s.mailbox.account is .None || !s.query.is_empty())
+                draw_avatar(mut v, s.index.other_side(thread, kind), if is_mixed { ui.Color.from_rgb(s.index.accounts[latest.account.to_u64()].color, 1.0) } else { p.unread }, 30.0)
+                v.row("people", ui.Box { w: .Fixed(230.0), gap: 6.0, align: .Center }) { mut v =>
+                    v.row("names", ui.Box { w: .Hug, h: .Fixed(18.0), max_w: if thread.count > 1 { 196.0 } else { 230.0 }, style: v.style(ui.Style { clip_children: true }) }) { mut v => v.text("text", s.index.participants(thread, kind), v.style(strong)) }
+                    if thread.count > 1 {
+                        v.row("count", ui.Box { w: .Hug, h: .Fixed(16.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.tint(0.08)) }) }) { mut v => v.text("text", "${thread.count}", v.style(text_style(p.muted, 11.0, ui.FACE_MEDIUM))) }
+                    }
+                }
+                if thread.has_attachments { v.system_symbol("clip", "paperclip", 14.0, 12.0, 0, .Color { color: p.muted }) }
+                let has_replied = s.index.has_replied(thread, kind)
+                if has_replied { v.system_symbol("replied", "arrowshape.turn.up.left.fill", 14.0, 10.0, 0, .Color { color: p.muted }) }
+                v.row("about", ui.Box { gap: 5.0 }) { mut v =>
+                    one_line(mut v, "subject", if latest.subject.is_empty() { "(no subject)" } else { latest.subject }, .Hug, strong)
+                    let snippet = "${if has_replied { "- You: " } else { "- " }}${latest.snippet}"
+                    if !latest.snippet.is_empty() { one_line(mut v, "snippet", snippet, .Fill, quiet) }
+                }
+                if thread.flagged { v.system_symbol("star", "star.fill", 14.0, 11.0, 0, .Color { color: ui.Color.srgb(245, 158, 11, 1.0) }) }
+                v.row("date", ui.Box { w: .Hug, min_w: 60.0, justify: .End }) { mut v => v.text("text", short_date(latest.date, s.now, s.zone_ms), v.style(quiet)) }
+            }
+            draw_line("rule", p, mut v)
+        }
     }
 }
 
-/// What just happened, or how many conversations are marked. Lies over the bottom of the window.
+/// What just happened, over the bottom of the list or the conversation.
 priv fn draw_toast(s: State, p: Palette, mut v: ui.View<Msg>) {
-    if s.toast.is_empty() && s.checked.is_empty() { return }
-    let text = if s.toast.is_empty() { "${s.checked.len()} selected" } else { s.toast.clone() }
-    let hint = if s.toast.is_empty() { "${s.keymap.hint(.ShowActions)}  actions" } else if s.can_undo_toast { "${s.keymap.hint(.Undo)}  undo" } else { "" }
-    let style = v.style(ui.Style { bg: .Some(p.ink), radius: TOAST_RADIUS })
+    if s.toast.is_empty() { return }
+    let style = v.style(ui.Style { bg: .Some(p.card), radius: TOAST_RADIUS, border_w: 0.5, border: .Some(p.edge), shadow_blur: 10.0, shadow_dy: 4.0, shadow_alpha: 0.12 })
     // Layers take every key and click below them unless told otherwise.
     let line = v.style(ui.Style { overlay: true, blocks_input: false })
-    v.row("toast-line", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Center, pad: ui.Insets { left: if s.hides_sidebar { 0.0 } else { s.preferences.sidebar_width }, bottom: 14.0 }, style: line }) { mut v =>
-        v.row("toast", ui.Box { w: .Hug, h: .Fixed(32.0), max_w: 700.0, gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style }) { mut v =>
-            v.text("text", text, v.style(text_style(p.canvas, 13.0, ui.FACE_MEDIUM)))
-            if !hint.is_empty() { v.text("hint", hint, v.style(text_style(p.canvas.with_alpha(0.6), 12.0, ui.FACE_REGULAR))) }
+    v.row("toast-line", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Center, pad: ui.Insets { left: s.window_width - s.content_width(), bottom: FOOTER_HEIGHT + 14.0 }, style: line }) { mut v =>
+        v.row("toast", ui.Box { w: .Hug, h: .Fixed(42.0), max_w: 700.0, gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style }) { mut v =>
+            if s.is_toast_error { draw_warning(mut v) }
+            v.text("text", s.toast, v.style(text_style(p.ink, 13.0, ui.FACE_REGULAR)))
+            if s.can_undo_toast { draw_tool("undo", "", "Undo", s.keymap.caps(.Undo), true, .Do { command: .Undo }, p, mut v) }
         }
     }
-}
-
-priv fn draw_check(p: Palette, mut v: ui.View<Msg>) {
-    v.row("check", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: v.style(ui.Style { corners: .Circle, bg: .Some(p.unread) }) }) { mut v =>
-        v.system_symbol("mark", "checkmark", 14.0, 13.0, 3, .Color { color: ui.Color.srgb(255, 255, 255, 1.0) })
-    }
-}
-
-priv fn draw_avatar(mut v: ui.View<Msg>, name: str, color: ui.Color) {
-    let disc = v.style(ui.Style { corners: .Circle, bg: .Some(color.with_alpha(0.12)), border_w: 1.5, border: .Some(color) })
-    v.row("avatar", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: disc }) { mut v =>
-        v.text("letter", poscar.render.initial(name), v.style(text_style(color, 14.0, ui.FACE_REGULAR)))
-    }
-}
-
-/// Text that keeps to its first line and is cut where the box ends.
-pub fn one_line(mut v: ui.View<Msg>, key: str, text: str, width: ui.Sizing, style: ui.Style) {
-    v.row(key, ui.Box { w: width, h: .Fixed(18.0), max_w: if width is .Hug { 420.0 } else { 0.0 }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-        v.text("text", text, v.style(style))
-    }
-}
-
-pub fn text_style(color: ui.Color, size: f32, face: u8) -> ui.Style {
-    ui.Style { color: .Some(color), font: ui.Font.sized(size, face) }
 }

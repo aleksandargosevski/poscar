@@ -32,7 +32,8 @@ pub struct Settings {
     /// The id the current try is for; answers to earlier ones are ignored.
     pub trying: str = ""
     pub hex: str = ""
-    pub shows_preview: bool = false
+    /// Which of `SIGNATURE_TABS` is open.
+    pub tab: u64 = 0
     /// Which commands the Shortcuts page lists, and how far it is scrolled.
     pub filter: str = ""
     pub offset: f32 = 0.0
@@ -42,6 +43,10 @@ pub struct Settings {
 }
 
 pub const HOT_KEY: str = "hot key"
+pub const SIGNATURE_TABS: [str; 3] = ["Markdown", "HTML", "Preview"]
+
+/// The tab in which the signature is written; the other two show what comes of it.
+pub fn written_in(a: StoredAccount) -> u64 { if a.is_signature_html() { 1 } else { 0 } }
 
 @derive(Eq)
 pub enum SettingsMsg {
@@ -55,8 +60,11 @@ pub enum SettingsMsg {
     Hex { text: str }
     ToggleNews
     ToggleUnified
-    ToggleHtml
-    TogglePreview
+    Tab { index: u64 }
+    /// Go on writing the signature in the open tab's format, starting from what it shows.
+    WriteHere
+    /// Opens the macOS colour panel.
+    ChooseColor
     /// Up or down in the list of accounts.
     Move { by: i64 }
     Check
@@ -98,6 +106,8 @@ pub enum SettingsOrder {
     OpenKeymap
     /// Whether key presses go to the recorder.
     Record { is_on: bool }
+    /// Shows or closes the colour panel.
+    Colors { color: u32, is_on: bool }
     AskPassword { title: str, help: str }
     Ask { question: str, detail: str, button: str, answer: str }
     Try { job: poscar.sync.Job }
@@ -151,6 +161,7 @@ pub fn State.update_settings(mut s: State, move msg: SettingsMsg) {
     if msg == .Close {
         if s.settings is .Some(settings) && !settings.busy.is_empty() { s.settings_orders.push(.Cancel) }
         s.settings_orders.push(.Record { is_on: false })
+        s.settings_orders.push(.Colors { color: 0, is_on: false })
         s.settings = .None
         return
     }
@@ -184,8 +195,12 @@ pub fn State.update_settings(mut s: State, move msg: SettingsMsg) {
         }
         .ToggleNews => s.edit { mut a => a.notificationsEnabled = !a.notificationsEnabled }
         .ToggleUnified => s.edit { mut a => a.hiddenFromUnified = if a.is_unified() { .Some(true) } else { .None } }
-        .ToggleHtml => s.edit { mut a => a.signatureFormat = .Some(if a.is_signature_html() { "markdown" } else { "html" }) }
-        .TogglePreview => s.change_settings { mut now => now.shows_preview = !now.shows_preview }
+        .Tab { index } => s.change_settings { mut now => now.tab = index }
+        .WriteHere => if s.settings is .Some(settings) {
+            if settings.tab == 1 { return s.convert_signature() }
+            s.settings_orders.push(.Ask { question: "Write the signature in Markdown?", detail: "The signature becomes its plain text. Links, images and styling from the HTML are lost.", button: "Convert to Markdown", answer: "plain-signature" })
+        }
+        .ChooseColor => if s.edited() is .Some(at) { s.settings_orders.push(.Colors { color: s.stored[at].color(), is_on: true }) }
         .Move { by } => if s.edited() is .Some(at) {
             let target = at.to_i64() + by
             if target >= 0 && target < s.stored.len().to_i64() {
@@ -500,19 +515,39 @@ priv fn State.start_try(mut s: State, id: str, busy: str) {
 
 priv fn State.go_to(mut s: State, page: Page) {
     s.stop_recording()
+    s.settings_orders.push(.Colors { color: 0, is_on: false })
     s.change_settings { mut now =>
         now.page = page.clone()
         now.steps = []
         now.error = ""
-        now.shows_preview = false
     }
     s.fill_page()
 }
 
 priv fn State.fill_page(mut s: State) {
     let hex = if s.edited() is .Some(at) { s.stored[at].customColor ?? "" } else { "" }
-    s.change_settings { mut now => now.hex = hex.clone() }
+    let tab: u64 = if s.edited() is .Some(at) { written_in(s.stored[at]) } else { 0 }
+    s.change_settings { mut now =>
+        now.hex = hex.clone()
+        now.tab = tab
+    }
 }
+
+/// Turns the signature into the other format and opens it there.
+pub fn State.convert_signature(mut s: State) {
+    let .Some(at) = s.edited() else { return }
+    let a = s.stored[at].clone()
+    let source = derived_signature(a)
+    s.edit { mut a =>
+        a.signatureFormat = .Some(if a.is_signature_html() { "markdown" } else { "html" })
+        a.signature = source.clone()
+    }
+    s.signature_of = .Some("")
+    s.fill_page()
+}
+
+/// The signature in the format it is not written in.
+pub fn derived_signature(a: StoredAccount) -> str { if a.is_signature_html() { poscar.mail.html_to_text(a.signature) } else { poscar.mail.markdown_to_html(a.signature) } }
 
 /// Changes the account whose page is open.
 priv fn State.edit(mut s: State, change: |mut StoredAccount| -> ()) {

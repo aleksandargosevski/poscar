@@ -6,8 +6,8 @@ pub const FILE_GAP: f32 = 16.0
 pub const CARD_HEIGHT: f32 = 190.0
 pub const PREVIEW_HEIGHT: f32 = 124.0
 priv const CARD_WIDTH: f32 = 170.0
-/// Above the grid: the search field and the kinds.
-pub const FILES_TOP: f32 = 146.0
+/// Above the grid: the toolbar, the search field and the kinds.
+pub const FILES_TOP: f32 = 160.0
 
 pub struct Files {
     pub filter: poscar.store.FileFilter = poscar.store.FileFilter {}
@@ -115,13 +115,20 @@ pub fn State.press_in_files(mut s: State, chord: Chord) -> bool {
         }
         _ => return false
     }
+    s.move_among_files(step)
+    true
+}
+
+/// Moves the selection and keeps it in view.
+pub fn State.move_among_files(mut s: State, step: i64) {
+    let .Some(files) = s.files else { return }
+    if files.list.is_empty() { return }
     let target = std.num.clamp(files.selected.to_i64() + step, 0, files.list.len().to_i64() - 1).to_u64()
     let offset = files.offset
     s.change_files { mut f => f.selected = target }
     let top = (target / s.file_columns()).to_f32() * (CARD_HEIGHT + FILE_GAP)
     let height = s.files_height()
     if top < offset { s.scroll_files(top) } else if top + CARD_HEIGHT + FILE_GAP > offset + height { s.scroll_files(top + CARD_HEIGHT + FILE_GAP - height) }
-    true
 }
 
 pub fn State.scroll_files(mut s: State, offset: f32) {

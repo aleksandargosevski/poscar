@@ -196,21 +196,56 @@ pub fn Index.list_of(index: Index, ids: Vec<i64>, mailbox: Mailbox) -> Vec<Threa
     index.summarize(is_member, mailbox.kind)
 }
 
-/// Unread threads in the inbox of `account`, or of all accounts.
-pub fn Index.unread_count(index: Index, account: Option<u32>) -> u64 {
+/// Conversations in an inbox, and those of them with something unread.
+@derive(Copy, Eq)
+pub struct InboxCount { pub total: u64 = 0, pub unread: u64 = 0 }
+
+/// The inboxes of all accounts together, without those hidden there, then of each account.
+pub fn Index.inbox_counts(index: Index) -> Vec<InboxCount> {
     let is_counted = Vec.filled<bool>(index.threads.len(), false)
-    let count: u64 = 0
-    let mailbox = Mailbox { account }
+    let is_unread = Vec.filled<bool>(index.threads.len(), false)
+    let counts = Vec.filled<InboxCount>(index.accounts.len() + 1, InboxCount {})
     for entry in index.entries {
-        if entry.seen || !index.is_viewed(entry, mailbox) || !index.is_in(entry, .Inbox) { continue }
+        if !index.is_in(entry, .Inbox) { continue }
         let thread = entry.thread.to_u64()
-        if !is_counted[thread] {
-            is_counted[thread] = true
-            count += 1
+        let account = entry.account.to_u64()
+        let total: u64 = if is_counted[thread] { 0 } else { 1 }
+        let unread: u64 = if entry.seen || is_unread[thread] { 0 } else { 1 }
+        is_counted[thread] = true
+        if !entry.seen { is_unread[thread] = true }
+        counts[account + 1].total += total
+        counts[account + 1].unread += unread
+        if index.accounts[account].is_unified {
+            counts[0].total += total
+            counts[0].unread += unread
         }
     }
-    count
+    counts
 }
+
+/// Whether the owner wrote last in received mail, so the other side is up next.
+pub fn Index.has_replied(index: Index, thread: Thread, kind: Kind) -> bool {
+    if kind is .Sent | .Drafts { return false }
+    let latest = index.entries[thread.latest.to_u64()]
+    latest.is_sent || index.is_own(latest)
+}
+
+/// Who the conversation is with, even when the owner wrote last.
+pub fn Index.other_side(index: Index, thread: Thread, kind: Kind) -> str {
+    let latest = index.entries[thread.latest.to_u64()]
+    if !(kind is .Sent | .Drafts) {
+        for position in index.threads[thread.id.to_u64()] {
+            let entry = index.entries[position.to_u64()]
+            if index.is_summarized(entry, kind) && !index.is_own(entry) { return entry.sender() }
+        }
+    }
+    for address in poscar.mail.parse_addresses(latest.to) { return address.display_name() }
+    latest.sender()
+}
+
+priv fn Index.is_own(index: Index, entry: Entry) -> bool { entry.from_email.eq_ignore_ascii_case(index.accounts[entry.account.to_u64()].email) }
+
+priv fn Entry.sender(e: Entry) -> str { if e.from_name.is_empty() { e.from_email.clone() } else { e.from_name.clone() } }
 
 /// Messages of a conversation as positions in `entries`, newest first, without copies. Trash and
 /// Spam show only their own; elsewhere those are left out unless there is nothing else.

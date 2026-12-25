@@ -99,3 +99,27 @@ int32_t poscar_thumbnail_pixels(const uint8_t *jpeg, size_t len, uint32_t width,
         return context != NULL;
     }
 }
+
+// Fills `out` with premultiplied RGBA pixels of a picture in the app's bundle, or anywhere when
+// `name` is a full path.
+int32_t poscar_resource_pixels(const uint8_t *name, size_t name_len, uint32_t width, uint32_t height, uint8_t *out, size_t cap) {
+    @autoreleasepool {
+        NSString *wanted = text(name, name_len);
+        NSString *path = wanted.isAbsolutePath ? wanted : [NSBundle.mainBundle pathForResource:wanted ofType:nil];
+        if (!path || cap < (size_t)width * height * 4) return 0;
+        CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
+        CGImageRef image = source ? CGImageSourceCreateImageAtIndex(source, 0, NULL) : NULL;
+        if (source) CFRelease(source);
+        if (!image) return 0;
+        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef context = CGBitmapContextCreate(out, width, height, 8, width * 4, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+        CGColorSpaceRelease(space);
+        if (context) {
+            CGContextSetInterpolationQuality(context, kCGInterpolationHigh);
+            CGContextDrawImage(context, CGRectMake(0, 0, width, height), image);
+            CGContextRelease(context);
+        }
+        CGImageRelease(image);
+        return context != NULL;
+    }
+}

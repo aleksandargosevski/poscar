@@ -76,8 +76,8 @@ test "keeps accounts with the same thread key apart" {
         assert index.list(Mailbox { account: .Some(0) }).len() == 1
         assert index.list(Mailbox { account: .Some(0), kind: .Archive }).len() == 2
         assert index.list(Mailbox { account: .Some(1), kind: .Sent }).len() == 1
-        assert index.unread_count(.None) == 1
-        assert index.unread_count(.Some(1)) == 0
+        assert index.inbox_counts()[0].unread == 1
+        assert index.inbox_counts()[2].unread == 0
     }
 }
 

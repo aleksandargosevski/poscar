@@ -35,7 +35,7 @@ fi
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 (cd "$ROOT/blood" && "$BLOOD" build poscar.main -o "$APP/Contents/MacOS/PoscarBlood")
-cp "$ROOT/Resources/AppIcon.icns" "$APP/Contents/Resources/"
+cp "$ROOT/Resources/AppIcon.icns" "$ROOT/Resources/Mascot.png" "$APP/Contents/Resources/"
 cp "$ROOT/Resources/Info.plist" "$PLIST"
 /usr/libexec/PlistBuddy \
   -c "Set :CFBundleIdentifier io.github.aleksandargosevski.poscar.blood" \

@@ -2,6 +2,8 @@
 namespace poscar
 
 pub const EDITOR_SLOT: u32 = 2
+/// For the signature and for the quoted message.
+pub const SNIPPET_SLOTS: [u32; 2] = [3, 4]
 priv const LABEL_WIDTH: f32 = 64.0
 /// Fields show their name while they are empty; here it already stands beside them.
 pub const NO_PLACEHOLDER: str = " "
@@ -45,7 +47,8 @@ pub fn draw_draft(s: State, number: u32, mut v: ui.View<Msg>) {
         }
         draw_rule(p, mut v)
         if d.shows_later { draw_later(s, d, p, mut v) } else { v.surface("body", EDITOR_SLOT, .Fill, .Fill) }
-        draw_extras(d, p, mut v)
+        if !d.shows_later && !d.shows_preview { draw_snippets(d, p, mut v) }
+        draw_files_strip(d, p, mut v)
         draw_rule(p, mut v)
         draw_bar(s, d, p, mut v)
     }
@@ -87,7 +90,7 @@ priv fn draw_problem(d: Draft, p: Palette, mut v: ui.View<Msg>) {
     v.row("problem", ui.Box { pad: ui.Insets.xy(16.0, 9.0), gap: 8.0, align: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.srgb(245, 158, 11, 0.16)) }) }) { mut v =>
         v.system_symbol("icon", "exclamationmark.triangle.fill", 16.0, 12.0, 0, .Color { color: ui.Color.srgb(217, 119, 6, 1.0) })
         v.row("text", ui.Box {}) { mut v => v.text_box("words", d.error, .Fill, .Hug, v.style(text_style(p.ink, 13.0, ui.FACE_REGULAR))) }
-        draw_button("dismiss", "Dismiss", "", order(d, .Dismiss), p, mut v)
+        draw_button("dismiss", "Dismiss", [], order(d, .Dismiss), p, mut v)
     }
 }
 
@@ -95,43 +98,55 @@ priv fn draw_from(s: State, d: Draft, p: Palette, mut v: ui.View<Msg>) {
     let account = s.index.accounts[d.account.to_u64()]
     v.row("from", line_box()) { mut v =>
         draw_label("From", p, mut v)
-        draw_button("account", "${account.name} <${account.email}>  ⇅", "", order(d, .NextAccount), p, mut v)
+        draw_button("account", "${account.name} <${account.email}>  ⇅", [], order(d, .NextAccount), p, mut v)
     }
     draw_rule(p, mut v)
 }
 
+/// The text field needs this much of a row.
+priv const FIELD_WIDTH: f32 = 140.0
+
 /// Finished addresses as tokens, wrapped over as many rows as they need, then the text field.
 priv fn draw_recipients(s: State, d: Draft, line: Line, title: str, p: Palette, mut v: ui.View<Msg>) {
     let list = d.list(line)
-    let width = v.vp().w - LABEL_WIDTH - 40.0
+    let has_button = line == .To && !d.shows_copies
+    let width = v.vp().w - LABEL_WIDTH - 40.0 - if has_button { 140.0 } else { 0.0 }
+    // The first token of each row; the field stands after those of the last one.
+    let starts: Vec<u64> = [0]
+    let used: f32 = 0.0
+    for i in 0..list.addresses.len() {
+        let size = token_width(list.addresses[i], mut v) + 6.0
+        if used > 0.0 && used + size > width {
+            starts.push(i)
+            used = 0.0
+        }
+        used += size
+    }
+    if used > 0.0 && used + FIELD_WIDTH > width { starts.push(list.addresses.len()) }
+    let last = starts.len() - 1
     v.col(line_key(line), ui.Box {}) { mut v =>
-        let next: u64 = 0
-        let row: u64 = 0
-        while next < list.addresses.len() {
-            let first = next
-            let used: f32 = 0.0
-            while next < list.addresses.len() {
-                let size = token_width(list.addresses[next], mut v)
-                if next > first && used + size > width { break }
-                used += size + 6.0
-                next += 1
+        for row in 0..last {
+            v.row_ix(row, line_box()) { mut v =>
+                draw_label(if row == 0 { title } else { "" }, p, mut v)
+                draw_tokens(d, line, starts[row], starts[row + 1], p, mut v)
             }
-            v.row_ix(row, ui.Box { gap: 6.0, pad: ui.Insets { left: LABEL_WIDTH + 20.0, top: 6.0, right: 12.0 } }) { mut v =>
-                for i in first..next {
-                    draw_token(d, line, i, d.selected_token == .Some(line) && i + 1 == list.addresses.len(), p, mut v)
-                }
-            }
-            row += 1
         }
         v.row("entry", line_box()) { mut v =>
-            draw_label(title, p, mut v)
+            draw_label(if last == 0 { title } else { "" }, p, mut v)
+            if starts[last] < list.addresses.len() { draw_tokens(d, line, starts[last], list.addresses.len(), p, mut v) }
             v.field("field", NO_PLACEHOLDER, list.draft, field_spec(p, mut v), { move text => draft_msg(d, .Typed { line, text }) })
             bind_line_keys(d, line, mut v)
-            if line == .To && !d.shows_copies { draw_button("copies", "Cc/Bcc", s.keymap.hint(.ToggleCcBcc), order(d, .Copies), p, mut v) }
+            if has_button { draw_button("copies", "Cc/Bcc", s.keymap.caps(.ToggleCcBcc), order(d, .Copies), p, mut v) }
         }
         if d.suggested_for == line { draw_suggestions(d, p, mut v) }
     }
     draw_rule(p, mut v)
+}
+
+priv fn draw_tokens(d: Draft, line: Line, first: u64, end: u64, p: Palette, mut v: ui.View<Msg>) {
+    v.row("tokens", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+        for i in first..end { draw_token(d, line, i, d.selected_token == .Some(line) && i + 1 == d.list(line).addresses.len(), p, mut v) }
+    }
 }
 
 priv fn bind_line_keys(d: Draft, line: Line, mut v: ui.View<Msg>) {
@@ -155,7 +170,7 @@ priv fn token_width(address: poscar.mail.Address, mut v: ui.View<Msg>) -> f32 {
 priv fn draw_token(d: Draft, line: Line, index: u64, is_selected: bool, p: Palette, mut v: ui.View<Msg>) {
     let address = d.list(line).addresses[index]
     let ink = if is_selected { ui.Color.srgb(255, 255, 255, 1.0) } else { p.ink }
-    let pill = v.style(ui.Style { corners: .Capsule, bg: .Some(if is_selected { p.unread } else { p.ink.with_alpha(0.07) }) })
+    let pill = v.style(ui.Style { corners: .Capsule, bg: .Some(if is_selected { p.accent } else { p.tint(0.07) }) })
     let width = token_width(address, mut v)
     v.row_ix(index, ui.Box { w: .Fixed(width), h: .Fixed(TOKEN_HEIGHT), gap: 5.0, align: .Center, pad: ui.Insets { left: 10.0, right: 7.0 }, style: pill }) { mut v =>
         v.text("name", address.display_name(), v.style(text_style(ink, 12.5, ui.FACE_REGULAR)))
@@ -172,90 +187,119 @@ priv fn draw_suggestions(d: Draft, p: Palette, mut v: ui.View<Msg>) {
         for i in 0..d.suggestions.len() {
             let person = d.suggestions[i]
             let is_chosen = i == d.suggestion
-            let style = v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.ink.with_alpha(0.04)), bg: if is_chosen { .Some(p.ink.with_alpha(0.07)) } else { .None } })
+            let style = v.style(ui.Style { radius: 6.0, hover_bg: .Some(p.tint(0.04)), bg: if is_chosen { .Some(p.selection) } else { .None } })
             v.row_ix(i, ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style }) { mut v =>
                 v.on_click(draft_msg(d, .Accept { index: i }))
+                draw_avatar(mut v, person.display_name(), p.unread, 20.0)
                 v.text("name", person.display_name(), v.style(text_style(p.ink, 13.0, ui.FACE_REGULAR)))
                 one_line(mut v, "email", if person.name.is_empty() { "" } else { person.email }, .Fill, text_style(p.muted, 13.0, ui.FACE_REGULAR))
-                if is_chosen { v.text("hint", "⇥", v.style(text_style(p.muted, 11.0, ui.FACE_REGULAR))) }
+                if is_chosen { draw_keys_of("keys", ["⇥"], p.muted, mut v) }
             }
         }
     }
 }
 
-/// What is sent along with the text: signature, quoted message and files.
-priv fn draw_extras(d: Draft, p: Palette, mut v: ui.View<Msg>) {
-    if d.signature is .None && d.quoted_text is .None && d.files.is_empty() { return }
-    v.col("extras", ui.Box { gap: 6.0, pad: ui.Insets.xy(14.0, 8.0) }) { mut v =>
-        v.row("parts", ui.Box { gap: 6.0 }) { mut v =>
-            if d.signature is .Some(_) { draw_part("signature", "signature", "Signature", order(d, .RemoveSignature), p, mut v) }
-            if d.quoted_text is .Some(_) { draw_part("quote", "text.quote", "Quoted message", order(d, .RemoveQuote), p, mut v) }
+/// The signature and the quoted message under the text, in the order they are sent.
+priv fn draw_snippets(d: Draft, p: Palette, mut v: ui.View<Msg>) {
+    if d.signature is .None && d.quoted_text is .None { return }
+    let most = v.vp().h * 0.3
+    v.col("snippets", ui.Box { gap: 8.0, pad: ui.Insets { left: 14.0, right: 14.0, bottom: 10.0 } }) { mut v =>
+        if d.signature is .Some(_) {
+            v.row("signature", ui.Box { gap: 6.0 }) { mut v =>
+                draw_snippet(d, 0, std.num.min(160.0, most), p, mut v)
+                draw_remove("remove", "Remove signature", order(d, .RemoveSignature), p, mut v)
+            }
         }
-        for i in 0..d.files.len() {
-            let file = d.files[i]
-            v.row_ix(i, ui.Box {}) { mut v =>
-                draw_part("file", "paperclip", "${file.filename}  ${poscar.render.format_size(file.data.len() * 3 / 4)}", order(d, .RemoveFile { index: i }), p, mut v)
+        if d.quoted_text is .Some(_) {
+            v.row("quote", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                draw_tool("toggle", "ellipsis", if d.shows_quote { "Hide quoted text" } else { "Show quoted text" }, [], true, order(d, .ToggleQuote), p, mut v)
+                v.row("space", ui.Box {}) { mut v => v.space() }
+                draw_remove("remove", "Remove quoted text", order(d, .RemoveQuote), p, mut v)
+            }
+            if d.shows_quote { v.row("quoted", ui.Box { pad: ui.Insets { right: 26.0 } }) { mut v => draw_snippet(d, 1, std.num.min(260.0, most), p, mut v) } }
+        }
+    }
+}
+
+priv fn draw_snippet(d: Draft, which: u64, most: f32, p: Palette, mut v: ui.View<Msg>) {
+    let frame = v.style(ui.Style { border_w: 0.5, border: .Some(p.line), bg: .Some(ui.Color.srgb(255, 255, 255, 1.0)) })
+    let height = std.num.clamp(d.snippet_heights[which], 20.0, std.num.max(most, 20.0))
+    v.row("frame$which", ui.Box { h: .Fixed(height + 1.0), pad: ui.Insets.all(0.5), style: frame }) { mut v => v.surface("page", SNIPPET_SLOTS[which], .Fill, .Fill) }
+}
+
+priv fn draw_remove(key: str, name: str, move msg: Msg, p: Palette, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0, name)
+        v.system_symbol("icon", "xmark.circle.fill", 16.0, 13.0, 0, .Color { color: p.muted })
+    }
+}
+
+/// The attached files side by side, over as many rows as they need.
+priv fn draw_files_strip(d: Draft, p: Palette, mut v: ui.View<Msg>) {
+    if d.files.is_empty() { return }
+    draw_rule(p, mut v)
+    let width = v.vp().w - 24.0
+    let font = ui.Font.sized(12.0, ui.FACE_REGULAR)
+    v.col("files", ui.Box { gap: 6.0, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+        let next: u64 = 0
+        while next < d.files.len() {
+            let first = next
+            let used: f32 = 0.0
+            while next < d.files.len() {
+                let size = std.num.min(v.measure_text("${d.files[next].filename}${file_size(d.files[next])}", font) + 72.0, width)
+                if next > first && used + size > width { break }
+                used += size + 6.0
+                next += 1
+            }
+            v.row_ix(first, ui.Box { gap: 6.0 }) { mut v =>
+                for i in first..next {
+                    let style = v.style(ui.Style { radius: 6.0, bg: .Some(p.tint(0.06)) })
+                    v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(24.0), max_w: width, gap: 6.0, align: .Center, pad: ui.Insets { left: 8.0, right: 4.0 }, style }) { mut v =>
+                        v.system_symbol("icon", "paperclip", 14.0, 11.0, 0, .Color { color: p.muted })
+                        one_line(mut v, "name", d.files[i].filename, .Hug, text_style(p.ink, 12.0, ui.FACE_REGULAR))
+                        v.text("size", file_size(d.files[i]), v.style(text_style(p.muted, 12.0, ui.FACE_REGULAR)))
+                        draw_remove("remove", "Remove ${d.files[i].filename}", order(d, .RemoveFile { index: i }), p, mut v)
+                    }
+                }
             }
         }
     }
 }
 
-priv fn draw_part(key: str, icon: str, text: str, move remove: Msg, p: Palette, mut v: ui.View<Msg>) {
-    let style = v.style(ui.Style { radius: 6.0, bg: .Some(p.ink.with_alpha(0.05)) })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style }) { mut v =>
-        v.system_symbol("icon", icon, 14.0, 11.0, 0, .Color { color: p.muted })
-        v.text("text", text, v.style(text_style(p.ink, 12.0, ui.FACE_REGULAR)))
-        v.row("remove", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), align: .Center, justify: .Center }) { mut v =>
-            v.on_click(move remove)
-            v.system_symbol("cross", "xmark", 10.0, 8.0, 3, .Color { color: p.muted })
-        }
-    }
-}
+/// Files are held as Base64, which takes four characters for three bytes.
+priv fn file_size(file: poscar.mail.OutgoingFile) -> str { poscar.render.format_size(file.data.len() * 3 / 4) }
 
+/// A panel in place of the text, which is back once a time is chosen or esc is pressed.
 priv fn draw_later(s: State, d: Draft, p: Palette, mut v: ui.View<Msg>) {
-    v.col("later", ui.Box { h: .Fill, gap: 4.0, pad: ui.Insets.xy(24.0, 20.0) }) { mut v =>
-        v.text("title", "Send later", v.style(text_style(p.ink, 15.0, ui.FACE_SEMIBOLD)))
-        for i in 0..LATER_OPTIONS.len() {
-            let row = v.style(ui.Style { radius: 7.0, hover_bg: .Some(p.ink.with_alpha(0.05)) })
-            v.row_ix(i, ui.Box { h: .Fixed(34.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), max_w: 460.0, style: row }) { mut v =>
-                v.on_click(order(d, .SendAt { option: i }))
-                one_line(mut v, "title", LATER_OPTIONS[i], .Fill, text_style(p.ink, 13.5, ui.FACE_REGULAR))
-                v.text("time", long_date(later_time(i, s.now, s.zone_ms), s.zone_ms), v.style(text_style(p.muted, 12.5, ui.FACE_REGULAR)))
-                v.text("hint", "${i + 1}", v.style(text_style(p.muted, 11.0, ui.FACE_REGULAR)))
-            }
+    v.row("later", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(p.canvas) }) }) { mut v =>
+        let panel = v.style(ui.Style { bg: .Some(p.card), radius: 12.0, border_w: 0.5, border: .Some(p.edge), shadow_blur: 20.0, shadow_dy: 6.0, shadow_alpha: 0.18 })
+        v.col("panel", ui.Box { w: .Fixed(400.0), gap: 2.0, pad: ui.Insets.all(14.0), style: panel }) { mut v =>
+            v.row("title", ui.Box { h: .Fixed(28.0), pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text("text", "Send later", v.style(text_style(p.ink, 14.0, ui.FACE_SEMIBOLD))) }
+            for i in 0..LATER_OPTIONS.len() { draw_time(i, LATER_OPTIONS[i], long_date(later_time(i, s.now, s.zone_ms), s.zone_ms), order(d, .SendAt { option: i }), p, mut v) }
+            v.row("line", ui.Box { pad: ui.Insets.xy(8.0, 5.0) }) { mut v => draw_line("rule", p, mut v) }
+            draw_time(LATER_OPTIONS.len(), "Choose a time…", "", order(d, .ChooseTime), p, mut v)
+            v.row("note", ui.Box { pad: ui.Insets { left: 8.0, top: 6.0 } }) { mut v => v.text("text", "Sent while Poscar is running, or the next time it starts.", v.style(text_style(p.muted, 11.5, ui.FACE_REGULAR))) }
         }
-        let row = v.style(ui.Style { radius: 7.0, hover_bg: .Some(p.ink.with_alpha(0.05)) })
-        v.row("choose", ui.Box { h: .Fixed(34.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), max_w: 460.0, style: row }) { mut v =>
-            v.on_click(order(d, .ChooseTime))
-            one_line(mut v, "title", "Choose a time…", .Fill, text_style(p.ink, 13.5, ui.FACE_REGULAR))
-            v.text("hint", "${LATER_OPTIONS.len() + 1}", v.style(text_style(p.muted, 11.0, ui.FACE_REGULAR)))
-        }
-        v.text("note", "Sent while Poscar is running, or the next time it starts.", v.style(text_style(p.muted, 12.0, ui.FACE_REGULAR)))
+    }
+}
+
+priv fn draw_time(i: u64, title: str, time: str, move msg: Msg, p: Palette, mut v: ui.View<Msg>) {
+    v.row_ix(i, ui.Box { h: .Fixed(32.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { radius: 7.0, hover_bg: .Some(p.selection) }) }) { mut v =>
+        v.on_click(move msg)
+        one_line(mut v, "title", title, .Fill, text_style(p.ink, 13.5, ui.FACE_REGULAR))
+        v.text("time", time, v.style(text_style(p.muted, 12.5, ui.FACE_REGULAR)))
+        draw_keys_of("keys", ["${i + 1}"], p.muted, mut v)
     }
 }
 
 priv fn draw_bar(s: State, d: Draft, p: Palette, mut v: ui.View<Msg>) {
     v.row("bar", ui.Box { h: .Fixed(50.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-        let white = ui.Color.srgb(255, 255, 255, 1.0)
-        let style = v.style(ui.Style { radius: 7.0, bg: .Some(p.unread), hover_bg: .Some(p.unread.with_alpha(0.9)) })
-        v.row("send", ui.Box { w: .Hug, h: .Fixed(30.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style }) { mut v =>
-            v.on_click(order(d, .Send))
-            v.text("text", "Send", v.style(text_style(white, 13.0, ui.FACE_SEMIBOLD)))
-            v.text("hint", s.keymap.hint(.Send), v.style(text_style(white.with_alpha(0.75), 11.0, ui.FACE_REGULAR)))
-        }
-        draw_button("later", "Send later", s.keymap.hint(.SendLater), order(d, .Later), p, mut v)
-        draw_button("attach", "Attach", s.keymap.hint(.AttachFile), order(d, .Attach), p, mut v)
+        draw_main_button("send", "Send", s.keymap.caps(.Send), order(d, .Send), p, mut v)
+        draw_tool("later", "clock", "Send later", s.keymap.caps(.SendLater), true, order(d, .Later), p, mut v)
+        draw_tool("attach", "paperclip", "Attach", s.keymap.caps(.AttachFile), true, order(d, .Attach), p, mut v)
         v.row("space", ui.Box {}) { mut v => v.space() }
-        draw_button("preview", if d.shows_preview { "Edit" } else { "Preview" }, s.keymap.hint(.TogglePreview), order(d, .Preview), p, mut v)
-        draw_button("discard", "Discard", s.keymap.hint(.DiscardDraft), order(d, .Discard), p, mut v)
-    }
-}
-
-priv fn draw_button(key: str, text: str, hint: str, move msg: Msg, p: Palette, mut v: ui.View<Msg>) {
-    let style = v.style(ui.Style { radius: 7.0, hover_bg: .Some(p.ink.with_alpha(0.06)) })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed(30.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style }) { mut v =>
-        v.on_click(move msg)
-        v.text("text", text, v.style(text_style(p.ink, 13.0, ui.FACE_REGULAR)))
-        if !hint.is_empty() { v.text("hint", hint, v.style(text_style(p.muted, 11.0, ui.FACE_REGULAR))) }
+        draw_tool("preview", if d.shows_preview { "pencil" } else { "eye" }, if d.shows_preview { "Edit" } else { "Preview" }, s.keymap.caps(.TogglePreview), true, order(d, .Preview), p, mut v)
+        draw_tool("discard", "trash", "", s.keymap.caps(.DiscardDraft), true, order(d, .Discard), p, mut v)
     }
 }

@@ -1,0 +1,77 @@
+/// Buttons, key labels and other small things that every window draws alike.
+namespace poscar
+
+/// Outlined key labels: one for each of the keys.
+pub fn draw_keys_of(key: str, keys: Vec<str>, color: ui.Color, mut v: ui.View<Msg>) {
+    if keys.is_empty() { return }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(18.0), gap: 2.0 }) { mut v =>
+        for i in 0..keys.len() {
+            let is_word = keys[i] == "esc" || keys[i] == "space"
+            let style = v.style(ui.Style { radius: 5.0, border_w: 1.0, border: .Some(color.with_alpha(0.32)) })
+            v.row_ix(i, ui.Box { w: if is_word { .Hug } else { .Fixed(18.0) }, h: .Fixed(18.0), align: .Center, justify: .Center, pad: ui.Insets.xy(if is_word { 5.0 } else { 0.0 }, 0.0), style }) { mut v =>
+                v.text("key", keys[i], v.style(text_style(color, 10.5, ui.FACE_MEDIUM)))
+            }
+        }
+    }
+}
+
+/// A white pill with a hairline edge, and its keys.
+pub fn draw_button(key: str, text: str, keys: Vec<str>, move msg: Msg, p: Palette, mut v: ui.View<Msg>) { draw_tool(key, "", text, keys, true, move msg, p, mut v) }
+
+/// A button with an icon; those in the toolbar have no edge.
+pub fn draw_tool(key: str, icon: str, text: str, keys: Vec<str>, is_bordered: bool, move msg: Msg, p: Palette, mut v: ui.View<Msg>) {
+    let base = ui.Style { radius: 8.0, hover_bg: .Some(p.tint(0.06)), pressed_bg: .Some(p.tint(0.1)) }
+    let style = v.style(if is_bordered { ui.Style { bg: .Some(p.card), hover_bg: .Some(p.hover), pressed_bg: .Some(p.line), border_w: 0.5, border: .Some(p.edge), ..base } } else { base })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style }) { mut v =>
+        v.on_click(move msg)
+        if !icon.is_empty() { v.system_symbol("icon", icon, 16.0, 13.0, 0, .Color { color: p.ink }) }
+        if !text.is_empty() { v.text("text", text, v.style(text_style(p.ink, 13.0, ui.FACE_REGULAR))) }
+        draw_keys_of("keys", keys, p.muted, mut v)
+    }
+}
+
+/// The blue button for what a window is for.
+pub fn draw_main_button(key: str, text: str, keys: Vec<str>, move msg: Msg, p: Palette, mut v: ui.View<Msg>) {
+    let white = ui.Color.srgb(255, 255, 255, 1.0)
+    let style = v.style(ui.Style { radius: 8.0, bg: .Some(p.unread), hover_bg: .Some(p.unread.with_alpha(0.9)) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style }) { mut v =>
+        v.on_click(move msg)
+        v.text("text", text, v.style(text_style(white, 13.0, ui.FACE_SEMIBOLD)))
+        draw_keys_of("keys", keys, white, mut v)
+    }
+}
+
+/// Choices side by side, of which one holds.
+pub fn draw_choices_of(key: str, names: Vec<str>, chosen: u64, p: Palette, mut v: ui.View<Msg>, msg: |u64| -> Msg) {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), pad: ui.Insets.all(2.0), style: v.style(ui.Style { radius: 8.0, bg: .Some(p.tint(0.06)) }) }) { mut v =>
+        for i in 0..names.len() {
+            let base = ui.Style { radius: 6.5 }
+            let style = v.style(if i == chosen { ui.Style { bg: .Some(if p.is_dark { p.hover } else { p.card }), border_w: 0.5, border: .Some(p.edge), ..base } } else { ui.Style { hover_bg: .Some(p.tint(0.05)), ..base } })
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style }) { mut v =>
+                v.on_click(msg(i))
+                v.text("name", names[i], v.style(text_style(p.ink, 12.5, ui.FACE_MEDIUM)))
+            }
+        }
+    }
+}
+
+/// The initial of a person on a light disc.
+pub fn draw_avatar(mut v: ui.View<Msg>, name: str, color: ui.Color, size: f32) {
+    let disc = v.style(ui.Style { corners: .Circle, bg: .Some(color.with_alpha(0.12)), border_w: if size > 24.0 { 1.5 } else { 1.0 }, border: .Some(color) })
+    v.row("avatar", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center, style: disc }) { mut v =>
+        v.text("letter", poscar.render.initial(name), v.style(text_style(color, size * 0.47, ui.FACE_REGULAR)))
+    }
+}
+
+pub fn draw_line(key: str, p: Palette, mut v: ui.View<Msg>) { v.rect(key, ui.Box { h: .Fixed(0.5), style: v.style(ui.Style { bg: .Some(p.line) }) }) }
+
+/// Text that keeps to its first line and is cut where the box ends.
+pub fn one_line(mut v: ui.View<Msg>, key: str, text: str, width: ui.Sizing, style: ui.Style) {
+    v.row(key, ui.Box { w: width, h: .Fixed(18.0), max_w: if width is .Hug { 420.0 } else { 0.0 }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.text("text", text, v.style(style))
+    }
+}
+
+pub fn text_style(color: ui.Color, size: f32, face: u8) -> ui.Style {
+    ui.Style { color: .Some(color), font: ui.Font.sized(size, face) }
+}

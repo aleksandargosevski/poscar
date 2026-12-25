@@ -96,7 +96,7 @@ test "the menu takes the keyboard while it is open" {
     d.input(.Key { key: ui.KeyIn.Char { ch: 'k' }, mods: ui.Mods { cmd: true } })
     d.frame()
     assert d.state.menu is .Some(_)
-    assert d.scene.rect_of(menu_panel_id()) is .Some(r) && r.w > 500.0 && r.h > 300.0
+    assert d.scene.rect_of(menu_panel_id()) is .Some(r) && r.w == 400.0 && r.h > 300.0 && r.y + r.h < 780.0 - FOOTER_HEIGHT
     for c in "ar".chars() {
         d.input(.Commit { text: std.text.from_scalar(c) })
         d.frame()
@@ -205,9 +205,68 @@ test "the grid of attachments has keys of its own" {
     assert d.state.files is .Some(files) && files.selected == 1 + 2 * columns && files.offset > 0.0
     d.input(.Key { key: ui.KeyIn.Enter })
     assert d.state.pending.file == .Some((1 + 2 * columns, FileUse.Open))
+    d.input(.Key { key: ui.KeyIn.PageUp })
+    d.frame()
+    assert d.state.files is .Some(files) && files.selected == 1 && files.offset == 0.0
     d.input(.Key { key: ui.KeyIn.Escape })
     d.frame()
     assert d.state.files is .None
     d.input(.Key { key: ui.KeyIn.Char { ch: 'j' } })
     assert d.state.selected == 1
+}
+
+test "the bars, the sidebar and the filter buttons can be clicked" {
+    let s = State.sample(5, 600.0)
+    let accounts = s.index.accounts.clone()
+    accounts.push(poscar.store.Account { id: "b", email: "b@x.rs", name: "B", color: 0, is_gmail: false })
+    let _ = s.index.update_accounts(accounts)
+    s.stored = [StoredAccount { id: "b", kind: "imap", name: "B", email: "b@x.rs", username: "", imap: StoredEndpoint { host: "m", port: 993 }, smtp: StoredEndpoint { host: "m", port: 465 } }]
+    s.relist()
+    let d = Window { state: s, scene: ui.Scene.open<Msg>(256, 1240.0, 780.0), shell: ui.FakeShell {} }
+    d.frame()
+    let main = ui.key("root").child("window").child("main")
+    d.click(ui.key("root").child("window").child("sidebar").child("inside").child("foot").child("check"))
+    assert d.state.pending.check_mail
+    d.click(sidebar_button_id(false))
+    assert d.state.hides_sidebar && d.scene.rect_of(sidebar_button_id(true)) is .Some(r) && r.x >= WINDOW_BUTTONS
+    d.click(sidebar_button_id(true))
+    d.click(main.child("footer").child("actions"))
+    assert d.state.menu is .Some(menu) && menu.mode == .Actions
+    // Anywhere outside closes it.
+    d.click_at(600.0, 300.0)
+    assert d.state.menu is .None && !d.state.is_open
+    d.click(main.child("footer").child("main"))
+    assert d.state.is_open
+    d.click(main.child("header").child("back"))
+    assert !d.state.is_open
+    d.click(search_row_id().index(0))
+    assert d.state.query == "from:" && d.state.is_typing
+    d.click(search_row_id().child("clear"))
+    assert d.state.query.is_empty()
+    let list = ui.key("root").child("window").child("sidebar").child("inside").child("list")
+    d.click(list.child("scope").index(2).child("eye"))
+    assert !d.state.stored[0].is_unified()
+    d.input(.Down { x: 238.0, y: 400.0 })
+    d.input(.Move { x: 300.0, y: 400.0 })
+    d.input(.Up { x: 300.0, y: 400.0 })
+    d.frame()
+    assert d.state.preferences.sidebar_width == 302.0
+}
+
+priv fn search_row_id() -> ui.Id { ui.key("root").child("window").child("main").child("top").child("search") }
+
+priv fn Window.click(mut d: Window, id: ui.Id) {
+    let found = d.scene.rect_of(id)
+    assert found is .Some(_)
+    let r = found ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    d.click_at(r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+priv fn Window.click_at(mut d: Window, x: f32, y: f32) {
+    d.input(.Move { x, y })
+    d.frame()
+    d.input(.Down { x, y })
+    d.input(.Up { x, y })
+    d.scene.pending = .Rebuild(.Msg)
+    d.frame()
 }

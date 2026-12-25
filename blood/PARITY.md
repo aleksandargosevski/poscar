@@ -14,15 +14,15 @@ Tick things off as they work. Delete this file when nothing is left.
 - [x] Scroll up, half pages; errors stay longer than other messages
 
 ## Look
-- [ ] Toolbar: title, check mail with progress, compose, hide sidebar
-- [ ] Action bar below: status, keys pressed so far, main action, Actions
-- [ ] Reader header: back, newer, older
-- [ ] Sidebar: resizable, Library, labels, counts, show/hide in All Accounts
-- [ ] Rows: unread dot, "You replied last", count pill, the other person's avatar, hairlines, Žuća
-- [ ] Search field with filter buttons and a clear button
-- [ ] Actions menu above its button, with title and sections; keycaps
-- [ ] Composer: rendered signature and quote, files in a strip, send later as a panel
-- [ ] Settings: Shortcuts page, colour well, signature tabs
+- [x] Toolbar: title and hide sidebar; check mail and compose stand below the sidebar instead
+- [x] Action bar below: status, keys pressed so far, main action, Actions
+- [x] Reader header: back, newer, older
+- [x] Sidebar: resizable, Library, labels, counts, show/hide in All Accounts
+- [x] Rows: unread dot, "You replied last", count pill, the other person's avatar, hairlines, Žuća
+- [x] Search field with filter buttons and a clear button
+- [x] Actions menu above its button, with title and sections; keycaps
+- [x] Composer: rendered signature and quote, files in a strip, send later as a panel
+- [x] Settings: Shortcuts page, colour well, signature tabs
 
 ## Release
 - [ ] App name, bundle id, data and passwords of the Swift app; Homebrew

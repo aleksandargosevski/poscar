@@ -13,6 +13,14 @@ NSWindow *poscar_main_window(void);
 @property(nonatomic) uint32_t draft;
 @end
 
+// The signature and the quoted message as they will be sent. They scroll, but the keyboard stays
+// with the text above them.
+@interface PoscarSnippet : WKWebView
+@end
+@implementation PoscarSnippet
+- (BOOL)acceptsFirstResponder { return NO; }
+@end
+
 @interface PoscarDraft : NSObject <WKNavigationDelegate>
 @property(nonatomic) uint32_t number;
 @property(nonatomic, weak) NSWindow *window;
@@ -20,6 +28,7 @@ NSWindow *poscar_main_window(void);
 @property(nonatomic) PoscarTextView *text;
 @property(nonatomic) WKWebView *preview;
 @property(nonatomic) NSArray<NSString *> *chosen;
+@property(nonatomic) NSMutableDictionary<NSNumber *, PoscarSnippet *> *snippets;
 @end
 
 static NSMutableDictionary<NSNumber *, PoscarDraft *> *drafts;
@@ -45,6 +54,17 @@ static void post(uint32_t draft, NSString *what) {
 @end
 
 @implementation PoscarDraft
+
+- (void)webView:(WKWebView *)view didFinishNavigation:(WKNavigation *)navigation { [self measure:view]; }
+
+// Posts how tall the page is, so the window can make room for it.
+- (void)measure:(WKWebView *)view {
+    NSNumber *which = [self.snippets allKeysForObject:(PoscarSnippet *)view].firstObject;
+    if (!which) return;
+    [view evaluateJavaScript:@"Math.ceil(document.body.getBoundingClientRect().height)" completionHandler:^(id height, NSError *error) {
+        if ([height isKindOfClass:NSNumber.class]) post(self.number, [NSString stringWithFormat:@"height-%@-%d", which, [height intValue]]);
+    }];
+}
 
 - (void)webView:(WKWebView *)view
     decidePolicyForNavigationAction:(WKNavigationAction *)action
@@ -118,7 +138,8 @@ int32_t poscar_compose_attach(uint32_t number, const uint8_t *title, size_t titl
     text.importsGraphics = NO;
     text.allowsUndo = YES;
     text.drawsBackground = NO;
-    text.font = [NSFont systemFontOfSize:14];
+    // Number 0 is the signature editor in the settings.
+    text.font = number ? [NSFont systemFontOfSize:14] : [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular];
     text.textColor = NSColor.textColor;
     text.textContainerInset = NSMakeSize(14, 12);
     // Markdown has to stay as typed.
@@ -132,7 +153,6 @@ int32_t poscar_compose_attach(uint32_t number, const uint8_t *title, size_t titl
     draft.scroll.documentView = text;
     [window.contentView addSubview:draft.scroll];
     drafts[@(number)] = draft;
-    // Number 0 is the signature editor in the settings.
     if (number != 0) {
         [window setFrameUsingName:@"PoscarComposer"];
         [window setFrameAutosaveName:@"PoscarComposer"];
@@ -150,6 +170,7 @@ void poscar_compose_detach(uint32_t number) {
     }
     [draft.scroll removeFromSuperview];
     [draft.preview removeFromSuperview];
+    for (PoscarSnippet *snippet in draft.snippets.allValues) [snippet removeFromSuperview];
     [drafts removeObjectForKey:@(number)];
 }
 
@@ -176,6 +197,45 @@ void poscar_compose_hide(uint32_t number) {
     drafts[@(number)].preview.hidden = YES;
 }
 
+static WKWebView *new_page(Class kind, NSRect frame, PoscarDraft *draft) {
+    WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
+    configuration.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+    configuration.defaultWebpagePreferences.allowsContentJavaScript = NO;
+    WKWebView *page = [[kind alloc] initWithFrame:frame configuration:configuration];
+    page.navigationDelegate = draft;
+    [draft.window.contentView addSubview:page];
+    return page;
+}
+
+// Loads a part of the message that is shown rendered. It stays hidden until it is placed.
+void poscar_compose_snippet(uint32_t number, uint32_t which, const uint8_t *html, size_t len) {
+    PoscarDraft *draft = drafts[@(number)];
+    if (!draft) return;
+    if (!draft.snippets) draft.snippets = [NSMutableDictionary new];
+    PoscarSnippet *snippet = draft.snippets[@(which)];
+    if (!snippet) {
+        snippet = (PoscarSnippet *)new_page(PoscarSnippet.class, NSMakeRect(0, 0, 400, 24), draft);
+        snippet.hidden = YES;
+        draft.snippets[@(which)] = snippet;
+    }
+    [snippet loadHTMLString:[[NSString alloc] initWithBytes:html length:len encoding:NSUTF8StringEncoding] ?: @"" baseURL:nil];
+}
+
+// No height hides it.
+void poscar_compose_place_snippet(uint32_t number, uint32_t which, float x, float y, float w, float h) {
+    PoscarDraft *draft = drafts[@(number)];
+    PoscarSnippet *snippet = draft.snippets[@(which)];
+    NSView *root = draft.window.contentView;
+    if (!snippet || !root) return;
+    snippet.hidden = h <= 0;
+    if (h <= 0) return;
+    NSRect frame = NSMakeRect(x, root.isFlipped ? y : root.bounds.size.height - y - h, w, h);
+    if (NSEqualRects(snippet.frame, frame)) return;
+    BOOL wraps_anew = snippet.frame.size.width != frame.size.width;
+    snippet.frame = frame;
+    if (wraps_anew) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 20), dispatch_get_main_queue(), ^{ [draft measure:snippet]; });
+}
+
 void poscar_compose_focus(uint32_t number, int32_t in_text) {
     PoscarDraft *draft = drafts[@(number)];
     if (in_text) [draft.window makeFirstResponder:draft.text];
@@ -196,14 +256,7 @@ uint64_t poscar_compose_copy(uint32_t number, uint8_t *out, size_t cap) {
 void poscar_compose_preview(uint32_t number, const uint8_t *html, size_t len) {
     PoscarDraft *draft = drafts[@(number)];
     if (!draft) return;
-    if (!draft.preview) {
-        WKWebViewConfiguration *configuration = [WKWebViewConfiguration new];
-        configuration.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
-        configuration.defaultWebpagePreferences.allowsContentJavaScript = NO;
-        draft.preview = [[WKWebView alloc] initWithFrame:draft.scroll.frame configuration:configuration];
-        draft.preview.navigationDelegate = draft;
-        [draft.window.contentView addSubview:draft.preview];
-    }
+    if (!draft.preview) draft.preview = new_page(WKWebView.class, draft.scroll.frame, draft);
     [draft.preview loadHTMLString:[[NSString alloc] initWithBytes:html length:len encoding:NSUTF8StringEncoding] ?: @"" baseURL:nil];
 }
 

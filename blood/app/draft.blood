@@ -26,10 +26,12 @@ pub enum DraftMsg {
 
 @derive(Copy, Eq)
 pub enum DraftOrder {
-    Send, SendAnyway, Later, SendAt { option: u64 }, Attach, TakeFiles, RemoveFile { index: u64 }, Copies, Preview, Close, Discard, RemoveSignature, RemoveQuote, NextAccount, FocusSubject
+    Send, SendAnyway, Later, SendAt { option: u64 }, Attach, TakeFiles, RemoveFile { index: u64 }, Copies, Preview, Close, Discard, RemoveSignature, RemoveQuote, ToggleQuote, NextAccount, FocusSubject
     /// A time of the user's own, asked for and then given.
     ChooseTime
     SendWhen { time: i64 }
+    /// Something in the window changed its size.
+    Redraw
     /// Hide the error.
     Dismiss
     /// The question was answered with "Keep Editing".
@@ -61,6 +63,10 @@ pub struct Draft {
     pub shows_copies: bool = false
     pub shows_preview: bool = false
     pub shows_later: bool = false
+    pub shows_quote: bool = false
+    /// The signature and the quoted message are shown rendered: what is loaded, and how tall it is.
+    pub snippets: Vec<str> = ["", ""]
+    pub snippet_heights: Vec<f32> = [24.0, 24.0]
     /// Whether its window has the native editor yet.
     pub is_attached: bool = false
     pub starts_in: Line = .To

@@ -1,0 +1,109 @@
+/// Draws the bars around the list and the open conversation: title above, what is going
+/// on and what can be done below.
+namespace poscar
+
+pub const TOOLBAR_HEIGHT: f32 = 52.0
+pub const FOOTER_HEIGHT: f32 = 48.0
+priv const HEADER_HEIGHT: f32 = 50.0
+/// How long the light takes from left to right while mail is checked.
+priv const SWEEP_MS: i64 = 1_100
+
+pub fn draw_toolbar(s: State, p: Palette, mut v: ui.View<Msg>) {
+    v.col("toolbar", ui.Box { h: .Fixed(TOOLBAR_HEIGHT), style: v.style(ui.Style { bg: .Some(p.bar) }) }) { mut v =>
+        v.row("tools", ui.Box { h: .Fill, gap: 10.0, align: .Center, pad: ui.Insets { left: if s.hides_sidebar { WINDOW_BUTTONS } else { LIST_MARGIN }, right: 12.0 } }) { mut v =>
+            if s.hides_sidebar { draw_tool("sidebar", "sidebar.left", "", s.keymap.caps(.ToggleSidebar), false, .Do { command: .ToggleSidebar }, p, mut v) }
+            one_line(mut v, "title", s.title(), .Fill, text_style(p.ink, 14.0, ui.FACE_SEMIBOLD))
+        }
+        if !s.checking.is_empty() { draw_sweep(s, p, mut v) }
+        draw_line("line", p, mut v)
+    }
+}
+
+/// A light that runs along the toolbar.
+priv fn draw_sweep(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let width = s.content_width()
+    let size = width * 0.35
+    let from = -size + (width + size) * (((s.now - s.checking_since) % SWEEP_MS).to_f32() / SWEEP_MS.to_f32())
+    let left = std.num.max(from, 0.0)
+    v.row("sweep", ui.Box { h: .Fixed(2.0), pad: ui.Insets { left } }) { mut v =>
+        v.rect("light", ui.Box { w: .Fixed(std.num.max(std.num.min(from + size, width) - left, 0.0)), h: .Fixed(2.0), style: v.style(ui.Style { corners: .Capsule, bg: .Some(p.accent) }) })
+    }
+}
+
+pub fn draw_header(s: State, p: Palette, mut v: ui.View<Msg>) {
+    v.row("header", ui.Box { h: .Fixed(HEADER_HEIGHT), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(p.bar) }) }) { mut v =>
+        draw_tool("back", "chevron.left", if s.query.is_empty() { s.kind_name() } else { "Search" }, s.keymap.caps(.BackToList), true, .Do { command: .BackToList }, p, mut v)
+        v.row("space", ui.Box {}) { mut v => v.space() }
+        draw_tool("newer", "chevron.up", "Newer", s.keymap.caps(.PreviousMessage), true, .Do { command: .PreviousMessage }, p, mut v)
+        draw_tool("older", "chevron.down", "Older", s.keymap.caps(.NextMessage), true, .Do { command: .NextMessage }, p, mut v)
+    }
+    draw_line("header-line", p, mut v)
+}
+
+pub fn draw_footer(s: State, p: Palette, mut v: ui.View<Msg>) {
+    draw_line("footer-line", p, mut v)
+    v.row("footer", ui.Box { h: .Fixed(FOOTER_HEIGHT - 0.5), gap: 8.0, align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: v.style(ui.Style { bg: .Some(p.bar) }) }) { mut v =>
+        draw_status(s, p, mut v)
+        if s.files is .Some(files) {
+            if files.selected < files.list.len() {
+                draw_tool("save", "arrow.down.circle", "Download", ["O"], true, .Files { msg: .Save { row: files.selected } }, p, mut v)
+                draw_tool("open", "arrow.up.forward.square", "Open", ["↩"], true, .Files { msg: .Open { row: files.selected } }, p, mut v)
+            }
+        } else if s.is_open {
+            draw_tool("main", "arrowshape.turn.up.left", "Reply", s.keymap.caps(.Reply), true, .Do { command: .Reply }, p, mut v)
+        } else if s.threads.is_empty() || s.shows_queue {
+            draw_tool("main", "square.and.pencil", "Compose", s.keymap.caps(.Compose), true, .Do { command: .Compose }, p, mut v)
+        } else {
+            draw_tool("main", "envelope.open", "Open", s.keymap.caps(.OpenThread), true, .Do { command: .OpenThread }, p, mut v)
+        }
+        v.rect("divider", ui.Box { w: .Fixed(1.0), h: .Fixed(18.0), style: v.style(ui.Style { bg: .Some(p.line) }) })
+        draw_tool("actions", "", "Actions", s.keymap.caps(.ShowActions), true, .Do { command: .ShowActions }, p, mut v)
+    }
+}
+
+priv fn draw_status(s: State, p: Palette, mut v: ui.View<Msg>) {
+    v.row("status", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        if !s.pressed.is_empty() {
+            let keys: Vec<str> = []
+            for chord in s.pressed { keys.append_move(chord.caps()) }
+            draw_keys_of("pressed", keys, p.ink, mut v)
+        } else if s.status.is_empty() && !s.problems.is_empty() { draw_warning(mut v) }
+        one_line(mut v, "text", if s.pressed.is_empty() { s.status_text() } else { "…" }, .Fill, text_style(p.muted, 12.5, ui.FACE_REGULAR))
+    }
+}
+
+pub fn State.status_text(s: State) -> str {
+    if !s.status.is_empty() { return s.status.clone() }
+    if !s.problems.is_empty() { return s.problems[0].1.clone() }
+    if !s.checked.is_empty() { return "${s.checked.len()} selected" }
+    if s.files is .Some(files) { return counted(files.list.len(), "attachment") }
+    if s.shows_queue { return "Scheduled messages are sent while Poscar is running" }
+    if s.is_open { "${s.selected + 1} of ${s.threads.len()}" } else { counted(s.threads.len(), "conversation") }
+}
+
+pub fn counted(count: u64, what: str) -> str { if count == 1 { "1 $what" } else { "$count ${what}s" } }
+
+/// What the window shows, for its toolbar.
+pub fn State.title(s: State) -> str {
+    if s.files is .Some(_) { return "Attachments" }
+    if s.shows_queue { return "Scheduled" }
+    if !s.query.is_empty() { return "Search: ${s.query}" }
+    if s.mailbox.account is .Some(account) && s.index.accounts.len() > 1 { "${s.kind_name()} · ${s.account_title(account.to_u64())}" } else { s.kind_name() }
+}
+
+pub fn State.kind_name(s: State) -> str {
+    if s.mailbox.kind is .Label { folder } { return s.index.folders[folder.to_u64()].name.clone() }
+    for (kind, name, _, _) in MAILBOXES { if kind == s.mailbox.kind { return name.clone() } }
+    "Mail"
+}
+
+/// The owner's name, or the address when more accounts have that name.
+pub fn State.account_title(s: State, account: u64) -> str {
+    let name = s.index.accounts[account].name
+    let namesakes: u64 = 0
+    for a in s.index.accounts { if a.name == name { namesakes += 1 } }
+    if name.is_empty() || namesakes > 1 { s.index.accounts[account].email.clone() } else { name.clone() }
+}
+
+/// Whether the mailbox itself is on screen, not search, files or scheduled messages.
+pub fn State.is_listing(s: State) -> bool { s.query.is_empty() && !s.shows_queue && s.files is .None }

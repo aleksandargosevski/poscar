@@ -36,12 +36,12 @@ pub const COMMANDS: [CommandInfo; 68] = [
     CommandInfo { command: .BackToList, id: "backToList", title: "Back to list", group: .Navigation, icon: "chevron.left", keys: "u" }
     CommandInfo { command: .NextMessage, id: "nextMessage", title: "Next message", group: .Navigation, icon: "chevron.down", keys: "n" }
     CommandInfo { command: .PreviousMessage, id: "previousMessage", title: "Previous message", group: .Navigation, icon: "chevron.up", keys: "p" }
-    CommandInfo { command: .FirstThread, id: "firstThread", title: "First conversation", group: .Navigation, icon: "arrow.up.to.line", keys: "" }
-    CommandInfo { command: .LastThread, id: "lastThread", title: "Last conversation", group: .Navigation, icon: "arrow.down.to.line", keys: "" }
+    CommandInfo { command: .FirstThread, id: "firstThread", title: "First conversation or top", group: .Navigation, icon: "arrow.up.to.line", keys: "home" }
+    CommandInfo { command: .LastThread, id: "lastThread", title: "Last conversation or end", group: .Navigation, icon: "arrow.down.to.line", keys: "end" }
     CommandInfo { command: .ReadNext, id: "readNextThread", title: "Read next conversation", group: .Navigation, icon: "arrow.down", keys: "J" }
     CommandInfo { command: .ReadPrevious, id: "readPreviousThread", title: "Read previous conversation", group: .Navigation, icon: "arrow.up", keys: "K" }
-    CommandInfo { command: .ScrollDown, id: "scrollDown", title: "Scroll down", group: .Navigation, icon: "arrow.down", keys: "space" }
-    CommandInfo { command: .ScrollUp, id: "scrollUp", title: "Scroll up", group: .Navigation, icon: "arrow.up", keys: "shift+space" }
+    CommandInfo { command: .ScrollDown, id: "scrollDown", title: "Scroll down", group: .Navigation, icon: "arrow.down", keys: "space\npagedown" }
+    CommandInfo { command: .ScrollUp, id: "scrollUp", title: "Scroll up", group: .Navigation, icon: "arrow.up", keys: "shift+space\npageup" }
     CommandInfo { command: .Archive, id: "archive", title: "Archive", group: .Actions, icon: "archivebox", keys: "e" }
     CommandInfo { command: .Trash, id: "trash", title: "Delete", group: .Actions, icon: "trash", keys: "#" }
     CommandInfo { command: .Spam, id: "spam", title: "Report spam", group: .Actions, icon: "xmark.octagon", keys: "!" }

@@ -295,6 +295,32 @@ static void route_keys(void) {
     }];
 }
 
+enum { TITLE_BAR_HEIGHT = 52 };
+static float title_button[2];
+
+// Where the UI has its button in the title bar.
+void poscar_title_button(float from, float to) { title_button[0] = from, title_button[1] = to; }
+
+// macOS keeps clicks in the title bar for moving the window, so those on the button are handed over.
+static void route_title_clicks(void) {
+    [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^NSEvent *(NSEvent *event) {
+        NSView *root = poscar_main_window().contentView;
+        if (!root || event.window != root.window || event.window.attachedSheet) return event;
+        NSPoint at = [root convertPoint:event.locationInWindow fromView:nil];
+        CGFloat top = root.isFlipped ? at.y : root.bounds.size.height - at.y;
+        BOOL is_button = at.x >= title_button[0] && at.x < title_button[1];
+        // The outermost points resize the window.
+        if (!is_button || top < 6 || top > TITLE_BAR_HEIGHT) return event;
+        for (NSView *view in root.subviews) {
+            if (![NSStringFromClass(view.class) isEqualToString:@"UiMetalView"]) continue;
+            if (!event.window.isKeyWindow) [event.window makeKeyAndOrderFront:nil];
+            [view mouseDown:event];
+            return nil;
+        }
+        return event;
+    }];
+}
+
 // Returns the descriptor that becomes readable when `poscar_web_event` has something.
 int32_t poscar_web_start(int32_t logs_timing) {
     if (reader) return event_pipe[0];
@@ -304,6 +330,7 @@ int32_t poscar_web_start(int32_t logs_timing) {
     reader.events = [NSMutableArray new];
     reader.logsTiming = logs_timing != 0;
     route_keys();
+    route_title_clicks();
     return event_pipe[0];
 }
 

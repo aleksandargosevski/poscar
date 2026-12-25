@@ -3,7 +3,8 @@
 namespace poscar
 
 pub const ROW_HEIGHT: f32 = 54.0
-pub const LIST_TOP: f32 = 96.0
+/// Above the list: the toolbar and the search field.
+pub const LIST_TOP: f32 = 112.0
 priv const DAY_MS: i64 = 86_400_000
 
 /// The windows: the mail, and one per message being written.
@@ -35,6 +36,10 @@ pub enum Msg {
     Pick { row: u64 }
     Show { mailbox: poscar.store.Mailbox }
     ShowAccount { account: Option<u32> }
+    /// In All Accounts or not.
+    ToggleUnified { account: u32 }
+    ToggleLabels
+    ResizeSidebar { width: f32, is_done: bool }
     Typed { text: str }
     /// Starts `from:`, `to:` or `in:` in the search field.
     Filter { filter: str }
@@ -131,8 +136,15 @@ pub struct State {
     pub search_number: u64 = 0
     pub suggestions: Vec<Suggestion> = []
     pub suggestion: u64 = 0
-    /// Unread conversations: all accounts first, then one per account.
-    pub unread: Vec<u64> = []
+    /// All accounts first, then one per account.
+    pub counts: Vec<poscar.store.InboxCount> = []
+    /// Threads of accounts that are still checking for mail the user asked for, since when, and
+    /// what they have found.
+    pub checking: Vec<u32> = []
+    pub checking_since: i64 = 0
+    pub checked_news: u64 = 0
+    pub shows_labels: bool = false
+    pub mascot: ui.ImageId = ui.ImageId.none()
     pub now: i64 = 0
     pub zone_ms: i64 = 0
     pub is_dark: bool = false
@@ -221,7 +233,7 @@ pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Scroll(dy) => if s.files is .Some(files) { s.scroll_files(files.offset + dy) } else { s.scroll_to(s.offset + dy) }
         .Resized { width, height } => {
             s.window_width = width
-            s.list_height = std.num.max(height - LIST_TOP, ROW_HEIGHT)
+            s.list_height = std.num.max(height - LIST_TOP - FOOTER_HEIGHT, ROW_HEIGHT)
             s.scroll_to(s.offset)
             if s.files is .Some(files) { s.scroll_files(files.offset) }
         }
@@ -231,6 +243,15 @@ pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Show(mailbox) => s.show(mailbox)
         .ShowAccount(account) => s.show_account(account)
+        .ToggleUnified { account } => if s.account_position(s.index.accounts[account.to_u64()].id) is .Some(at) {
+            s.stored[at].hiddenFromUnified = if s.stored[at].is_unified() { .Some(true) } else { .None }
+            s.settings_orders.push(.Save { restart: "" })
+        }
+        .ToggleLabels => s.shows_labels = !s.shows_labels
+        .ResizeSidebar { width, is_done } => {
+            s.preferences.sidebar_width = width
+            if is_done { s.settings_orders.push(.SavePreferences) }
+        }
         .Typed(text) => s.type_search(move text)
         .Filter { filter } => {
             s.insert_filter(filter)
@@ -406,8 +427,7 @@ pub fn State.relist(mut s: State) {
         if poscar.store.SearchQuery.parse(s.query).is_empty() && !s.asks_servers { s.index.list(scope) } else { s.index.list_of(s.found, scope) }
     } else { [] }
     s.rows = rows_of(s)
-    s.unread = [s.index.unread_count(.None)]
-    for account in 0..s.index.accounts.len() { s.unread.push(s.index.unread_count(.Some(account.to_u32()))) }
+    s.counts = s.index.inbox_counts()
     s.selected = 0
     if kept is .Some(id) {
         for i in 0..s.threads.len() {
@@ -458,12 +478,12 @@ priv fn State.perform(mut s: State, command: Command, mut cmds: ui.Cmds<Msg>) {
         .PreviousMessage => s.focus_message(-1)
         .ReadNext => s.move_by(1)
         .ReadPrevious => s.move_by(-1)
-        .FirstThread => s.select(0)
-        .LastThread => if !s.threads.is_empty() { s.select(s.threads.len() - 1) }
+        .FirstThread => if s.is_open { s.pending.scroll_pages = -WHOLE_PAGE } else { s.select(0) }
+        .LastThread => if s.is_open { s.pending.scroll_pages = WHOLE_PAGE } else if !s.threads.is_empty() { s.select(s.threads.len() - 1) }
         .OpenThread => s.open()
         .BackToList => s.close()
-        .ScrollDown => if s.is_open { s.pending.scroll_pages = 1.0 }
-        .ScrollUp => if s.is_open { s.pending.scroll_pages = -1.0 }
+        .ScrollDown => s.scroll_page(1)
+        .ScrollUp => s.scroll_page(-1)
         .Archive => s.ask(.Archive)
         .Trash => s.ask(.Trash)
         .Spam => s.ask(if s.mailbox.kind == .Spam { .NotSpam } else { .Spam })
@@ -525,6 +545,21 @@ priv fn State.perform(mut s: State, command: Command, mut cmds: ui.Cmds<Msg>) {
         .CloseWindow => s.is_hidden = true
         .Escape => s.escape(mut cmds)
         .Send | .SendLater | .AttachFile | .ToggleCcBcc | .TogglePreview | .DiscardDraft | .CloseComposer => {}
+    }
+}
+
+/// More screens than any conversation has.
+priv const WHOLE_PAGE: f32 = 10_000.0
+
+/// A screen down or up: the open conversation, or the selection among files or conversations.
+priv fn State.scroll_page(mut s: State, step: i64) {
+    if s.is_open {
+        s.pending.scroll_pages = step.to_f32()
+    } else if s.files is .Some(_) {
+        s.move_among_files(step * std.num.max((s.files_height() / (CARD_HEIGHT + FILE_GAP)).to_i64(), 1) * s.file_columns().to_i64())
+    } else if !s.shows_queue && !s.threads.is_empty() {
+        let rows = std.num.max((s.list_height / ROW_HEIGHT).to_i64() - 1, 1)
+        s.select(std.num.clamp(s.selected.to_i64() + step * rows, 0, s.threads.len().to_i64() - 1).to_u64())
     }
 }
 
@@ -682,7 +717,7 @@ pub fn State.missing(s: State, position: u64) -> Vec<u32> {
 
 /// Changes with whatever is drawn over the reading pane.
 pub fn State.cover(s: State) -> u64 {
-    if s.menu is .Some(menu) { return if menu.mode == .Shortcuts { 100 } else { 1 + std.num.min(menu.shown.len(), MENU_ROWS) } }
+    if s.menu is .Some(menu) { return if menu.mode == .Shortcuts { 100 } else { 1 + std.num.min(menu.shown.len(), MENU_ROWS) + menu.top * 32 + if menu.query.is_empty() { 0x10000 } else { 0 } } }
     if s.is_open && !s.toast.is_empty() { 1000 + s.toast_number } else { 0 }
 }
 

@@ -2,59 +2,90 @@
 namespace poscar
 
 priv const MENU_WIDTH: f32 = 560.0
-priv const MENU_ROW_HEIGHT: f32 = 34.0
+priv const POPOVER_WIDTH: f32 = 400.0
+priv const MENU_ROW_HEIGHT: f32 = 32.0
 pub const PANEL_RADIUS: f32 = 12.0
 
 pub fn menu_field_id() -> ui.Id { menu_panel_id().child("search").child("field") }
 pub fn menu_panel_id() -> ui.Id { ui.key("root").child("menu").child("middle").child("panel") }
 
+/// All commands stand in the middle; what is chosen for a conversation grows out of the Actions button.
 pub fn draw_menu(s: State, p: Palette, mut v: ui.View<Msg>) {
     let .Some(menu) = s.menu else { return }
     v.stack("menu", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true }) }) { mut v =>
         v.rect("behind", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
         v.on_click(.CloseMenu)
         v.decorative()
-        v.row("middle", ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets { top: 90.0 } }) { mut v =>
-            let is_wide = menu.mode == .Shortcuts
+        let is_wide = menu.mode == .Shortcuts
+        let is_popover = !is_wide && menu.mode != .Commands
+        let place = if is_popover { ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets { right: 14.0, bottom: FOOTER_HEIGHT + 6.0 } } } else { ui.Box { w: .Fill, h: .Hug, justify: .Center, pad: ui.Insets { top: 70.0 } } }
+        v.row("middle", place) { mut v =>
             let style = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.card), border_w: 1.0, border: .Some(p.line), radius: PANEL_RADIUS, shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: 0.18 })
-            v.col("panel", ui.Box { w: .Fixed(if is_wide { std.num.min(v.vp().w - 60.0, 940.0) } else { MENU_WIDTH }), h: .Hug, style }) { mut v =>
+            let width = if is_wide { std.num.min(v.vp().w - 60.0, 940.0) } else if is_popover { POPOVER_WIDTH } else { MENU_WIDTH }
+            v.col("panel", ui.Box { w: .Fixed(width), h: .Hug, style }) { mut v =>
                 v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseMenu)
-                if is_wide { draw_shortcuts(s, p, mut v) } else { draw_choices(menu, p, mut v) }
+                if is_wide { return draw_shortcuts(s, p, mut v) }
+                bind_menu_keys(mut v)
+                if is_popover {
+                    if menu.mode == .Actions { v.row("title", ui.Box { pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0 } }) { mut v => one_line(mut v, "text", s.actions_title(), .Fill, text_style(p.muted, 11.5, ui.FACE_SEMIBOLD)) } }
+                    draw_choices(menu, p, mut v)
+                    draw_line("line", p, mut v)
+                    draw_menu_field(menu, 14.0, p, mut v)
+                } else {
+                    draw_menu_field(menu, 17.0, p, mut v)
+                    draw_line("line", p, mut v)
+                    draw_choices(menu, p, mut v)
+                    draw_line("foot-line", p, mut v)
+                    v.row("foot", ui.Box { h: .Fixed(34.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                        for i in 0..MENU_HELP.len() {
+                            let (keys, what) = MENU_HELP[i]
+                            draw_keys_of("keys$i", if i == 0 { ["↑", "↓"] } else { [keys.clone()] }, p.muted, mut v)
+                            v.row_ix(i, ui.Box { w: .Hug, pad: ui.Insets { right: 8.0 } }) { mut v => v.text("what", what, v.style(text_style(p.muted, 11.5, ui.FACE_REGULAR))) }
+                        }
+                    }
+                }
             }
         }
     }
 }
 
-priv fn draw_choices(menu: Menu, p: Palette, mut v: ui.View<Msg>) {
-    bind_menu_keys(mut v)
+priv const MENU_HELP: [(str, str); 3] = [("↑", "Navigate"), ("↩", "Run"), ("esc", "Close")]
+
+priv fn draw_menu_field(menu: Menu, size: f32, p: Palette, mut v: ui.View<Msg>) {
     let title = match menu.mode {
         .Commands => "Search commands and accounts"
-        .Actions => "What to do"
-        .AddLabel => "Label as"
-        .MoveTo => "Move to"
-        _ => "Go to label"
+        .Actions => "Search for actions…"
+        .AddLabel => "Label as…"
+        .MoveTo => "Move to…"
+        _ => "Go to label…"
     }
-    v.row("search", ui.Box { h: .Fixed(46.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
-        let style = v.style(ui.Style { bg: .Some(p.card), color: .Some(p.ink), font: ui.Font.sized(15.0, ui.FACE_REGULAR) })
-        v.field("field", title, menu.query, ui.FieldSpec { h: .Fixed(32.0), style }, { move text => Msg.MenuTyped { text } })
+    v.row("search", ui.Box { h: .Fixed(if size > 15.0 { 50.0 } else { 42.0 }), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(p.card), color: .Some(if menu.query.is_empty() { p.muted } else { p.ink }), caret_ink: .Some(p.ink), font: ui.Font.sized(size, ui.FACE_REGULAR) })
+        v.field("field", title, menu.query, ui.FieldSpec { h: .Fixed(30.0), style }, { move text => Msg.MenuTyped { text } })
     }
-    v.rect("line", ui.Box { h: .Fixed(0.5), style: v.style(ui.Style { bg: .Some(p.line) }) })
+}
+
+priv fn draw_choices(menu: Menu, p: Palette, mut v: ui.View<Msg>) {
     v.col("choices", ui.Box { pad: ui.Insets.all(6.0) }) { mut v =>
         if menu.shown.is_empty() {
-            v.row("none", ui.Box { h: .Fixed(MENU_ROW_HEIGHT), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.row("none", ui.Box { h: .Fixed(MENU_ROW_HEIGHT), align: .Center, justify: .Center }) { mut v =>
                 v.text("text", if menu.all.is_empty() { "No labels here" } else { "No matches" }, v.style(text_style(p.muted, 13.0, ui.FACE_REGULAR)))
             }
         }
         for row in menu.top..std.num.min(menu.top + MENU_ROWS, menu.shown.len()) {
             let item = menu.all[menu.shown[row]]
-            let base = ui.Style { radius: 7.0, hover_bg: .Some(p.ink.with_alpha(0.04)) }
-            let style = v.style(if row == menu.chosen { base.with_bg(p.ink.with_alpha(0.08)) } else { base })
+            if row > menu.top && menu.query.is_empty() && item.section != menu.all[menu.shown[row - 1]].section {
+                v.row_at("section", row, ui.Box { h: .Fixed(10.5), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => draw_line("line", p, mut v) }
+            }
+            let is_chosen = row == menu.chosen
+            let base = ui.Style { radius: 8.0, hover_bg: .Some(p.tint(0.04)) }
+            let style = v.style(if is_chosen { ui.Style { bg: .Some(p.selection), border_w: 0.5, border: .Some(p.selection_edge), ..base } } else { base })
             v.row_ix(row, ui.Box { h: .Fixed(MENU_ROW_HEIGHT), gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style }) { mut v =>
                 v.on_click(.RunMenu { row })
-                v.system_symbol("icon", item.icon, 20.0, 13.0, 0, .Color { color: p.muted })
+                v.system_symbol("icon", item.icon, 20.0, 13.0, 0, .Color { color: if is_chosen { p.ink } else { p.muted } })
                 one_line(mut v, "title", item.title, .Fill, text_style(p.ink, 13.5, ui.FACE_REGULAR))
                 v.text("detail", item.detail, v.style(text_style(p.muted, 12.0, ui.FACE_REGULAR)))
-                v.text("hint", item.hint, v.style(text_style(p.muted, 12.0, ui.FACE_MEDIUM)))
+                draw_keys_of("keys", item.keys, if is_chosen { p.ink } else { p.muted }, mut v)
             }
         }
     }
@@ -77,19 +108,25 @@ priv const SHORTCUT_COLUMNS: [[Group; 2]; 3] = [[.Navigation, .Compose], [.Actio
 
 priv fn draw_shortcuts(s: State, p: Palette, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Char { ch: '?' }, ui.Mods { shift: true }, .CloseMenu)
-    v.row("columns", ui.Box { gap: 36.0, pad: ui.Insets.all(24.0) }) { mut v =>
+    v.row("heading", ui.Box { gap: 10.0, align: .Center, pad: ui.Insets { left: 24.0, top: 18.0, right: 24.0 } }) { mut v =>
+        one_line(mut v, "title", "Keyboard Shortcuts", .Fill, text_style(p.ink, 15.0, ui.FACE_SEMIBOLD))
+        for (preset, _, name) in PRESETS { if preset == s.keymap.preset { v.text("preset", "$name preset", v.style(text_style(p.muted, 12.5, ui.FACE_REGULAR))) } }
+        draw_keys_of("keys", ["esc"], p.muted, mut v)
+    }
+    v.row("columns", ui.Box { gap: 28.0, pad: ui.Insets { left: 24.0, top: 8.0, right: 24.0, bottom: 20.0 } }) { mut v =>
         for i in 0..SHORTCUT_COLUMNS.len() {
-            v.col_ix(i, ui.Box { gap: 3.0 }) { mut v =>
+            v.col_ix(i, ui.Box { gap: 2.0 }) { mut v =>
                 for group in SHORTCUT_COLUMNS[i] {
                     v.row(group_name(group), ui.Box { h: .Fixed(26.0), align: .Center }) { mut v => v.text("name", group_name(group), v.style(text_style(p.ink, 13.0, ui.FACE_SEMIBOLD))) }
                     for j in 0..COMMANDS.len() {
                         let info = COMMANDS[j]
-                        let hint = s.keymap.hint(info.command)
-                        if info.group != group || hint.is_empty() { continue }
+                        if info.group != group { continue }
+                        let keys = s.keymap.caps(info.command)
+                        if keys.is_empty() { continue }
                         if info.command is .GoAccount { number } && number.to_u64() > s.index.accounts.len() { continue }
-                        v.row_ix(j, ui.Box { h: .Fixed(18.0), gap: 8.0 }) { mut v =>
+                        v.row_ix(j, ui.Box { h: .Fixed(19.0), gap: 8.0 }) { mut v =>
                             one_line(mut v, "title", info.title, .Fill, text_style(p.muted, 12.5, ui.FACE_REGULAR))
-                            v.text("hint", hint, v.style(text_style(p.ink, 12.5, ui.FACE_MEDIUM)))
+                            draw_keys_of("keys", keys, p.muted, mut v)
                         }
                     }
                 }

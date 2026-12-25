@@ -1,13 +1,18 @@
 /// Draws the attachment library.
 namespace poscar
 
-pub fn files_field_id() -> ui.Id { ui.key("root").child("window").child("main").child("files-top").child("search") }
+pub fn files_field_id() -> ui.Id { ui.key("root").child("window").child("main").child("files-top").child("search").child("field") }
 
 pub fn draw_files(s: State, p: Palette, mut v: ui.View<Msg>) {
     let .Some(files) = s.files else { return }
-    v.col("files-top", ui.Box { h: .Fixed(FILES_TOP), gap: 12.0, pad: ui.Insets { left: FILE_MARGIN, top: 44.0, right: FILE_MARGIN } }) { mut v =>
-        let style = v.style(ui.Style { bg: .Some(p.card), radius: 10.0, border_w: 0.5, border: .Some(p.line), color: .Some(p.ink), font: ui.Font.sized(13.5, ui.FACE_REGULAR) })
-        v.field("search", "Search attachments by name, sender or subject  ${s.keymap.hint(.Search)}", files.filter.text, ui.FieldSpec { h: .Fixed(36.0), style }, { move text => files_msg(.Typed { text }) })
+    v.col("files-top", ui.Box { h: .Fixed(FILES_TOP - TOOLBAR_HEIGHT), gap: 12.0, pad: ui.Insets { left: FILE_MARGIN, top: 16.0, right: FILE_MARGIN } }) { mut v =>
+        let card = v.style(ui.Style { bg: .Some(p.card), radius: 10.0, border_w: 0.5, border: .Some(p.edge) })
+        v.row("search", ui.Box { h: .Fixed(36.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style: card }) { mut v =>
+            v.system_symbol("icon", "magnifyingglass", 16.0, 13.0, 0, .Color { color: p.muted })
+            let style = v.style(ui.Style { bg: .Some(p.card), color: .Some(if files.filter.text.is_empty() { p.muted } else { p.ink }), caret_ink: .Some(p.ink), font: ui.Font.sized(13.5, ui.FACE_REGULAR) })
+            v.field("field", "Search attachments by name, sender or subject", files.filter.text, ui.FieldSpec { h: .Fixed(28.0), style }, { move text => files_msg(.Typed { text }) })
+            draw_keys_of("keys", s.keymap.caps(.Search), p.muted, mut v)
+        }
         v.row("kinds", ui.Box { h: .Fixed(28.0), gap: 8.0 }) { mut v =>
             let all: u64 = 0
             for count in files.counts { all += count }
@@ -20,7 +25,7 @@ pub fn draw_files(s: State, p: Palette, mut v: ui.View<Msg>) {
             if s.index.accounts.len() > 1 {
                 let name = "All accounts"
                 for a in s.index.accounts { if a.id == files.filter.account { name = a.email.clone() } }
-                draw_button("account", "$name  ⇅", "", files_msg(.NextAccount), p, mut v)
+                draw_button("account", "$name  ⇅", [], files_msg(.NextAccount), p, mut v)
             }
         }
     }
@@ -53,7 +58,7 @@ priv fn all_is_shown(files: Files) -> bool { files.filter.text.is_empty() && fil
 
 priv fn draw_kind(key: str, kind: str, title: str, icon: str, count: u64, files: Files, p: Palette, mut v: ui.View<Msg>) {
     let is_chosen = files.filter.kind == kind
-    let style = v.style(ui.Style { corners: .Capsule, border_w: 0.5, border: .Some(p.line), bg: .Some(if is_chosen { p.ink.with_alpha(0.1) } else { p.card }) })
+    let style = v.style(ui.Style { corners: .Capsule, border_w: 0.5, border: .Some(p.line), bg: .Some(if is_chosen { p.tint(0.1) } else { p.card }) })
     v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(11.0, 0.0), style }) { mut v =>
         v.on_click(files_msg(.Kind { kind: kind.clone() }))
         v.system_symbol("icon", icon, 14.0, 12.0, 0, .Color { color: p.ink })
@@ -66,7 +71,7 @@ priv fn draw_card(s: State, files: Files, i: u64, p: Palette, mut v: ui.View<Msg
     let file = files.list[i]
     let is_selected = i == files.selected
     let width = s.card_width()
-    let style = v.style(ui.Style { radius: 12.0, bg: .Some(if is_selected { p.ink.with_alpha(0.08) } else { p.card }), border_w: if is_selected { 2.0 } else { 0.5 }, border: .Some(if is_selected { p.unread } else { p.line }), clip_children: true })
+    let style = v.style(ui.Style { radius: 12.0, bg: .Some(if is_selected { p.selection } else { p.card }), border_w: if is_selected { 1.5 } else { 0.5 }, border: .Some(if is_selected { p.selection_edge } else { p.line }), clip_children: true })
     v.col_ix(i, ui.Box { w: .Fixed(width), h: .Fixed(CARD_HEIGHT), style }) { mut v =>
         // A click selects, another one opens.
         v.on_click(files_msg(if is_selected { .Open { row: i } } else { .Select { row: i } }))

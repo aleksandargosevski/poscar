@@ -9,7 +9,7 @@ pub const PRESETS: [(Preset, str, str); 3] = [(.Gmail, "gmail", "Gmail"), (.Supe
 
 /// Where these presets differ from Gmail's keys.
 priv const SUPERHUMAN: [(str, str); 5] = [("reply", "r\nenter"), ("openThread", "o"), ("replyAll", "a\nshift+enter"), ("toggleStar", "s\ncmd+shift+l"), ("goScheduled", "g h")]
-priv const VIM: [(str, str); 8] = [("openThread", "o\nenter\nl"), ("backToList", "u\nh"), ("firstThread", "g g"), ("lastThread", "G"), ("trash", "#\nd d"), ("scrollDown", "space\nctrl+d"), ("scrollUp", "shift+space\nctrl+u"), ("label", "L")]
+priv const VIM: [(str, str); 8] = [("openThread", "o\nenter\nl"), ("backToList", "u\nh"), ("firstThread", "g g\nhome"), ("lastThread", "G\nend"), ("trash", "#\nd d"), ("scrollDown", "space\nctrl+d\npagedown"), ("scrollUp", "shift+space\nctrl+u\npageup"), ("label", "L")]
 
 priv const NAMED_KEYS: [(str, ui.KeyIn, str); 14] = [
     ("enter", .Enter, "↩"), ("esc", .Escape, "esc"), ("tab", .Tab, "⇥"), ("space", .Space, "space"), ("backspace", .Backspace, "⌫"), ("delete", .Delete, "⌦"), ("up", .Up, "↑")
@@ -113,6 +113,14 @@ pub fn Keymap.hint(k: Keymap, command: Command) -> str {
     if keys.is_empty() { "" } else { keys_hint(keys[0]) }
 }
 
+/// The same, with every key by itself.
+pub fn Keymap.caps(k: Keymap, command: Command) -> Vec<str> {
+    let keys = k.keys_of(command_info(command))
+    let out: Vec<str> = []
+    if !keys.is_empty() { for c in parse_keys(keys[0]) ?? [] { out.append_move(c.caps()) } }
+    out
+}
+
 /// Commands used in the same place that have a key of this one too.
 pub fn Keymap.conflicts(k: Keymap, info: CommandInfo) -> Vec<str> {
     let mine = k.keys_of(info)
@@ -185,6 +193,15 @@ pub fn Chord.hint(c: Chord) -> str {
     let held = "${if c.ctrl { "⌃" } else { "" }}${if c.opt { "⌥" } else { "" }}${if c.shift { "⇧" } else { "" }}${if c.cmd { "⌘" } else { "" }}"
     if named_key(c.key) is .Some(entry) { return "$held${entry.1}" }
     "$held${if held.is_empty() { c.key.clone() } else { std.text.upper(c.key) }}"
+}
+
+/// Its keys as they are on the keyboard, so `J` is ⇧ and J.
+pub fn Chord.caps(c: Chord) -> Vec<str> {
+    let out: Vec<str> = []
+    let is_upper = c.key != std.text.lower(c.key)
+    for (is_held, symbol) in [(c.ctrl, "⌃"), (c.opt, "⌥"), (c.shift || is_upper, "⇧"), (c.cmd, "⌘")] { if is_held { out.push(symbol.clone()) } }
+    out.push(if named_key(c.key) is .Some(entry) { entry.1.clone() } else { std.text.upper(c.key) })
+    out
 }
 
 /// Whether it can be meant while text is typed.

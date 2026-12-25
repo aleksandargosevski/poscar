@@ -114,6 +114,7 @@ priv fn run_window(mut state: State, db: poscar.store.Database, directory: str, 
             runner.wake_now()
         }
         load_previews(mut state, db, mut runner)?
+        if state.mascot.is_none() && state.preferences.shows_mascot && !is_warming { load_mascot(mut state, mut runner) }
         tend_signature(mut state, mut runner)
         if !state.settings_orders.is_empty() {
             run_settings_orders(mut state, directory, roster, jobs)?
@@ -127,8 +128,8 @@ priv fn run_window(mut state: State, db: poscar.store.Database, directory: str, 
         for (number, is_in_text) in std.mem.take(mut state.editor_focus) { Editors.focus(number, if is_in_text { 1 } else { 0 }) }
         if !state.drafts.is_empty() && !state.drafts[state.drafts.len() - 1].is_attached { runner.wake_now() }
         for news in std.mem.take(mut state.news) { System.notify(news.id, news.from, news.subject, news.snippet) }
-        if state.unread[0] != last_unread {
-            last_unread = state.unread[0]
+        if state.counts[0].unread != last_unread {
+            last_unread = state.counts[0].unread
             System.unread(last_unread.to_u32())
         }
         if state.is_quitting && state.drafts.is_empty() {
@@ -154,10 +155,11 @@ priv fn take_events(mut s: State, events: std.sync.Channel<poscar.sync.Event>, l
                     s.status = move text
                     is_changed = true
                 }
-                .Checked { account } => if account.to_u64() < s.slots.len() {
+                .Checked { account, news } => if account.to_u64() < s.slots.len() {
                     let id = s.slots[account.to_u64()].clone()
-                    is_changed = is_changed || !s.problem_of(id).is_empty()
+                    is_changed = is_changed || !s.problem_of(id).is_empty() || !s.checking.is_empty()
                     s.set_problem(id, "")
+                    s.finish_check(account, news)
                 }
                 .FilesListed { messages } => {
                     if s.files is .Some(_) { s.pending.files = true }
@@ -215,7 +217,7 @@ priv fn take_events(mut s: State, events: std.sync.Channel<poscar.sync.Event>, l
                 }
                 .Problem { account, text } => if !text.is_empty() {
                     if account.to_u64() < s.slots.len() { s.set_problem(s.slots[account.to_u64()].clone(), text) }
-                    s.status = text.clone()
+                    s.finish_check(account, 0)
                     s.complain(text)
                     is_changed = true
                 }
@@ -237,15 +239,33 @@ priv fn take_events(mut s: State, events: std.sync.Channel<poscar.sync.Event>, l
     is_changed
 }
 
+/// An account has answered. The last one to do so tells what came in.
+priv fn State.finish_check(mut s: State, account: u32, news: u64) {
+    if !s.checking.contains(account) { return }
+    s.checking.retain { slot => slot != account }
+    s.checked_news += news
+    // Why an account could not be checked matters more than that the others have nothing.
+    if s.checking.is_empty() && (s.problems.is_empty() || s.checked_news > 0) { s.say(if s.checked_news == 0 { "No new mail" } else { counted(s.checked_news, "new message") }) }
+}
+
 /// Does what the last input asked for. Returns whether the window has to be drawn again.
 priv fn work(mut s: State, db: poscar.store.Database, roster: std.sync.Mutex<poscar.sync.Roster>, logs_timing: bool) -> bool needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Queues, WebViews, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { poscar.store.StorageError } {
     let todo = std.mem.replace(mut s.pending, Pending {})
     tell_time(mut s)
     let is_changed = false
+    if !s.checking.is_empty() && s.now - s.checking_since > CHECK_LIMIT_MS {
+        s.checking = []
+        s.complain("Some accounts did not answer")
+        is_changed = true
+    }
     if todo.queue_changed { s.queued = poscar.store.queued_messages(db)? }
     if todo.check_mail {
-        order_check(s)
-        s.say("Checking for mail")
+        if s.checking.is_empty() {
+            order_check(s)
+            for a in s.index.accounts { s.checking.push(a.slot) }
+            s.checking_since = s.now
+            s.checked_news = 0
+        }
         is_changed = true
     }
     for order in todo.orders {
@@ -340,6 +360,9 @@ priv fn work(mut s: State, db: poscar.store.Database, roster: std.sync.Mutex<pos
     }
     is_changed
 }
+
+/// An account that never answers must not keep the toolbar busy.
+priv const CHECK_LIMIT_MS: i64 = 60_000
 
 /// The server hears of an action this much later, which is how long `z` can take it back for free.
 priv const SEND_DELAY_MS: i64 = 5_000
@@ -510,6 +533,11 @@ priv fn open_events(mut s: State, db: poscar.store.Database) needs { poscar.net.
             let number = (std.num.parse_u64(parts[3]) ?? 0).to_u32()
             if number == SIGNATURE_EDITOR && parts[4] == "close" {
                 s.update_settings(.Close)
+            } else if parts[4].starts_with("height-") {
+                let measured = parts[4].split("-")
+                let which = std.num.parse_u64(measured[1]) ?? 0
+                if s.draft_position(number) is .Some(at) && which < 2 { s.drafts[at].snippet_heights[which] = (std.num.parse_f64(measured[2]) ?? 24.0).to_f32() }
+                s.draft_orders.push((number, .Redraw))
             } else if parts[4].starts_with("at-") {
                 s.draft_orders.push((number, .SendWhen { time: std.num.parse_i64(parts[4][3..]) ?? s.now }))
             } else if order_named(parts[4]) is .Some(order) {
@@ -525,6 +553,8 @@ priv fn open_events(mut s: State, db: poscar.store.Database) needs { poscar.net.
                 "mail" => if Mailto.parse(std.text.from_utf8_lossy(std.text.from_hex(parts[parts.len() - 1]) ?? [])) is .Some(link) { compose_to(mut s, link, db)? }
                 "settings" => s.update(.Settings { msg: .Open }, mut cmds)
                 "remove" => s.remove_account()
+                "plain-signature" => s.convert_signature()
+                "color" => s.update(.Settings { msg: .Hex { text: "#${parts[parts.len() - 1]}" } }, mut cmds)
                 "password" => s.take_password(typed_password())
                 "open" => s.update(.Reveal { message: std.num.parse_i64(parts[parts.len() - 1]) ?? 0 }, mut cmds)
                 // Connections do not survive sleep, which shows once they are used.
@@ -547,6 +577,21 @@ priv fn open_events(mut s: State, db: poscar.store.Database) needs { poscar.net.
 
 priv fn order_check(s: State) needs { poscar.net.Queues } {
     for a in s.index.accounts { poscar.net.Queues.push(poscar.sync.FIRST_ACCOUNT_QUEUE + a.slot, poscar.sync.CHECK_MAIL) }
+}
+
+priv fn load_mascot(mut s: State, mut runner: ui.app.Runner<Win, Msg>) needs { poscar.store.Thumbnails, ui.WindowHost } {
+    let (width, height) = ((MASCOT_WIDTH * 2.0).to_u32(), (MASCOT_HEIGHT * 2.0).to_u32())
+    let size = width.to_u64() * height.to_u64() * 4
+    let pixels = std.bytes.Bytes.zeroed(size)
+    if poscar.store.Thumbnails.resource("Mascot.png", width, height, mut pixels.slice_mut(0, size)) == 0 {
+        // Without the picture, as when run outside its bundle, it does without.
+        s.preferences.shows_mascot = false
+        return
+    }
+    let image = ui.ImageId.none()
+    let _ = runner.with_window(.Main) { mut w => image = w.upload_image(pixels.view_range(0, size), width.to_u64(), height.to_u64()) }
+    s.mascot = image
+    runner.invalidate_all()
 }
 
 /// Uploads previews of the files in view, a few in each turn.
@@ -664,6 +709,10 @@ priv fn place_reader(s: State, mut runner: ui.app.Runner<Win, Msg>) needs { WebV
             let r = surface.rect
             if surface.slot_id == READER_SLOT && surface.visible { WebViews.place(r.x, r.y, r.w, r.h) }
         }
+        // The window's title bar would take the clicks on what is drawn in it.
+        let none = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        let button = slot.session.scene.rect_of(sidebar_button_id(s.hides_sidebar)) ?? none
+        WebViews.title_button(button.x, button.x + button.w)
         let is_menu = s.menu is .Some(_)
         let cover: Option<ui.Rect> = if is_menu { slot.session.scene.rect_of(menu_panel_id()) } else if s.is_open && !s.toast.is_empty() { slot.session.scene.rect_of(toast_id()) } else { .None }
         let r = cover ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }

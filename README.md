@@ -181,7 +181,7 @@ opening mail is immediate. Preloading never marks mail as read or loads remote i
 ### Blood version
 
 `blood/` is a rewrite in [Blood](https://github.com/anomalyco/blood) that does
-most of what the Swift app does but does not look the same yet; `blood/PARITY.md` lists what is left.
+what the Swift app does and looks like it; `blood/PARITY.md` lists what is left before a release.
 It needs macOS 15 and works on its own copy of the mail:
 
 ```sh

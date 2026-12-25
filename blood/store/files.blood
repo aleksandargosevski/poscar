@@ -4,6 +4,8 @@ namespace poscar.store
 pub shareable extern service Thumbnails {
     fn make(data: [u8], mime_type: [u8], extension: [u8], mut out: [u8]) -> u64 = "poscar_thumbnail"
     fn pixels(jpeg: [u8], width: u32, height: u32, mut out: [u8]) -> i32 = "poscar_thumbnail_pixels"
+    /// A picture of the app itself, see-through where it is empty.
+    fn resource(name: [u8], width: u32, height: u32, mut out: [u8]) -> i32 = "poscar_resource_pixels"
 }
 
 pub struct FileRecord {

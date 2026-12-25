@@ -119,6 +119,11 @@ static OSStatus on_hot_key(EventHandlerCallRef next, EventRef event, void *conte
     post([@"mail/" stringByAppendingString:hex]);
 }
 
+- (void)chooseColor:(NSColorPanel *)panel {
+    NSColor *color = [panel.color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    if (color) post([NSString stringWithFormat:@"color/%02x%02x%02x", (int)round(color.redComponent * 255), (int)round(color.greenComponent * 255), (int)round(color.blueComponent * 255)]);
+}
+
 - (void)show:(id)sender { post(@"show"); }
 - (void)compose:(id)sender { post(@"compose"); }
 - (void)check:(id)sender { post(@"check"); }
@@ -237,6 +242,21 @@ void poscar_system_ask(const uint8_t *question, size_t question_len, const uint8
     [alert beginSheetModalForWindow:window completionHandler:^(NSModalResponse response) {
         if (response == NSAlertFirstButtonReturn) post(event);
     }];
+}
+
+// Opens the macOS colour panel; every colour chosen in it is posted. Off closes it.
+void poscar_system_colors(uint32_t rgb, int32_t is_on) {
+    if (!is_on) {
+        if (NSColorPanel.sharedColorPanelExists) [NSColorPanel.sharedColorPanel orderOut:nil];
+        return;
+    }
+    NSColorPanel *panel = NSColorPanel.sharedColorPanel;
+    panel.showsAlpha = NO;
+    panel.target = nil;
+    panel.color = [NSColor colorWithSRGBRed:(rgb >> 16 & 255) / 255.0 green:(rgb >> 8 & 255) / 255.0 blue:(rgb & 255) / 255.0 alpha:1];
+    panel.target = shared;
+    panel.action = @selector(chooseColor:);
+    [panel orderFront:nil];
 }
 
 // A native field, so the password is typed under macOS's secure input and never drawn by the app.

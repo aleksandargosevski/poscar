@@ -43,7 +43,7 @@ priv fn draw_pages(s: State, settings: Settings, p: Palette, mut v: ui.View<Msg>
             v.on_click(msg(.Go { page: .Add }))
             v.system_symbol("icon", "plus", 10.0, 11.0, 0, .Color { color: p.muted })
             one_line(mut v, "name", "Add account", .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
-            draw_hint("⌘N", p, mut v)
+            draw_keys_of("keys", ["⌘", "N"], p.muted, mut v)
         }
         v.space()
         v.row("shortcuts", side_row(p, mut v, settings.page == .Shortcuts)) { mut v =>
@@ -55,7 +55,7 @@ priv fn draw_pages(s: State, settings: Settings, p: Palette, mut v: ui.View<Msg>
             v.on_click(msg(.Go { page: .General }))
             v.system_symbol("icon", "gearshape", 14.0, 12.0, 0, .Color { color: p.muted })
             one_line(mut v, "name", "General", .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
-            draw_hint("↑ ↓", p, mut v)
+            draw_keys_of("keys", ["↑", "↓"], p.muted, mut v)
         }
     }
 }
@@ -88,7 +88,7 @@ priv fn draw_switch(key: str, name: str, note: str, is_on: bool, move what: Sett
     v.row(key, setting_row()) { mut v =>
         one_line(mut v, "name", name, .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
         if !note.is_empty() { draw_hint(note, p, mut v) }
-        let track = v.style(ui.Style { corners: .Capsule, bg: .Some(if is_on { p.unread } else { p.ink.with_alpha(0.18) }) })
+        let track = v.style(ui.Style { corners: .Capsule, bg: .Some(if is_on { p.unread } else { p.tint(0.18) }) })
         v.row("switch", ui.Box { w: .Fixed(34.0), h: .Fixed(20.0), align: .Center, justify: if is_on { .End } else { .Start }, pad: ui.Insets.xy(2.0, 0.0), style: track }) { mut v =>
             v.on_click(msg(move what))
             v.describe(if is_on { ui.CHECKED } else { 0 }, name)
@@ -102,36 +102,63 @@ priv fn draw_account(s: State, settings: Settings, a: StoredAccount, p: Palette,
     draw_entry("name", "Your name", a.name, p, mut v, { move text => .Rename { text } })
     v.row("colors", setting_row()) { mut v =>
         draw_name("Color", p, mut v)
-        for i in 0..ACCOUNT_COLORS.len() {
+        for i in COLOR_ORDER {
             let is_chosen = a.customColor is .None && a.colorIndex % ACCOUNT_COLORS.len() == i
-            let style = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(ACCOUNT_COLORS[i], 1.0)), radius: 5.0, border_w: if is_chosen { 2.0 } else { 0.0 }, border: .Some(p.ink) })
-            v.row_ix(i, ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style }) { mut v => v.on_click(msg(.Color { index: i })) }
+            draw_swatch(i, ACCOUNT_COLORS[i], is_chosen, msg(.Color { index: i }), p, mut v)
         }
     }
-    draw_entry("hex", "Or #hex", settings.hex, p, mut v, { move text => .Hex { text } })
+    v.row("own-color", setting_row()) { mut v =>
+        draw_name("Another color", p, mut v)
+        draw_swatch(ACCOUNT_COLORS.len(), a.color(), a.customColor is .Some(_), msg(.ChooseColor), p, mut v)
+        let style = v.style(ui.Style { bg: .Some(p.card), radius: 7.0, border_w: 0.5, border: .Some(p.edge), color: .Some(if settings.hex.is_empty() { p.muted } else { p.ink }), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })
+        v.row("hex", ui.Box { w: .Fixed(100.0) }) { mut v => v.field("field", "#hex", settings.hex, ui.FieldSpec { h: .Fixed(26.0), style }, { move text => msg(.Hex { text }) }) }
+        draw_button("choose", "Choose…", [], msg(.ChooseColor), p, mut v)
+    }
     draw_switch("news", "Notifications for new mail", "", a.notificationsEnabled, .ToggleNews, p, mut v)
     draw_switch("unified", "Show in All Accounts", "", a.is_unified(), .ToggleUnified, p, mut v)
     v.row("signature", setting_row()) { mut v =>
         one_line(mut v, "name", "Signature", .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
-        draw_button("format", if a.is_signature_html() { "HTML  ⇅" } else { "Markdown  ⇅" }, "", msg(.ToggleHtml), p, mut v)
-        draw_button("preview", if settings.shows_preview { "Edit" } else { "Preview" }, "", msg(.TogglePreview), p, mut v)
+        let tabs: Vec<str> = []
+        for tab in SIGNATURE_TABS { tabs.push(tab.clone()) }
+        draw_choices_of("tabs", tabs, settings.tab, p, mut v, { index => msg(.Tab { index }) })
     }
     v.col("editor", ui.Box { h: .Fixed(SIGNATURE_HEIGHT), style: v.style(ui.Style { bg: .Some(p.card), radius: 7.0, border_w: 0.5, border: .Some(p.line) }), pad: ui.Insets.all(1.0) }) { mut v => v.surface("text", EDITOR_SLOT, .Fill, .Fill) }
+    v.row("signature-note", ui.Box { h: .Fixed(28.0), align: .Center }) { mut v =>
+        let is_written = settings.tab == written_in(a)
+        let note = match settings.tab {
+            2 => "As recipients see it."
+            1 => if is_written { "Sent as this HTML, and as its text for plain-text mail apps." } else { "Generated from Markdown." }
+            _ => if is_written { "Sent as HTML rendered from Markdown, and as the Markdown for plain-text mail apps." } else { "Written in HTML. Plain-text mail apps show the text above." }
+        }
+        one_line(mut v, "text", note, .Fill, text_style(p.muted, 11.5, ui.FACE_REGULAR))
+        if !is_written && settings.tab != 2 { draw_button("write", if settings.tab == 1 { "Edit as HTML" } else { "Write in Markdown…" }, [], msg(.WriteHere), p, mut v) }
+    }
     v.row("sign-in", setting_row()) { mut v =>
         one_line(mut v, "how", "${if a.uses_google() { "Google sign-in" } else { "Password" }} · ${a.imap.host} · ${a.smtp.host}:${a.smtp.port}", .Fill, text_style(p.muted, 12.0, ui.FACE_REGULAR))
     }
     v.row("connection", setting_row()) { mut v =>
-        draw_button("check", "Check connection", "", msg(.Check), p, mut v)
-        if a.is_gmail() && s.has_google { draw_button("google", "Sign in with Google", "", msg(.SignIn), p, mut v) }
-        draw_button("password", "New password", "", msg(.NewPassword), p, mut v)
+        draw_button("check", "Check connection", [], msg(.Check), p, mut v)
+        if a.is_gmail() && s.has_google { draw_button("google", "Sign in with Google", [], msg(.SignIn), p, mut v) }
+        draw_button("password", "New password", [], msg(.NewPassword), p, mut v)
     }
     draw_progress(settings, s.problem_of(a.id), p, mut v)
     v.space()
     v.row("rest", setting_row()) { mut v =>
-        draw_button("up", "Move up", "", msg(.Move { by: -1 }), p, mut v)
-        draw_button("down", "Move down", "", msg(.Move { by: 1 }), p, mut v)
+        draw_button("up", "Move up", [], msg(.Move { by: -1 }), p, mut v)
+        draw_button("down", "Move down", [], msg(.Move { by: 1 }), p, mut v)
         v.row("space", ui.Box {}) { mut v => v.space() }
-        draw_button("remove", "Remove account", "", msg(.Remove), p, mut v)
+        draw_button("remove", "Remove account", [], msg(.Remove), p, mut v)
+    }
+}
+
+/// Around the colour wheel, then grey.
+priv const COLOR_ORDER: [u64; 13] = [8, 0, 9, 5, 2, 10, 11, 1, 6, 3, 4, 7, 12]
+
+priv fn draw_swatch(i: u64, color: u32, is_chosen: bool, move msg: Msg, p: Palette, mut v: ui.View<Msg>) {
+    let ring = v.style(ui.Style { corners: .Circle, border_w: if is_chosen { 1.5 } else { 0.0 }, border: .Some(p.ink) })
+    v.row_at("swatch", i, ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: ring }) { mut v =>
+        v.on_click(move msg)
+        v.rect("disc", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.from_rgb(color, 1.0)) }) })
     }
 }
 
@@ -140,7 +167,7 @@ priv fn draw_progress(settings: Settings, problem: str, p: Palette, mut v: ui.Vi
     if !settings.busy.is_empty() {
         v.row("busy", setting_row()) { mut v =>
             v.text("text", settings.busy, v.style(text_style(p.muted, 13.0, ui.FACE_REGULAR)))
-            draw_button("cancel", "Cancel", "", msg(.Cancel), p, mut v)
+            draw_button("cancel", "Cancel", [], msg(.Cancel), p, mut v)
         }
         return
     }
@@ -164,18 +191,13 @@ priv fn draw_form(s: State, settings: Settings, p: Palette, mut v: ui.View<Msg>)
     let f = settings.form
     draw_title(if s.stored.is_empty() { "Welcome! Add your first account" } else { "Add account" }, p, mut v)
     v.row("providers", setting_row()) { mut v =>
-        for i in 0..PROVIDERS.len() {
-            let base = ui.Style { radius: 7.0, hover_bg: .Some(p.ink.with_alpha(0.06)) }
-            let style = v.style(if i == f.provider { base.with_bg(p.ink.with_alpha(0.1)) } else { base })
-            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style }) { mut v =>
-                v.on_click(msg(.Provider { index: i }))
-                v.text("name", PROVIDERS[i].0, v.style(text_style(p.ink, 13.0, ui.FACE_MEDIUM)))
-            }
-        }
+        let names: Vec<str> = []
+        for i in 0..PROVIDERS.len() { names.push(PROVIDERS[i].0.clone()) }
+        draw_choices_of("names", names, f.provider, p, mut v, { index => msg(.Provider { index }) })
     }
     if f.provider == 0 && s.has_google {
         draw_paragraph("google-note", "Choose your account in the browser and allow Poscar to read and send mail. No password is stored.", p, mut v)
-        v.row("google", setting_row()) { mut v => draw_main_button("sign-in", "Sign in with Google", msg(.SignIn), p, mut v) }
+        v.row("google", setting_row()) { mut v => draw_main_button("sign-in", "Sign in with Google", [], msg(.SignIn), p, mut v) }
         draw_paragraph("or", "Or use an App Password:", p, mut v)
     }
     draw_entry("name", "Your name", f.name, p, mut v, { move text => .Fill { field: .Name, text } })
@@ -191,21 +213,13 @@ priv fn draw_form(s: State, settings: Settings, p: Palette, mut v: ui.View<Msg>)
     draw_paragraph("help", PROVIDERS[f.provider].5, p, mut v)
     v.row("continue", setting_row()) { mut v =>
         v.key(ui.KeyIn.Enter, ui.Mods { cmd: true }, msg(.Continue))
-        draw_main_button("button", "Enter password…  ⌘↩", msg(.Continue), p, mut v)
+        draw_main_button("button", "Enter password…", ["⌘", "↩"], msg(.Continue), p, mut v)
     }
     draw_progress(settings, "", p, mut v)
 }
 
 priv fn draw_paragraph(key: str, text: str, p: Palette, mut v: ui.View<Msg>) {
     v.row(key, ui.Box { pad: ui.Insets.xy(0.0, 3.0) }) { mut v => v.text_box("text", text, .Fill, .Hug, v.style(text_style(p.muted, 12.5, ui.FACE_REGULAR))) }
-}
-
-priv fn draw_main_button(key: str, text: str, move msg: Msg, p: Palette, mut v: ui.View<Msg>) {
-    let style = v.style(ui.Style { radius: 7.0, bg: .Some(p.unread), hover_bg: .Some(p.unread.with_alpha(0.9)) })
-    v.row(key, ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style }) { mut v =>
-        v.on_click(move msg)
-        v.text("text", text, v.style(text_style(ui.Color.srgb(255, 255, 255, 1.0), 13.0, ui.FACE_SEMIBOLD)))
-    }
 }
 
 priv fn draw_general(s: State, settings: Settings, p: Palette, mut v: ui.View<Msg>) {
@@ -216,19 +230,19 @@ priv fn draw_general(s: State, settings: Settings, p: Palette, mut v: ui.View<Ms
     v.row("hot-key", setting_row()) { mut v =>
         one_line(mut v, "name", "Show or hide Pošćar from anywhere", .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
         draw_recorder("keys", HOT_KEY, keys_hint(s.preferences.hot_key), settings, p, mut v)
-        if !s.preferences.hot_key.is_empty() { draw_button("clear", "Clear", "", msg(.ClearHotKey), p, mut v) }
+        if !s.preferences.hot_key.is_empty() { draw_button("clear", "Clear", [], msg(.ClearHotKey), p, mut v) }
     }
     if !s.hot_key_error.is_empty() { draw_note("hot-key-error", "exclamationmark.triangle.fill", ui.Color.srgb(217, 119, 6, 1.0), s.hot_key_error, p, mut v) }
     v.row("notifications", setting_row()) { mut v =>
         one_line(mut v, "name", "New mail notifications", .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
         draw_hint(if s.notifications == 1 { "Allowed" } else if s.notifications == 0 { "Not allowed" } else { "Checking…" }, p, mut v)
-        draw_button("open", "Open System Settings", "", msg(.OpenNotifications), p, mut v)
+        draw_button("open", "Open System Settings", [], msg(.OpenNotifications), p, mut v)
     }
     draw_switch("images", "Always load remote images", "", s.preferences.loads_images, .ToggleImages, p, mut v)
     draw_paragraph("images-note", "Remote images can tell senders when you opened a message. When off, press ${s.keymap.hint(.LoadImages)} to load them for one conversation.", p, mut v)
     v.row("cache", setting_row()) { mut v =>
         one_line(mut v, "name", "Mail cache", .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
-        draw_button("files", "Show in Finder", "", msg(.ShowFiles), p, mut v)
+        draw_button("files", "Show in Finder", [], msg(.ShowFiles), p, mut v)
     }
     draw_paragraph("cache-note", "Headers of all mail and bodies of the last 90 days are kept locally for speed.", p, mut v)
 }
@@ -236,7 +250,7 @@ priv fn draw_general(s: State, settings: Settings, p: Palette, mut v: ui.View<Ms
 /// The keys of a command; a click records others.
 priv fn draw_recorder(key: str, id: str, hint: str, settings: Settings, p: Palette, mut v: ui.View<Msg>) {
     let is_recording = settings.recording == id
-    let style = v.style(ui.Style { radius: 6.0, border_w: 1.0, border: .Some(if is_recording { p.unread } else { p.line }), hover_bg: .Some(p.ink.with_alpha(0.05)) })
+    let style = v.style(ui.Style { radius: 6.0, border_w: 1.0, border: .Some(if is_recording { p.unread } else { p.line }), hover_bg: .Some(p.tint(0.05)) })
     let recorded = keys_hint(std.text.join(settings.recorded, " "))
     let text = if !is_recording && hint.is_empty() { "Record" } else if !is_recording { hint.clone() } else if recorded.is_empty() { "Press keys…" } else { recorded }
     v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(9.0, 0.0), style }) { mut v =>
@@ -250,14 +264,13 @@ priv const KEY_ROW: f32 = 34.0
 priv fn draw_keys(s: State, settings: Settings, p: Palette, mut v: ui.View<Msg>) {
     draw_title("Shortcuts", p, mut v)
     v.row("presets", setting_row()) { mut v =>
+        let names: Vec<str> = []
+        let chosen: u64 = 0
         for i in 0..PRESETS.len() {
-            let base = ui.Style { radius: 7.0, hover_bg: .Some(p.ink.with_alpha(0.06)) }
-            let style = v.style(if PRESETS[i].0 == s.keymap.preset { base.with_bg(p.ink.with_alpha(0.1)) } else { base })
-            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style }) { mut v =>
-                v.on_click(msg(.Preset { index: i }))
-                v.text("name", PRESETS[i].2, v.style(text_style(p.ink, 13.0, ui.FACE_MEDIUM)))
-            }
+            names.push(PRESETS[i].2.clone())
+            if PRESETS[i].0 == s.keymap.preset { chosen = i }
         }
+        draw_choices_of("names", names, chosen, p, mut v, { index => msg(.Preset { index }) })
         v.row("space", ui.Box { w: .Fixed(24.0) }) { mut v => v.space() }
         let style = v.style(ui.Style { bg: .Some(p.card), radius: 7.0, border_w: 0.5, border: .Some(p.line), color: .Some(p.ink), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
         v.field("filter", "Filter", settings.filter, ui.FieldSpec { h: .Fixed(28.0), style }, { move text => msg(.Filter { text }) })
@@ -283,9 +296,9 @@ priv fn draw_keys(s: State, settings: Settings, p: Palette, mut v: ui.View<Msg>)
         if event.kind is .Wheel { dy, precise, .. } { .Send(msg(.ScrollKeys { dy: if precise { dy } else { dy * 3.0 } })) } else { .Pass }
     }
     v.row("rest", setting_row()) { mut v =>
-        draw_button("reset", "Reset All", "", msg(.ResetAllKeys), p, mut v)
-        draw_button("open", "Open keybindings.json", "", msg(.OpenKeymap), p, mut v)
-        draw_button("reload", "Reload", "", msg(.ReloadKeymap), p, mut v)
+        draw_button("reset", "Reset All", [], msg(.ResetAllKeys), p, mut v)
+        draw_button("open", "Open keybindings.json", [], msg(.OpenKeymap), p, mut v)
+        draw_button("reload", "Reload", [], msg(.ReloadKeymap), p, mut v)
     }
     draw_paragraph("note", "Click a shortcut, then press keys. Sequences like g then i work too. ⌫ clears it, esc gives up.", p, mut v)
 }

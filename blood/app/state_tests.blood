@@ -249,3 +249,17 @@ test "a shortcut that is not finished gives way to the next key" {
     press(mut s, "g")
     assert s.selected == 1 && s.pressed.len() == 1
 }
+
+test "page keys move by a screen, in the list and in an open conversation" {
+    let s = sample(100)
+    let cmds = ui.Cmds.new<Msg>()
+    s.update(.Press { chord: Chord { key: "pagedown" } }, mut cmds)
+    assert s.selected == 4
+    s.update(.Press { chord: Chord { key: "pageup" } }, mut cmds)
+    assert s.selected == 0
+    press(mut s, "o")
+    s.update(.Press { chord: Chord { key: "pagedown" } }, mut cmds)
+    assert s.pending.scroll_pages == 1.0 && s.selected == 0
+    press(mut s, "G")
+    assert s.pending.scroll_pages > 100.0 && s.selected == 0
+}
