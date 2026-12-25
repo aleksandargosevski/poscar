@@ -35,6 +35,8 @@ public actor AccountSync {
     static let bodyPrefetchDays: Double = 90
     public static let bodyPrefetchMaxSize = 10_000_000
     static let backfillChunk = 300
+    /// A connection that ends sooner than this is not reopened at once, or a broken server would be flooded.
+    static let steadySeconds: TimeInterval = 5
 
     /// `credentials` is asked on every connect, so OAuth access tokens can be refreshed in between.
     public init(account: Account, credentials: @escaping CredentialProvider, database: MailDatabase) {
@@ -528,6 +530,7 @@ public actor AccountSync {
         var backoff: UInt64 = 10
         var isReconnect = false
         while !Task.isCancelled {
+            var connectedAt: Date?
             do {
                 let client = try await makeClient()
                 idleClient = client
@@ -539,6 +542,7 @@ public actor AccountSync {
                 }
                 _ = try await client.select("INBOX")
                 backoff = 10
+                connectedAt = Date()
                 // Mail that arrived while the connection was down never triggered IDLE.
                 if isReconnect { Task { await sync() } }
                 isReconnect = true
@@ -549,8 +553,14 @@ public actor AccountSync {
                 }
             } catch {
                 if Task.isCancelled { break }
+                let isCut = (error as? PoscarError)?.isConnectionLoss == true
+                await idleClient?.disconnect()
+                idleClient = nil
+                // Servers close connections now and then. One that lasted is replaced right away.
+                if isCut, let connectedAt, Date().timeIntervalSince(connectedAt) > Self.steadySeconds { continue }
                 try? await Task.sleep(nanoseconds: backoff * 1_000_000_000)
-                backoff = min(backoff * 2, 300)
+                // The network may be back any moment, unlike a password that is refused.
+                backoff = min(backoff * 2, isCut ? 60 : 300)
             }
         }
     }
