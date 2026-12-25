@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <WebKit/WebKit.h>
+#import "poscar_keys.h"
 
 // In poscar_web.m; wakes the app with an event.
 void poscar_post_event(NSString *event);
@@ -58,22 +59,27 @@ static void post(uint32_t draft, NSString *what) {
 
 @end
 
-// The ⌘ keys of a compose window while the caret is in its text. Returns whether the key was one.
+// Chords and what they do in a compose window, as Blood last set them.
+static NSDictionary<NSString *, NSString *> *composer_keys;
+
+// `keys` has a line for each: the chord, a space and the name of the event.
+void poscar_compose_set_keys(const uint8_t *keys, size_t len) {
+    NSMutableDictionary *all = [NSMutableDictionary new];
+    for (NSString *line in [[[NSString alloc] initWithBytes:keys length:len encoding:NSUTF8StringEncoding] componentsSeparatedByString:@"\n"]) {
+        NSArray<NSString *> *parts = [line componentsSeparatedByString:@" "];
+        if (parts.count == 2) all[parts[0]] = parts[1];
+    }
+    composer_keys = all;
+}
+
+// The shortcuts of a compose window while the caret is in its text. Returns whether this was one.
 BOOL poscar_compose_key(NSEvent *event) {
     NSResponder *first = event.window.firstResponder;
-    if (![first isKindOfClass:PoscarTextView.class]) return NO;
-    NSEventModifierFlags held = event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagControl);
-    BOOL shifted = held == (NSEventModifierFlagCommand | NSEventModifierFlagShift);
-    if (held != NSEventModifierFlagCommand && !shifted) return NO;
-    // Letters by position, so they work on every keyboard layout.
-    NSString *what = nil;
-    if (event.keyCode == 36) what = shifted ? @"later" : @"send";
-    else if (shifted && event.keyCode == 51) what = @"discard";
-    else if (shifted && event.keyCode == 0) what = @"attach";
-    else if (shifted && event.keyCode == 8) what = @"copies";
-    else if (shifted && event.keyCode == 35) what = @"preview";
-    else if (!shifted && event.keyCode == 13) what = @"close";
-    if (!what) return NO;
+    if (![first isKindOfClass:PoscarTextView.class] || ((PoscarTextView *)first).hasMarkedText) return NO;
+    NSString *chord = poscar_chord(event), *what = chord ? composer_keys[chord] : nil;
+    // Keys that type something stay with the text.
+    BOOL types = !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) && ![chord isEqualToString:@"esc"];
+    if (!what || types) return NO;
     post(((PoscarTextView *)first).draft, what);
     return YES;
 }
@@ -126,6 +132,11 @@ int32_t poscar_compose_attach(uint32_t number, const uint8_t *title, size_t titl
     draft.scroll.documentView = text;
     [window.contentView addSubview:draft.scroll];
     drafts[@(number)] = draft;
+    // Number 0 is the signature editor in the settings.
+    if (number != 0) {
+        [window setFrameUsingName:@"PoscarComposer"];
+        [window setFrameAutosaveName:@"PoscarComposer"];
+    }
     return 1;
 }
 
@@ -233,6 +244,26 @@ void poscar_compose_ask(uint32_t number, const uint8_t *question, size_t questio
     [alert beginSheetModalForWindow:draft.window completionHandler:^(NSModalResponse response) {
         post(number, response == NSAlertFirstButtonReturn ? event : @"keep");
     }];
+}
+
+// Asks when to send, and posts the time in milliseconds since 1970.
+void poscar_compose_ask_time(uint32_t number) {
+    PoscarDraft *draft = drafts[@(number)];
+    if (!draft.window || draft.window.attachedSheet) return;
+    NSDatePicker *picker = [[NSDatePicker alloc] initWithFrame:NSMakeRect(0, 0, 230, 28)];
+    picker.datePickerStyle = NSDatePickerStyleTextFieldAndStepper;
+    picker.datePickerElements = NSDatePickerElementFlagYearMonthDay | NSDatePickerElementFlagHourMinute;
+    picker.minDate = [NSDate date];
+    picker.dateValue = [NSDate dateWithTimeIntervalSinceNow:3600];
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = @"When should it be sent?";
+    alert.accessoryView = picker;
+    [alert addButtonWithTitle:@"Schedule"];
+    [alert addButtonWithTitle:@"Cancel"];
+    [alert beginSheetModalForWindow:draft.window completionHandler:^(NSModalResponse response) {
+        if (response == NSAlertFirstButtonReturn) post(number, [NSString stringWithFormat:@"at-%lld", (long long)(picker.dateValue.timeIntervalSince1970 * 1000)]);
+    }];
+    [alert.window makeFirstResponder:picker];
 }
 
 uint64_t poscar_mime_type(const uint8_t *extension, size_t extension_len, uint8_t *out, size_t cap) {

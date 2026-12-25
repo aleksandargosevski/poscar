@@ -1,0 +1,245 @@
+/// Which keys do what. Kept in `~/.config/poscar/keybindings.json` in the Swift app's format:
+/// `{ "preset": "gmail", "bindings": { "archive": ["e"], "goInbox": ["g i"] } }`.
+namespace poscar
+
+@derive(Copy, Eq)
+pub enum Preset { Gmail, Superhuman, Vim }
+
+pub const PRESETS: [(Preset, str, str); 3] = [(.Gmail, "gmail", "Gmail"), (.Superhuman, "superhuman", "Superhuman"), (.Vim, "vim", "Vim")]
+
+/// Where these presets differ from Gmail's keys.
+priv const SUPERHUMAN: [(str, str); 5] = [("reply", "r\nenter"), ("openThread", "o"), ("replyAll", "a\nshift+enter"), ("toggleStar", "s\ncmd+shift+l"), ("goScheduled", "g h")]
+priv const VIM: [(str, str); 8] = [("openThread", "o\nenter\nl"), ("backToList", "u\nh"), ("firstThread", "g g"), ("lastThread", "G"), ("trash", "#\nd d"), ("scrollDown", "space\nctrl+d"), ("scrollUp", "shift+space\nctrl+u"), ("label", "L")]
+
+priv const NAMED_KEYS: [(str, ui.KeyIn, str); 14] = [
+    ("enter", .Enter, "↩"), ("esc", .Escape, "esc"), ("tab", .Tab, "⇥"), ("space", .Space, "space"), ("backspace", .Backspace, "⌫"), ("delete", .Delete, "⌦"), ("up", .Up, "↑")
+    ("down", .Down, "↓"), ("left", .Left, "←"), ("right", .Right, "→"), ("home", .Home, "↖"), ("end", .End, "↘"), ("pageup", .PageUp, "⇞"), ("pagedown", .PageDown, "⇟")
+]
+
+/// One key press, such as `e`, `#`, `cmd+k` or `shift+enter`. A character pressed without ⌘, ⌥ or
+/// ⌃ is what it types, so `#` and `I` have no shift.
+@derive(Eq)
+pub struct Chord { pub key: str, pub cmd: bool = false, pub shift: bool = false, pub opt: bool = false, pub ctrl: bool = false }
+
+/// The keys of a command as they are saved: chords with spaces between them.
+pub struct Binding { pub command: Command, pub chords: Vec<Chord> }
+
+pub struct Keymap {
+    pub preset: Preset = .Vim
+    /// Keys the user chose, by the id of their command.
+    pub changed: Map<str, Vec<str>> = Map.new()
+    /// What in the file was not understood.
+    pub warnings: Vec<str> = []
+    pub mail: Vec<Binding> = []
+    pub composer: Vec<Binding> = []
+}
+
+@derive(std.Json)
+priv struct KeymapFile { preset: str = "vim", bindings: Map<str, Vec<str>> = Map.new() }
+
+pub enum Lookup { Found(Command), Started, Nothing }
+
+pub fn Keymap.of(preset: Preset, changed: Map<str, Vec<str>>) -> Keymap {
+    let k = Keymap { preset, changed: changed.clone() }
+    for info in COMMANDS {
+        for keys in k.keys_of(info) {
+            let binding = Binding { command: info.command, chords: parse_keys(keys) ?? [] }
+            if binding.chords.is_empty() { continue }
+            if info.group == .Composer { k.composer.push(binding) } else { k.mail.push(binding) }
+        }
+    }
+    k
+}
+
+/// The file's keys, with a warning for each entry that is left out.
+pub fn Keymap.read(text: str) -> Keymap {
+    let file = try { std.json.decode<KeymapFile>(text)? } catch {
+        std.json.Bad => {
+            let k = Keymap.of(.Vim, Map.new())
+            k.warnings = ["keybindings.json could not be read; using the default shortcuts."]
+            return k
+        }
+    }
+    let warnings: Vec<str> = []
+    let changed: Map<str, Vec<str>> = Map.new()
+    for id in file.bindings.keys() {
+        let all = file.bindings.get_cloned(id) ?? []
+        let is_known = for info in COMMANDS { if info.id == id { break true } } else { false }
+        if !is_known {
+            warnings.push("Unknown command \"$id\"")
+            continue
+        }
+        let good: Vec<str> = []
+        for keys in all {
+            if parse_keys(keys) is .Some(chords) { good.push(keys_text(chords)) } else { warnings.push("Invalid shortcut \"$keys\" for $id") }
+        }
+        changed.insert(id.clone(), good)
+    }
+    let preset = Preset.Vim
+    for (candidate, name, _) in PRESETS {
+        if name == file.preset { preset = candidate }
+    }
+    let k = Keymap.of(preset, changed)
+    k.warnings = warnings
+    k
+}
+
+pub fn Keymap.text(k: Keymap) -> str {
+    let preset = ""
+    for (candidate, name, _) in PRESETS {
+        if candidate == k.preset { preset = name.clone() }
+    }
+    std.json.encode_pretty(KeymapFile { preset, bindings: k.changed.clone() })
+}
+
+/// Every way to press a command.
+pub fn Keymap.keys_of(k: Keymap, info: CommandInfo) -> Vec<str> {
+    if k.changed.get_cloned(info.id) is .Some(keys) { return keys }
+    let keys = info.keys.clone()
+    if k.preset == .Superhuman {
+        for (id, other) in SUPERHUMAN { if id == info.id { keys = other.clone() } }
+    }
+    if k.preset == .Vim {
+        for (id, other) in VIM { if id == info.id { keys = other.clone() } }
+    }
+    let out: Vec<str> = []
+    for line in keys.split("\n") { if !line.is_empty() { out.push(line.clone()) } }
+    out
+}
+
+/// The keys shown next to a command: `⌘K`, `g i`. Empty when it has none.
+pub fn Keymap.hint(k: Keymap, command: Command) -> str {
+    let keys = k.keys_of(command_info(command))
+    if keys.is_empty() { "" } else { keys_hint(keys[0]) }
+}
+
+/// Commands used in the same place that have a key of this one too.
+pub fn Keymap.conflicts(k: Keymap, info: CommandInfo) -> Vec<str> {
+    let mine = k.keys_of(info)
+    let out: Vec<str> = []
+    for other in COMMANDS {
+        if other.command == info.command || (other.group == .Composer) != (info.group == .Composer) { continue }
+        let is_shared = for keys in k.keys_of(other) { if mine.contains(keys) { break true } } else { false }
+        if is_shared { out.push(other.title.clone()) }
+    }
+    out
+}
+
+/// What the keys pressed so far mean.
+pub fn look_up(bindings: Vec<Binding>, pressed: Vec<Chord>) -> Lookup {
+    let is_started = false
+    for b in bindings {
+        if b.chords.len() < pressed.len() { continue }
+        let is_same = for i in 0..pressed.len() { if b.chords[i] != pressed[i] { break false } } else { true }
+        if !is_same { continue }
+        if b.chords.len() == pressed.len() { return .Found(b.command) }
+        is_started = true
+    }
+    if is_started { .Started } else { .Nothing }
+}
+
+/// `cmd+shift+a`, `g`, `#` or `enter`.
+pub fn Chord.parse(text: str) -> Option<Chord> {
+    let parts = text.trim().split("+")
+    // The plus itself: `+` or `cmd++`.
+    if text == "+" || text.ends_with("++") {
+        parts.truncate(parts.len() - 2)
+        parts.push("+")
+    }
+    let c = Chord { key: parts[parts.len() - 1].clone() }
+    for i in 0..parts.len() - 1 {
+        match std.text.lower(parts[i]) {
+            "cmd" | "command" | "⌘" => c.cmd = true
+            "shift" | "⇧" => c.shift = true
+            "opt" | "option" | "alt" | "⌥" => c.opt = true
+            "ctrl" | "control" | "⌃" => c.ctrl = true
+            _ => return .None
+        }
+    }
+    let name = std.text.lower(c.key)
+    if name == "return" { name = "enter" }
+    if name == "escape" { name = "esc" }
+    if named_key(name) is .Some(_) {
+        c.key = name
+        return .Some(c)
+    }
+    let count: u64 = 0
+    for _ in c.key.chars() { count += 1 }
+    if count != 1 { return .None }
+    let upper = std.text.upper(c.key)
+    if c.cmd || c.opt || c.ctrl {
+        if c.key == upper && name != upper { c.shift = true }
+        c.key = name
+    } else {
+        if c.shift { c.key = upper }
+        c.shift = false
+    }
+    .Some(c)
+}
+
+/// The form in `keybindings.json`.
+pub fn Chord.text(c: Chord) -> str { "${if c.ctrl { "ctrl+" } else { "" }}${if c.opt { "opt+" } else { "" }}${if c.shift { "shift+" } else { "" }}${if c.cmd { "cmd+" } else { "" }}${c.key}" }
+
+/// The form people read.
+pub fn Chord.hint(c: Chord) -> str {
+    let held = "${if c.ctrl { "⌃" } else { "" }}${if c.opt { "⌥" } else { "" }}${if c.shift { "⇧" } else { "" }}${if c.cmd { "⌘" } else { "" }}"
+    if named_key(c.key) is .Some(entry) { return "$held${entry.1}" }
+    "$held${if held.is_empty() { c.key.clone() } else { std.text.upper(c.key) }}"
+}
+
+/// Whether it can be meant while text is typed.
+pub fn Chord.works_while_typing(c: Chord) -> bool { c.cmd || c.ctrl || c.key == "esc" }
+
+/// How the chord arrives. Marks such as `/` need shift on some keyboards, so both ways count.
+pub fn Chord.bind<M>(c: Chord, mut v: ui.View<M>, make: () -> M) {
+    let mods = ui.Mods { cmd: c.cmd, shift: c.shift, opt: c.opt, ctrl: c.ctrl }
+    if named_key(c.key) is .Some(entry) { return v.key(entry.0, mods, make()) }
+    let lower = first_scalar(std.text.lower(c.key))
+    let upper = first_scalar(std.text.upper(c.key))
+    if lower == upper {
+        v.key(ui.KeyIn.Char { ch: lower }, ui.Mods { shift: false, ..mods }, make())
+        v.key(ui.KeyIn.Char { ch: lower }, ui.Mods { shift: true, ..mods }, make())
+    } else if c.cmd || c.opt || c.ctrl {
+        v.key(ui.KeyIn.Char { ch: lower }, mods, make())
+        // With ⌘ the shell may deliver letters in either case.
+        if c.shift { v.key(ui.KeyIn.Char { ch: upper }, mods, make()) }
+    } else if c.key == std.text.lower(c.key) {
+        v.key(ui.KeyIn.Char { ch: lower }, mods, make())
+    } else {
+        v.key(ui.KeyIn.Char { ch: upper }, ui.Mods { shift: true }, make())
+    }
+}
+
+priv fn first_scalar(text: str) -> u32 {
+    for scalar in text.chars() { return scalar }
+    0
+}
+
+pub fn parse_keys(text: str) -> Option<Vec<Chord>> {
+    let out: Vec<Chord> = []
+    for part in text.split(" ") {
+        if part.is_empty() { continue }
+        let .Some(chord) = Chord.parse(part) else { return .None }
+        out.push(chord)
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+pub fn keys_text(chords: Vec<Chord>) -> str {
+    let out: Vec<str> = []
+    for c in chords { out.push(c.text()) }
+    std.text.join(out, " ")
+}
+
+pub fn keys_hint(keys: str) -> str {
+    let out: Vec<str> = []
+    for c in parse_keys(keys) ?? [] { out.push(c.hint()) }
+    std.text.join(out, " ")
+}
+
+priv fn named_key(name: str) -> Option<(ui.KeyIn, str)> {
+    for (known, key, symbol) in NAMED_KEYS {
+        if known == name { return .Some((key, symbol.clone())) }
+    }
+    .None
+}

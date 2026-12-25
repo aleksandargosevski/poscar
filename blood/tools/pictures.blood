@@ -1,5 +1,6 @@
 /// Draws the app's screens with made-up mail into BMP files, without opening a window:
-/// `blood build poscar.pictures.main -o DIR/pictures && DIR/pictures DIR`.
+/// `blood build poscar.pictures.main -o DIR/pictures && DIR/pictures DIR [DATABASE]`. The attachment
+/// library is drawn from the database.
 namespace poscar.pictures
 
 priv const WIDTH: f32 = 1240.0
@@ -7,11 +8,11 @@ priv const HEIGHT: f32 = 780.0
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
-    if args.len() != 1 {
-        std.sys.Stdio.eprintln("Usage: pictures DIRECTORY")
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("Usage: pictures DIRECTORY [DATABASE]")
         return 2
     }
-    provide { ui.WindowHost } {
+    provide { ui.WindowHost, poscar.store.SQLite, poscar.store.Thumbnails } {
         try {
             for is_dark in [false, true] {
                 let suffix = if is_dark { "-dark" } else { "" }
@@ -19,7 +20,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
                     let s = poscar.State.sample(30, HEIGHT - poscar.LIST_TOP)
                     s.is_dark = is_dark
                     let cmds = ui.Cmds.new<poscar.Msg>()
-                    for i in 0..keys.len() { s.update(message_for(keys.byte(i).to_u32()), mut cmds) }
+                    for i in 0..keys.len() { s.update(message_for(keys[i..i + 1].clone()), mut cmds) }
                     if name == "toast" {
                         s.say("Archived · 3 conversations")
                         s.can_undo_toast = true
@@ -41,8 +42,28 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
                     save(s, .Main, std.path.join(args[0], "$name$suffix.bmp"))?
                 }
             }
+            if args.len() > 1 {
+                let db = poscar.store.Database.open(args[1], true)?
+                defer db.close()
+                let s = poscar.State.sample(30, HEIGHT - poscar.LIST_TOP)
+                s.show_files()
+                let list = poscar.store.load_files(db, poscar.store.FileFilter {})?
+                let counts = poscar.store.count_files(db, "")?
+                let previews: Vec<(i64, Vec<u8>)> = []
+                for file in list { previews.push((file.id, poscar.store.load_preview(db, file.id)?)) }
+                s.change_files { mut f =>
+                    f.list = list.clone()
+                    f.counts = counts.clone()
+                    f.selected = 1
+                }
+                save_with(mut s, .Main, previews, std.path.join(args[0], "files.bmp"))?
+            }
             0
         } catch {
+            poscar.store.StorageError { message } => {
+                std.sys.Stdio.eprintln(message)
+                1
+            }
             std.sys.IoError { path, .. } => {
                 std.sys.Stdio.eprintln("Could not write $path")
                 1
@@ -54,18 +75,31 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
 /// A name and the keys that lead there; `P` stands for ⌘K and `C` for ⌘P.
 priv const SCREENS: [(str, str) ; 10] = [("settings", ""), ("add-account", ""), ("general", ""), ("list", "jj"), ("actions", "jP"), ("commands", "C"), ("labels", "L"), ("shortcuts", "?"), ("selected", "xjxjjx"), ("toast", "j")]
 
-priv fn message_for(ch: u32) -> poscar.Msg {
-    match ch {
-        'P' => .OpenMenu { mode: .Actions }
-        'C' => .OpenMenu { mode: .Commands }
-        _ => .Key(ch)
+priv fn message_for(key: str) -> poscar.Msg {
+    match key {
+        "P" => .OpenMenu { mode: .Actions }
+        "C" => .OpenMenu { mode: .Commands }
+        _ => .Press { chord: poscar.Chord { key: key.clone() } }
     }
 }
 
-priv fn save(s: poscar.State, window: poscar.Win, path: str) needs { ui.WindowHost, std.sys.Fs } fails { std.sys.IoError } {
+priv fn save(s: poscar.State, window: poscar.Win, path: str) needs { ui.WindowHost, poscar.store.Thumbnails, std.sys.Fs } fails { std.sys.IoError } {
+    let shown = s.clone()
+    save_with(mut shown, window, [], path)?
+}
+
+priv fn save_with(mut s: poscar.State, window: poscar.Win, previews: Vec<(i64, Vec<u8>)>, path: str) needs { ui.WindowHost, poscar.store.Thumbnails, std.sys.Fs } fails { std.sys.IoError } {
     let (width, height) = if window == .Settings { (800.0f32, 680.0f32) } else { (WIDTH, HEIGHT) }
     let host = ui.Window.open(width, height, "Poscar", if s.is_dark { .Dark } else { .Light }, .Headless {})
     defer host.close()
+    for (id, jpeg) in previews {
+        let (w, h) = ((s.card_width() * 2.0).to_u32(), (poscar.PREVIEW_HEIGHT * 2.0).to_u32())
+        let size = w.to_u64() * h.to_u64() * 4
+        let pixels = std.bytes.Bytes.zeroed(size)
+        if poscar.store.Thumbnails.pixels(jpeg, w, h, mut pixels.slice_mut(0, size)) == 0 { continue }
+        let image = host.upload_image(pixels.view_range(0, size), w.to_u64(), h.to_u64())
+        s.change_files { mut f => f.images.insert(id, (w, image)) }
+    }
     let scene = ui.Scene.open<poscar.Msg>(1024, width, height)
     // Text measured in one frame is laid out in the next.
     for _ in 0..3 {

@@ -7,6 +7,7 @@
 #import <WebKit/WebKit.h>
 #import <mach/mach_time.h>
 #import <unistd.h>
+#import "poscar_keys.h"
 
 enum { VIEW_COUNT = 4 };
 
@@ -234,6 +235,16 @@ static uint64_t microseconds(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_R
     }
 }
 
+// Hex, since a chord may hold any character. A second without a key ends the shortcut.
+- (void)record:(NSString *)chord {
+    NSData *text = [chord dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableString *hex = [NSMutableString new];
+    for (NSUInteger i = 0; i < text.length; i++) [hex appendFormat:@"%02x", ((const uint8_t *)text.bytes)[i]];
+    [self send:[@"poscar://keys/" stringByAppendingString:hex]];
+    [NSObject cancelPreviousPerformRequestsWithTarget:self];
+    [self performSelector:@selector(send:) withObject:@"poscar://keys-done" afterDelay:1];
+}
+
 - (void)send:(NSString *)event {
     [self.events addObject:event];
     char byte = 1;
@@ -247,11 +258,29 @@ void poscar_post_event(NSString *event) { [reader send:event]; }
 // In poscar_compose.m.
 BOOL poscar_compose_key(NSEvent *event);
 
+static BOOL is_recording, is_typing;
+
+// Key presses go to `poscar://keys/…` events instead of the app, until this is turned off.
+void poscar_record_keys(int32_t is_on) {
+    is_recording = is_on != 0;
+    [NSObject cancelPreviousPerformRequestsWithTarget:reader];
+}
+
+// Whether text is typed in the main window.
+void poscar_set_typing(int32_t is_on) { is_typing = is_on != 0; }
+
 // Keys always go to the app, whose shortcuts work the same with a conversation open. Only ⌘C and ⌘A
 // stay with the page, so its text can be copied.
 static void route_keys(void) {
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
+        if (is_recording) {
+            NSString *chord = poscar_chord(event);
+            if (chord) [reader record:chord];
+            return nil;
+        }
         if (poscar_compose_key(event)) return nil;
+        // Shortcuts are found by where the key is, whatever letters the keyboard types.
+        if (event.window == poscar_main_window() && !is_typing) event = poscar_latin_event(event);
         NSResponder *first = event.window.firstResponder;
         BOOL isCopy = (event.modifierFlags & NSEventModifierFlagCommand) && (event.keyCode == 8 || event.keyCode == 0);
         if (isCopy || ![first isKindOfClass:NSView.class]) return event;

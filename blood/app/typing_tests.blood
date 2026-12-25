@@ -181,3 +181,33 @@ test "settings are typed into, and their keys work" {
     assert s.stored[0].name == "Aca G"
     assert s.settings is .Some(settings) && settings.page == .Add
 }
+
+test "the grid of attachments has keys of its own" {
+    let d = Window { state: State.sample(3, 600.0), scene: ui.Scene.open<Msg>(256, 1240.0, 780.0), shell: ui.FakeShell {} }
+    d.frame()
+    for key in ["g", "f"] {
+        for scalar in key.chars() { d.input(.Key { key: ui.KeyIn.Char { ch: scalar } }) }
+        d.frame()
+    }
+    assert d.state.files is .Some(_) && d.state.pending.files
+    d.state.pending = Pending {}
+    let list: Vec<poscar.store.FileRecord> = []
+    for i in 0..20i64 { list.push(poscar.store.FileRecord { id: i, message: i % 3, index: 0, filename: "a.pdf", kind: "pdf", size: 10, date: 0, sender: "Ana", subject: "", has_preview: false }) }
+    d.state.change_files { mut f => f.list = list.clone() }
+    let columns = d.state.file_columns()
+    assert columns == 5
+    d.scene.pending = .Rebuild(.Msg)
+    d.frame()
+    for key in [ui.KeyIn.Right, ui.KeyIn.Down, ui.KeyIn.Down] {
+        d.input(.Key { key })
+        d.frame()
+    }
+    assert d.state.files is .Some(files) && files.selected == 1 + 2 * columns && files.offset > 0.0
+    d.input(.Key { key: ui.KeyIn.Enter })
+    assert d.state.pending.file == .Some((1 + 2 * columns, FileUse.Open))
+    d.input(.Key { key: ui.KeyIn.Escape })
+    d.frame()
+    assert d.state.files is .None
+    d.input(.Key { key: ui.KeyIn.Char { ch: 'j' } })
+    assert d.state.selected == 1
+}

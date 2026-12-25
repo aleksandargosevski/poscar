@@ -5,7 +5,7 @@
 
 IMAP is on PORT and SMTP on PORT + 1. It listens on 127.0.0.1 only, takes any password and forgets
 everything when it stops. Lines on standard input change the mailbox: `new SUBJECT` delivers a
-message, `refuse` makes the next STORE or MOVE fail, `drop` closes every connection,
+message and `mail FILE` one from a file, `refuse` makes the next STORE or MOVE fail, `drop` closes every connection,
 `slow SECONDS` delays each FETCH, `reject` makes the next message sent be refused,
 `sent` prints the messages sent as JSON and `state` prints the folders as JSON.
 """
@@ -36,7 +36,7 @@ else:
 CLIENTS, SENT, STATE = set(), [], {"reject": False, "refuse": False, "slow": 0.0, "count": 0}
 
 
-def deliver(subject, folder=ALL, age_s=0):
+def deliver(subject, folder=ALL, age_s=0, raw=None):
     with LOCK:
         STATE["count"] += 1
         n, f = STATE["count"], FOLDERS[folder]
@@ -47,6 +47,9 @@ def deliver(subject, folder=ALL, age_s=0):
         f.modseq += 1
         f.messages.append({"uid": f.next, "flags": set(), "labels": {"\\Inbox"}, "date": date, "thread": n, "modseq": f.modseq,
                            "header": header.encode(), "body": f"<p>Zdravo, ovo je poruka {n}: {subject}</p>".encode()})
+        if raw:
+            head, _, f.messages[-1]["body"] = raw.partition(b"\r\n\r\n")
+            f.messages[-1]["header"] = head + b"\r\n"
         f.next += 1
     notify()
 
@@ -148,7 +151,10 @@ class Client(socketserver.StreamRequestHandler):
         top = max([m["uid"] for m in f.messages], default=0)
         if upper.startswith("UID SEARCH"):
             m = re.search(r"UID ([\d:*]+)$", upper)
-            self.say("* SEARCH " + " ".join(str(x["uid"]) for x in f.messages if not m or in_set(x["uid"], m[1], top)))
+            # TEXT and X-GM-RAW look for one phrase in the body; other keys match everything.
+            words = re.search(r'(?:TEXT|X-GM-RAW) "?([^"]+)"?$', command)
+            self.say("* SEARCH " + " ".join(str(x["uid"]) for x in f.messages if (not m or in_set(x["uid"], m[1], top))
+                                            and (not words or words[1].encode() in x["body"])))
             return "OK"
         if upper.startswith("UID FETCH"):
             time.sleep(STATE["slow"])
@@ -251,6 +257,9 @@ def main():
             deliver(rest)
         elif word == "refuse":
             STATE["refuse"] = True
+        elif word == "mail":
+            with open(rest, "rb") as f:
+                deliver("", raw=f.read())
         elif word == "reject":
             STATE["reject"] = True
         elif word == "sent":

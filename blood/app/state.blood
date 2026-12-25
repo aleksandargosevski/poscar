@@ -14,6 +14,7 @@ pub enum Win { Main, Settings, Draft { number: u32 } }
 pub enum Msg {
     Draft { number: u32, msg: DraftMsg }
     Settings { msg: SettingsMsg }
+    Files { msg: FilesMsg }
     /// Opens a queued message for changes, or sends it now.
     Requeue { row: u64, is_now: bool }
     ShowQueue
@@ -24,20 +25,27 @@ pub enum Msg {
     /// Runs the item in this row, or the chosen one for `CHOSEN`.
     RunMenu { row: u64 }
     Act { action: poscar.store.Action }
-    Key { ch: u32 }
+    Press { chord: Chord }
+    /// No key followed the ones before in time.
+    PressDone { number: u64 }
+    Do { command: Command }
     Enter
-    Escape
     Scroll { dy: f32 }
-    Resized { height: f32 }
+    Resized { width: f32, height: f32 }
     Pick { row: u64 }
     Show { mailbox: poscar.store.Mailbox }
     ShowAccount { account: Option<u32> }
     Typed { text: str }
+    /// Starts `from:`, `to:` or `in:` in the search field.
+    Filter { filter: str }
+    ClearSearch
+    Suggest { step: i64 }
+    AcceptSuggestion { at: u64 }
+    CloseSuggestions
     Rested { selection: u64 }
     WebEvent
     /// A thread has something in `events`.
     SyncEvent
-    CheckMail
     /// Closes the window; the app stays in the menu bar.
     Hide
     ShowWindow
@@ -72,8 +80,15 @@ pub struct Pending {
     pub open: bool = false
     pub close: bool = false
     pub search: bool = false
+    /// List the files of the attachment library again.
+    pub files: bool = false
+    pub file: Option<(u64, FileUse)> = .None
+    /// Read the people to suggest.
+    pub contacts: bool = false
     pub sync_event: bool = false
     pub check_mail: bool = false
+    /// Open every file of the focused message.
+    pub open_files: bool = false
     /// Bring the window to the front.
     pub front: bool = false
     pub compose: bool = false
@@ -104,9 +119,18 @@ pub struct State {
     pub list_height: f32 = 600.0
     pub is_open: bool = false
     pub shows_images: bool = false
+    /// Changes to render the open conversation again.
+    pub page_version: u64 = 0
     pub query: str = ""
     pub is_typing: bool = false
     pub found: Vec<i64> = []
+    /// Whether the servers are asked for the query too, and how many have not answered.
+    pub asks_servers: bool = false
+    pub searching: u64 = 0
+    /// Tells answers to this search from those to earlier ones.
+    pub search_number: u64 = 0
+    pub suggestions: Vec<Suggestion> = []
+    pub suggestion: u64 = 0
     /// Unread conversations: all accounts first, then one per account.
     pub unread: Vec<u64> = []
     pub now: i64 = 0
@@ -124,6 +148,9 @@ pub struct State {
     /// Messages waiting to be sent, and whether they are shown instead of the list.
     pub queued: Vec<poscar.store.Queued> = []
     pub shows_queue: bool = false
+    /// The attachment library, when that is shown instead of the list.
+    pub files: Option<Files> = .None
+    pub window_width: f32 = 1240.0
     pub queue_row: u64 = 0
     priv last_draft: u32 = 0
     pub menu: Option<Menu> = .None
@@ -138,6 +165,10 @@ pub struct State {
     pub preferences: Preferences = Preferences {}
     pub has_google: bool = false
     pub settings: Option<Settings> = .None
+    /// Why the global shortcut does not work.
+    pub hot_key_error: str = ""
+    /// 1 when macOS lets the app notify, 0 when not, -1 while that is not known.
+    pub notifications: i32 = -1
     pub settings_orders: Vec<SettingsOrder> = []
     /// The account whose signature is in the native editor, when that is there.
     pub signature_of: Option<str> = .None
@@ -159,12 +190,16 @@ pub struct State {
     pub toast_number: u64 = 0
     /// Whether `z` would take back what the toast tells about.
     pub can_undo_toast: bool = false
+    pub is_toast_error: bool = false
     pub status: str = ""
     /// The focused message of the open conversation, and how many there are.
     pub focused: u64 = 0
     pub open_count: u64 = 0
-    /// The first key of a sequence such as `g i`.
-    priv prefix: u32 = 0
+    pub keymap: Keymap = Keymap.of(.Vim, Map.new())
+    /// The first keys of a shortcut such as `g i`.
+    pub pressed: Vec<Chord> = []
+    priv press_number: u64 = 0
+    pub hides_sidebar: bool = false
     /// Counts selections, so a rest timer knows whether it is still about the current one.
     priv selection: u64 = 0
 }
@@ -179,13 +214,16 @@ pub fn State.sample(count: i64, list_height: f32) -> State {
 pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     let before = s.selection
     match move msg {
-        .Key(ch) => s.press(ch, mut cmds)
+        .Press { chord } => s.press(move chord, mut cmds)
+        .PressDone(number) => if number == s.press_number { s.pressed = [] }
+        .Do { command } => s.perform(command, mut cmds)
         .Enter => s.enter(mut cmds)
-        .Escape => s.escape(mut cmds)
-        .Scroll(dy) => s.scroll_to(s.offset + dy)
-        .Resized(height) => {
+        .Scroll(dy) => if s.files is .Some(files) { s.scroll_files(files.offset + dy) } else { s.scroll_to(s.offset + dy) }
+        .Resized { width, height } => {
+            s.window_width = width
             s.list_height = std.num.max(height - LIST_TOP, ROW_HEIGHT)
             s.scroll_to(s.offset)
+            if s.files is .Some(files) { s.scroll_files(files.offset) }
         }
         .Pick(row) => {
             s.select(row)
@@ -193,18 +231,22 @@ pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
         .Show(mailbox) => s.show(mailbox)
         .ShowAccount(account) => s.show_account(account)
-        .Typed(text) => {
-            s.query = move text
-            s.is_typing = true
-            if s.query.trim_view().is_empty() { s.start_list() } else { s.pending.search = true }
+        .Typed(text) => s.type_search(move text)
+        .Filter { filter } => {
+            s.insert_filter(filter)
+            cmds.focus(search_field_id())
         }
+        .ClearSearch => s.clear_search(mut cmds)
+        .Suggest { step } => s.move_suggestion(step)
+        .AcceptSuggestion { at } => s.accept_suggestion(if at == CHOSEN { s.suggestion } else { at })
+        .CloseSuggestions => s.suggestions = []
         .Rested(selection) => if selection == s.selection && !s.is_open { s.pending.preload = PRELOAD_ORDER.len() }
         .WebEvent => {}
         .SyncEvent => s.pending.sync_event = true
-        .CheckMail => s.pending.check_mail = true
         .Hide => s.is_hidden = true
         .ShowWindow => s.show_window()
         .Quit => s.quit()
+        .Files { msg } => s.update_files(move msg)
         .Settings { msg } => s.update_settings(move msg)
         .Reveal { message } => s.reveal(message)
         .Read(selection) => if selection == s.selection && s.is_open { s.pending.is_read = true }
@@ -285,7 +327,7 @@ pub fn State.is_sending(s: State) -> bool {
     false
 }
 
-priv fn State.reveal(mut s: State, message: i64) {
+pub fn State.reveal(mut s: State, message: i64) {
     if s.wanted is .None { s.show_window() }
     s.wanted = .None
     let .Some(entry) = s.index.position(message) else {
@@ -353,15 +395,16 @@ priv fn State.run_menu(mut s: State, row: u64, mut cmds: ui.Cmds<Msg>) {
     s.close_menu(mut cmds)
     let at = if row == CHOSEN { menu.chosen } else { row }
     if at >= menu.shown.len() { return }
-    let item = menu.all[menu.shown[at]].clone()
-    if item.msg is .Some(msg) { return s.update(msg.clone(), mut cmds) }
-    for i in 0..item.keys.len() { s.press(item.keys.byte(i).to_u32(), mut cmds) }
+    let msg = menu.all[menu.shown[at]].msg.clone()
+    s.update(move msg, mut cmds)
 }
 
 /// Lists the mailbox or the search results again, keeping the selected conversation when it is still there.
 pub fn State.relist(mut s: State) {
     let kept: Option<u32> = if s.selected < s.threads.len() { .Some(s.threads[s.selected].id) } else { .None }
-    s.threads = if s.query.is_empty() { s.index.list(s.mailbox) } else { s.index.list_of(s.found) }
+    s.threads = if s.query.is_empty() { s.index.list(s.mailbox) } else if s.search_scope() is .Some(scope) {
+        if poscar.store.SearchQuery.parse(s.query).is_empty() && !s.asks_servers { s.index.list(scope) } else { s.index.list_of(s.found, scope) }
+    } else { [] }
     s.rows = rows_of(s)
     s.unread = [s.index.unread_count(.None)]
     for account in 0..s.index.accounts.len() { s.unread.push(s.index.unread_count(.Some(account.to_u32()))) }
@@ -375,108 +418,126 @@ pub fn State.relist(mut s: State) {
     s.selection += 1
 }
 
-/// The kind a conversation is viewed as; search covers everything.
+/// The kind a conversation is viewed as; search covers everything unless it names a folder.
 pub fn State.viewed_kind(s: State) -> poscar.store.Kind {
-    if s.query.is_empty() { s.mailbox.kind } else { .Everywhere }
+    if s.query.is_empty() { return s.mailbox.kind }
+    if s.search_scope() is .Some(scope) { scope.kind } else { .Everywhere }
 }
 
-priv fn State.press(mut s: State, ch: u32, mut cmds: ui.Cmds<Msg>) {
-    let prefix = s.prefix
-    s.prefix = 0
-    if s.shows_queue && prefix != 'g' && ch != 'g' && ch != 'c' && ch != 'z' && ch != '/' && ch != '?' { return s.press_in_queue(ch) }
-    if prefix == 'g' {
-        if ch == 'o' { return s.show_queue() }
-        if ch == 'l' { return s.open_menu(.GoToLabel, mut cmds) }
-        if ch == 'g' { return s.select(0) }
-        if kind_of_key(ch) is .Some(kind) { s.show(poscar.store.Mailbox { account: s.mailbox.account, kind }) }
-        return
-    }
-    if prefix == 'd' && ch == 'd' {
-        s.ask(.Trash)
-        return
-    }
-    if prefix == '*' {
-        if ch == 'a' {
-            for thread in s.threads { let _ = s.checked.insert(thread.id) }
+/// One key press. Waits for the next one when it starts a longer shortcut such as `g i`.
+priv fn State.press(mut s: State, move chord: Chord, mut cmds: ui.Cmds<Msg>) {
+    if s.press_in_files(chord) { return }
+    let is_first = s.pressed.is_empty()
+    s.pressed.push(chord.clone())
+    match look_up(s.keymap.mail, s.pressed) {
+        .Found(command) => {
+            s.pressed = []
+            s.perform(command, mut cmds)
         }
-        if ch == 'n' { s.checked = Set.new() }
-        return
+        .Started => {
+            s.press_number += 1
+            cmds.after(std.time.millis(SEQUENCE_MS), .PressDone(s.press_number))
+        }
+        .Nothing => {
+            s.pressed = []
+            // It may start something else than what was begun.
+            if !is_first { s.press(move chord, mut cmds) }
+        }
     }
-    match ch {
-        'g' | 'd' | '*' => s.prefix = ch
-        'x' => if s.selected < s.threads.len() {
+}
+
+priv fn State.perform(mut s: State, command: Command, mut cmds: ui.Cmds<Msg>) {
+    if s.shows_queue && s.perform_in_queue(command) { return }
+    // Nothing here is about the conversation behind the files.
+    if s.files is .Some(_) && command_info(command).group == .Actions && command != .Undo { return }
+    match command {
+        // Inside a conversation these move between its messages.
+        .NextThread => if s.is_open { s.focus_message(1) } else { s.move_by(1) }
+        .PreviousThread => if s.is_open { s.focus_message(-1) } else { s.move_by(-1) }
+        .NextMessage => s.focus_message(1)
+        .PreviousMessage => s.focus_message(-1)
+        .ReadNext => s.move_by(1)
+        .ReadPrevious => s.move_by(-1)
+        .FirstThread => s.select(0)
+        .LastThread => if !s.threads.is_empty() { s.select(s.threads.len() - 1) }
+        .OpenThread => s.open()
+        .BackToList => s.close()
+        .ScrollDown => if s.is_open { s.pending.scroll_pages = 1.0 }
+        .ScrollUp => if s.is_open { s.pending.scroll_pages = -1.0 }
+        .Archive => s.ask(.Archive)
+        .Trash => s.ask(.Trash)
+        .Spam => s.ask(if s.mailbox.kind == .Spam { .NotSpam } else { .Spam })
+        .ToggleStar => s.ask(if s.are_starred(s.targets()) { .Unstar } else { .Star })
+        .MarkRead => s.ask(.MarkRead)
+        .MarkUnread => s.ask(.MarkUnread)
+        .MoveToInbox => s.ask(.MoveToInbox)
+        .ToggleSelection => if s.selected < s.threads.len() {
             let thread = s.threads[s.selected].id
             if !s.checked.remove(thread) { let _ = s.checked.insert(thread) }
         }
-        'L' => s.open_menu(.AddLabel, mut cmds)
-        'v' => s.open_menu(.MoveTo, mut cmds)
-        'y' => if s.mailbox.kind is .Label { folder } && s.query.is_empty() {
+        .SelectAll => for thread in s.threads { let _ = s.checked.insert(thread.id) }
+        .DeselectAll => s.checked = Set.new()
+        .Label => s.open_menu(.AddLabel, mut cmds)
+        .MoveTo => s.open_menu(.MoveTo, mut cmds)
+        .RemoveLabel => if s.mailbox.kind is .Label { folder } && s.query.is_empty() {
             s.ask(.RemoveLabel(s.index.label(folder)))
         } else {
             s.say("Open a label to remove it from conversations")
         }
-        '?' => s.open_menu(.Shortcuts, mut cmds)
-        // Inside a conversation these move between its messages.
-        'j' | 'n' => if s.is_open { s.focus_message(1) } else { s.move_by(1) }
-        'k' | 'p' => if s.is_open { s.focus_message(-1) } else { s.move_by(-1) }
-        'J' => s.move_by(1)
-        'K' => s.move_by(-1)
-        'e' => s.ask(.Archive)
-        '#' => s.ask(.Trash)
-        '!' => s.ask(if s.mailbox.kind == .Spam { .NotSpam } else { .Spam })
-        's' => s.ask(if s.are_starred(s.targets()) { .Unstar } else { .Star })
-        'I' => s.ask(.MarkRead)
-        'U' => s.ask(.MarkUnread)
-        'z' => s.pending.orders.push(.Undo)
-        'c' => s.pending.compose = true
-        'r' => s.pending.reply = .Some(.Reply)
-        'a' => s.pending.reply = .Some(.ReplyAll)
-        'f' => s.pending.reply = .Some(.Forward)
-        'G' => if !s.threads.is_empty() { s.select(s.threads.len() - 1) }
-        'o' | 'l' => s.open()
-        'u' | 'h' => s.close()
-        ' ' => if s.is_open { s.pending.scroll_pages = 1.0 }
-        'i' => if s.is_open && !s.shows_images {
+        .Undo => s.pending.orders.push(.Undo)
+        .LoadImages => if s.is_open && !s.shows_images {
             s.shows_images = true
             s.pending.open = true
         }
-        '/' => {
+        .OpenAttachments => if s.is_open { s.pending.open_files = true }
+        .Compose => s.pending.compose = true
+        .Reply => s.pending.reply = .Some(.Reply)
+        .ReplyAll => s.pending.reply = .Some(.ReplyAll)
+        .Forward => s.pending.reply = .Some(.Forward)
+        .GoInbox => s.go(.Inbox)
+        .GoStarred => s.go(.Starred)
+        .GoSent => s.go(.Sent)
+        .GoDrafts => s.go(.Drafts)
+        .GoAllMail => s.go(.Archive)
+        .GoSpam => s.go(.Spam)
+        .GoTrash => s.go(.Trash)
+        .GoLabel => s.open_menu(.GoToLabel, mut cmds)
+        .GoScheduled => s.show_queue()
+        .GoAttachments => s.show_files()
+        .GoUnified => s.show_account(.None)
+        .GoAccount { number } => if number.to_u64() <= s.index.accounts.len() { s.show_account(.Some(number - 1)) } else { s.say("There is no account $number") }
+        .Search => if s.files is .Some(_) {
+            s.is_typing = true
+            cmds.focus(files_field_id())
+        } else {
             s.close()
             s.shows_queue = false
             s.is_typing = true
+            s.pending.contacts = s.contacts.is_empty()
             cmds.focus(search_field_id())
         }
-        _ => if ch >= '0' && ch <= '9' {
-            let number = ch - '0'
-            if number == 0 { s.show_account(.None) }
-            if number > 0 && number.to_u64() <= s.index.accounts.len() {
-                s.show_account(.Some(number - 1))
-            }
-        }
+        .ShowActions => s.open_menu(.Actions, mut cmds)
+        .AllCommands => s.open_menu(.Commands, mut cmds)
+        .ShowShortcuts => s.open_menu(.Shortcuts, mut cmds)
+        .Refresh => s.pending.check_mail = true
+        .ToggleSidebar => s.hides_sidebar = !s.hides_sidebar
+        .ShowSettings => s.update_settings(.Open)
+        .CloseWindow => s.is_hidden = true
+        .Escape => s.escape(mut cmds)
+        .Send | .SendLater | .AttachFile | .ToggleCcBcc | .TogglePreview | .DiscardDraft | .CloseComposer => {}
     }
 }
 
-priv fn kind_of_key(ch: u32) -> Option<poscar.store.Kind> {
-    match ch {
-        'i' => .Some(.Inbox)
-        's' => .Some(.Starred)
-        't' => .Some(.Sent)
-        'd' => .Some(.Drafts)
-        'a' => .Some(.Archive)
-        '!' => .Some(.Spam)
-        '#' => .Some(.Trash)
-        _ => .None
-    }
-}
+/// How long `g` waits for the key after it.
+priv const SEQUENCE_MS: i64 = 1_500
 
+priv fn State.go(mut s: State, kind: poscar.store.Kind) { s.show(poscar.store.Mailbox { account: s.mailbox.account, kind }) }
+
+/// ↩ in the search field goes on to what was found.
 priv fn State.enter(mut s: State, mut cmds: ui.Cmds<Msg>) {
-    if s.shows_queue { return s.requeue(s.queue_row, false) }
-    if s.is_typing {
-        s.is_typing = false
-        cmds.focus(ui.NO_KEY)
-    } else {
-        s.open()
-    }
+    if s.files is .None { s.submit_search() }
+    s.is_typing = false
+    cmds.focus(ui.NO_KEY)
 }
 
 /// A number no draft has had yet.
@@ -525,18 +586,22 @@ priv fn State.move_to_line(mut s: State, at: u64, line: Line, mut cmds: ui.Cmds<
 
 priv fn State.show_queue(mut s: State) {
     s.close()
+    s.files = .None
     s.shows_queue = true
     s.queue_row = 0
 }
 
-priv fn State.press_in_queue(mut s: State, ch: u32) {
-    match ch {
-        'j' => if s.queue_row + 1 < s.queued.len() { s.queue_row += 1 }
-        'k' => if s.queue_row > 0 { s.queue_row -= 1 }
-        'o' | 'l' => s.requeue(s.queue_row, false)
-        'u' | 'h' => s.shows_queue = false
-        _ => {}
+/// Commands that mean something else among scheduled messages. Returns whether this is one.
+priv fn State.perform_in_queue(mut s: State, command: Command) -> bool {
+    match command {
+        .NextThread => if s.queue_row + 1 < s.queued.len() { s.queue_row += 1 }
+        .PreviousThread => if s.queue_row > 0 { s.queue_row -= 1 }
+        .OpenThread => s.requeue(s.queue_row, false)
+        .BackToList => s.shows_queue = false
+        .Archive | .Trash | .Spam | .ToggleStar | .MarkRead | .MarkUnread | .MoveToInbox | .ToggleSelection | .Label | .MoveTo | .Reply | .ReplyAll | .Forward => {}
+        _ => return false
     }
+    true
 }
 
 priv fn State.requeue(mut s: State, row: u64, is_now: bool) {
@@ -556,7 +621,14 @@ priv fn State.focus_message(mut s: State, step: i64) {
 pub fn State.say(mut s: State, move text: str) {
     s.toast = move text
     s.can_undo_toast = false
+    s.is_toast_error = false
     s.toast_number += 1
+}
+
+/// Says that something went wrong, which stays longer.
+pub fn State.complain(mut s: State, text: str) {
+    s.say(text.clone())
+    s.is_toast_error = true
 }
 
 /// Lists again after messages changed or left. The selection goes to the conversation of the first
@@ -626,21 +698,33 @@ priv fn State.escape(mut s: State, mut cmds: ui.Cmds<Msg>) {
         s.shows_queue = false
         return
     }
+    let was_typing = s.is_typing
     s.is_typing = false
     cmds.focus(ui.NO_KEY)
-    if !s.query.is_empty() {
-        s.query = ""
-        s.start_list()
-    } else {
-        s.checked = Set.new()
+    if s.files is .Some(_) {
+        if !was_typing { s.files = .None }
+        return
     }
+    if !s.query.is_empty() { s.clear_search(mut cmds) } else { s.checked = Set.new() }
+}
+
+priv fn State.clear_search(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    s.query = ""
+    s.suggestions = []
+    s.searching = 0
+    s.is_typing = false
+    cmds.focus(ui.NO_KEY)
+    s.start_list()
 }
 
 priv fn State.show(mut s: State, mailbox: poscar.store.Mailbox) {
     s.close()
+    s.files = .None
     s.shows_queue = false
     s.mailbox = mailbox
     s.query = ""
+    s.suggestions = []
+    s.searching = 0
     s.is_typing = false
     s.start_list()
 }

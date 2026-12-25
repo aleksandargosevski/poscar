@@ -3,12 +3,12 @@
 ///
 /// A step is `~500` to wait that many milliseconds, `=text` to type into the menu, `enter`,
 /// `add PORT`, `password`, `edit` and `remove` to set accounts up, `accounts` to print them,
-/// `list` to print what is listed, `news` to print new mail that was announced, `page` to print which texts the open conversation misses,
+/// `/WORDS` to search and ask the servers, `list` to print what is listed, `news` to print new mail that was announced, `page` to print which texts the open conversation misses,
 /// `read COUNT` to read on through that many conversations and time each, `star COUNT` to press `s`
 /// that many times while the account works and time each, or else keys to press.
 namespace poscar
 
-pub fn rehearse(directory: str, steps: Vec<str>) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, poscar.sync.Secrets, poscar.smtp.Streams, Editors, System, WebViews, std.tasks.Tasks, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { poscar.store.StorageError, std.sys.IoError, std.Malformed, std.json.Bad } {
+pub fn rehearse(directory: str, steps: Vec<str>) needs { poscar.store.SQLite, poscar.store.Thumbnails, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, poscar.sync.Secrets, poscar.smtp.Streams, Editors, System, WebViews, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { poscar.store.StorageError, std.sys.IoError, std.Malformed, std.json.Bad } {
     let state = State { index: poscar.store.Index.of([]), stored: read_accounts(directory)? }
     let roster = std.sync.Mutex.new(state.new_roster())
     defer { let _ = (move roster).into_inner() }
@@ -26,13 +26,13 @@ pub fn rehearse(directory: str, steps: Vec<str>) needs { poscar.store.SQLite, po
     defer std.sync.Channel.release(move jobs)
     scope {
         let loader = fork { poscar.sync.run_loader(path, roster, events) }
-        let setup = fork { poscar.sync.run_setup(jobs, events) }
+        let setup = fork { poscar.sync.run_setup(jobs, path, events) }
         let workers = fork {
             std.tasks.for_n_unordered(8, 8) { i => poscar.sync.run_slot(i.to_u32(), roster, path, events) }
         }
         let code: i32 = try {
             for step in steps {
-                take_step(mut state, step, db, events)?
+                take_step(mut state, step, db, roster, events)?
                 run_settings_orders(mut state, directory, roster, jobs)?
             }
             0
@@ -50,7 +50,7 @@ pub fn rehearse(directory: str, steps: Vec<str>) needs { poscar.store.SQLite, po
     }
 }
 
-priv fn take_step(mut s: State, step: str, db: poscar.store.Database, events: std.sync.Channel<poscar.sync.Event>) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Queues, WebViews, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { poscar.store.StorageError, std.sys.IoError } {
+priv fn take_step(mut s: State, step: str, db: poscar.store.Database, roster: std.sync.Mutex<poscar.sync.Roster>, events: std.sync.Channel<poscar.sync.Event>) needs { poscar.store.SQLite, poscar.store.Thumbnails, poscar.mail.Charsets, poscar.net.Queues, WebViews, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { poscar.store.StorageError, std.sys.IoError } {
     let cmds = ui.Cmds.new<Msg>()
     if step.starts_with("~") {
         let until = std.sys.Clock.now() + (std.num.parse_u64(step[1..]) ?? 0) * 1_000_000
@@ -87,6 +87,16 @@ priv fn take_step(mut s: State, step: str, db: poscar.store.Database, events: st
             for item in settings.steps { notes.push("${item.title}: ${item.detail}") }
         }
         std.sys.Stdio.write_out("[${std.text.join(emails, " ")}] ${std.text.join(notes, "; ")}\n")?
+    } else if step.starts_with("/") {
+        // What is searched, then ↩.
+        s.update(.Typed(step[1..].clone()), mut cmds)
+        s.update(.Enter, mut cmds)
+    } else if step == "files" {
+        s.show_files()
+        let _ = work(mut s, db, roster, false)?
+        if s.files is .Some(files) {
+            for file in files.list { std.sys.Stdio.write_out("${file.filename} ${file.kind} ${file.size} ${file.has_preview}\n")? }
+        }
     } else if step == "news" {
         for news in std.mem.take(mut s.news) { std.sys.Stdio.write_out("${news.from} | ${news.subject} | ${news.snippet}\n")? }
     } else if step == "page" {
@@ -94,10 +104,10 @@ priv fn take_step(mut s: State, step: str, db: poscar.store.Database, events: st
     } else if step.starts_with("read ") {
         let slowest: Vec<(u64, str)> = []
         for i in 0..std.num.parse_u64(step[5..]) ?? 0 {
-            s.update(.Key(if i == 0 { 'o' } else { 'J' }), mut cmds)
+            s.update(.Do { command: if i == 0 { .OpenThread } else { .ReadNext } }, mut cmds)
             for name in ["open", "next", "after", "before"] {
                 let from = std.sys.Clock.now()
-                let _ = work(mut s, db, false)?
+                let _ = work(mut s, db, roster, false)?
                 slowest.push(((std.sys.Clock.now() - from) / 1000, "$name $i"))
             }
         }
@@ -105,10 +115,10 @@ priv fn take_step(mut s: State, step: str, db: poscar.store.Database, events: st
     } else if step.starts_with("star ") {
         let slowest: Vec<(u64, str)> = []
         for i in 0..std.num.parse_u64(step[5..]) ?? 0 {
-            take_step(mut s, "~15", db, events)?
-            s.update(.Key('s'), mut cmds)
+            take_step(mut s, "~15", db, roster, events)?
+            s.update(.Do { command: .ToggleStar }, mut cmds)
             let from = std.sys.Clock.now()
-            let _ = work(mut s, db, false)?
+            let _ = work(mut s, db, roster, false)?
             slowest.push(((std.sys.Clock.now() - from) / 1000, "star $i of ${s.threads.len()}"))
         }
         print_slowest(slowest)?
@@ -117,9 +127,11 @@ priv fn take_step(mut s: State, step: str, db: poscar.store.Database, events: st
     } else if step == "enter" {
         s.update(.RunMenu { row: CHOSEN }, mut cmds)
     } else {
-        for i in 0..step.len() { s.update(.Key(step.byte(i).to_u32()), mut cmds) }
+        for i in 0..step.len() {
+            if Chord.parse(step[i..i + 1]) is .Some(chord) { s.update(.Press { chord }, mut cmds) }
+        }
     }
-    let _ = work(mut s, db, false)?
+    let _ = work(mut s, db, roster, false)?
 }
 
 priv fn print_slowest(times: Vec<(u64, str)>) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -133,7 +145,7 @@ namespace poscar.rehearsal
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Random } {
     let args = std.os.args()
-    provide { poscar.store.SQLite, poscar.net.Sockets, poscar.net.Queues, poscar.sync.Secrets, poscar.mail.Charsets, poscar.smtp.Streams, poscar.Editors, poscar.System, poscar.WebViews, std.tasks.PoolTasks } {
+    provide { poscar.store.SQLite, poscar.store.Thumbnails, poscar.net.Sockets, poscar.net.Queues, poscar.sync.Secrets, poscar.mail.Charsets, poscar.smtp.Streams, poscar.Editors, poscar.System, poscar.WebViews, std.tasks.PoolTasks } {
         try {
             poscar.rehearse(args[0], args.slice(1, args.len()))?
             0

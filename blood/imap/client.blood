@@ -98,7 +98,12 @@ pub fn Client.fetch(mut c: Client, uids: str, items: str, changed_since: u64) ->
 }
 
 pub fn Client.search(mut c: Client, criteria: str) -> Vec<u32> needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, ProtocolError, Refused } {
-    let answer = c.run_for(Command.new("UID SEARCH $criteria"), LONG_ANSWER_MS)?
+    c.search_for(Command.new("UID SEARCH $criteria"))?
+}
+
+/// Runs a `UID SEARCH` made by the caller.
+pub fn Client.search_for(mut c: Client, command: Command) -> Vec<u32> needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, ProtocolError, Refused } {
+    let answer = c.run_for(command, LONG_ANSWER_MS)?
     move answer.uids
 }
 

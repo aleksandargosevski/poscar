@@ -2,7 +2,7 @@
 namespace poscar
 
 @derive(Eq)
-pub enum Page { Account { id: str }, Add, General }
+pub enum Page { Account { id: str }, Add, Shortcuts, General }
 
 @derive(Copy, Eq)
 pub enum FormField { Name, Email, Username, ImapHost, ImapPort, SmtpHost, SmtpPort }
@@ -33,7 +33,15 @@ pub struct Settings {
     pub trying: str = ""
     pub hex: str = ""
     pub shows_preview: bool = false
+    /// Which commands the Shortcuts page lists, and how far it is scrolled.
+    pub filter: str = ""
+    pub offset: f32 = 0.0
+    /// The command whose keys are recorded, `HOT_KEY` for the global shortcut, or empty.
+    pub recording: str = ""
+    pub recorded: Vec<str> = []
 }
+
+pub const HOT_KEY: str = "hot key"
 
 @derive(Eq)
 pub enum SettingsMsg {
@@ -63,8 +71,19 @@ pub enum SettingsMsg {
     /// The form is filled in; ask for the password.
     Continue
     ToggleImages
+    ToggleDock
     ToggleMenuBar
-    ToggleHotKey
+    ToggleMascot
+    Preset { index: u64 }
+    Filter { text: str }
+    ScrollKeys { dy: f32 }
+    Record { id: str }
+    /// Back to the preset's keys, for one command or for all.
+    ResetKeys { id: str }
+    ResetAllKeys
+    ClearHotKey
+    OpenKeymap
+    ReloadKeymap
     OpenNotifications
     ShowFiles
 }
@@ -74,6 +93,11 @@ pub enum SettingsOrder {
     /// Write the accounts and tell the threads; `restart` is an account whose sign-in changed.
     Save { restart: str }
     SavePreferences
+    SaveKeymap
+    LoadKeymap
+    OpenKeymap
+    /// Whether key presses go to the recorder.
+    Record { is_on: bool }
     AskPassword { title: str, help: str }
     Ask { question: str, detail: str, button: str, answer: str }
     Try { job: poscar.sync.Job }
@@ -126,6 +150,7 @@ pub fn State.update_settings(mut s: State, move msg: SettingsMsg) {
     }
     if msg == .Close {
         if s.settings is .Some(settings) && !settings.busy.is_empty() { s.settings_orders.push(.Cancel) }
+        s.settings_orders.push(.Record { is_on: false })
         s.settings = .None
         return
     }
@@ -210,17 +235,113 @@ pub fn State.update_settings(mut s: State, move msg: SettingsMsg) {
             s.preferences.loads_images = !s.preferences.loads_images
             s.settings_orders.push(.SavePreferences)
         }
+        // The app has to be in one of the two, or it could not be reached.
+        .ToggleDock => {
+            s.preferences.is_in_dock = !s.preferences.is_in_dock
+            s.preferences.is_in_menu_bar = s.preferences.is_in_menu_bar || !s.preferences.is_in_dock
+            s.settings_orders.push(.SavePreferences)
+        }
         .ToggleMenuBar => {
             s.preferences.is_in_menu_bar = !s.preferences.is_in_menu_bar
+            s.preferences.is_in_dock = s.preferences.is_in_dock || !s.preferences.is_in_menu_bar
             s.settings_orders.push(.SavePreferences)
         }
-        .ToggleHotKey => {
-            s.preferences.has_hot_key = !s.preferences.has_hot_key
+        .ToggleMascot => {
+            s.preferences.shows_mascot = !s.preferences.shows_mascot
             s.settings_orders.push(.SavePreferences)
         }
+        .Preset { index } => s.change_keymap(Keymap.of(PRESETS[index].0, s.keymap.changed))
+        .Filter { text } => s.change_settings { mut now =>
+            now.filter = text.clone()
+            now.offset = 0.0
+        }
+        .ScrollKeys { dy } => s.change_settings { mut now => now.offset = std.num.max(now.offset + dy, 0.0) }
+        .Record { id } => {
+            s.change_settings { mut now =>
+                now.recording = id.clone()
+                now.recorded = []
+            }
+            s.settings_orders.push(.Record { is_on: true })
+        }
+        .ResetKeys { id } => {
+            let changed = s.keymap.changed.clone()
+            let _ = changed.remove(id)
+            s.change_keymap(Keymap.of(s.keymap.preset, changed))
+        }
+        .ResetAllKeys => s.change_keymap(Keymap.of(s.keymap.preset, Map.new()))
+        .ClearHotKey => {
+            s.preferences.hot_key = ""
+            s.settings_orders.push(.SavePreferences)
+        }
+        .OpenKeymap => s.settings_orders.push(.OpenKeymap)
+        .ReloadKeymap => s.settings_orders.push(.LoadKeymap)
         .OpenNotifications => s.settings_orders.push(.OpenNotifications)
         .ShowFiles => s.settings_orders.push(.ShowFiles)
     }
+}
+
+priv fn State.change_keymap(mut s: State, move keymap: Keymap) {
+    s.keymap = move keymap
+    s.settings_orders.push(.SaveKeymap)
+}
+
+/// A key pressed while a shortcut is recorded: esc gives up, ⌫ alone clears it, ↩ ends it.
+pub fn State.record(mut s: State, chord: str) {
+    let .Some(settings) = s.settings else { return }
+    if settings.recording.is_empty() { return }
+    let recorded = settings.recorded.clone()
+    if chord == "esc" { return s.stop_recording() }
+    if chord == "backspace" && recorded.is_empty() { return s.set_keys([]) }
+    if chord == "enter" && !recorded.is_empty() { return s.set_keys([std.text.join(recorded, " ")]) }
+    recorded.push(chord.clone())
+    if recorded.len() == 3 || settings.recording == HOT_KEY { return s.set_keys([std.text.join(recorded, " ")]) }
+    s.change_settings { mut now => now.recorded = recorded.clone() }
+}
+
+/// No key came for a second.
+pub fn State.finish_recording(mut s: State) {
+    let .Some(settings) = s.settings else { return }
+    if settings.recorded.is_empty() { return }
+    s.set_keys([std.text.join(settings.recorded, " ")])
+}
+
+/// Gives the recorded command these keys instead of its own.
+priv fn State.set_keys(mut s: State, keys: Vec<str>) {
+    let .Some(settings) = s.settings else { return }
+    let id = settings.recording.clone()
+    s.stop_recording()
+    if id == HOT_KEY {
+        s.preferences.hot_key = if keys.is_empty() { "" } else { keys[0].clone() }
+        s.settings_orders.push(.SavePreferences)
+        return
+    }
+    let changed = s.keymap.changed.clone()
+    changed.insert(id, keys.clone())
+    s.change_keymap(Keymap.of(s.keymap.preset, changed))
+}
+
+pub fn State.stop_recording(mut s: State) {
+    s.change_settings { mut now =>
+        now.recording = ""
+        now.recorded = []
+    }
+    s.settings_orders.push(.Record { is_on: false })
+}
+
+/// Commands the Shortcuts page lists: a heading for each group, then its commands.
+pub fn State.listed_keys(s: State) -> Vec<(bool, u64)> {
+    let filter = if s.settings is .Some(settings) { std.text.lower(settings.filter.trim()) } else { "" }
+    let out: Vec<(bool, u64)> = []
+    for g in 0..GROUPS.len() {
+        let is_new = true
+        for i in 0..COMMANDS.len() {
+            if COMMANDS[i].group != GROUPS[g].0 || !(std.text.lower(COMMANDS[i].title).contains(filter) || std.text.lower(COMMANDS[i].id).contains(filter)) { continue }
+            if is_new { out.push((true, g)) }
+            is_new = false
+            out.push((false, i))
+        }
+    }
+    out
 }
 
 /// The password from the sheet, for the new account or a new one for the open page.
@@ -307,6 +428,7 @@ pub fn State.pages(s: State) -> Vec<Page> {
     let out: Vec<Page> = []
     for a in s.stored { out.push(.Account { id: a.id.clone() }) }
     out.push(.Add)
+    out.push(.Shortcuts)
     out.push(.General)
     out
 }
@@ -377,6 +499,7 @@ priv fn State.start_try(mut s: State, id: str, busy: str) {
 }
 
 priv fn State.go_to(mut s: State, page: Page) {
+    s.stop_recording()
     s.change_settings { mut now =>
         now.page = page.clone()
         now.steps = []

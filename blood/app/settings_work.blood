@@ -61,16 +61,33 @@ priv fn login_in(logins: Vec<poscar.sync.Login>, slot: u32) -> Option<poscar.syn
     .None
 }
 
-priv fn run_settings_orders(mut s: State, directory: str, roster: std.sync.Mutex<poscar.sync.Roster>, jobs: std.sync.Channel<poscar.sync.Job>) needs { poscar.store.SQLite, poscar.net.Queues, poscar.sync.Secrets, Editors, WebViews, System, std.sys.Fs, std.sys.Random } fails { poscar.store.StorageError } {
+priv fn run_settings_orders(mut s: State, directory: str, roster: std.sync.Mutex<poscar.sync.Roster>, jobs: std.sync.Channel<poscar.sync.Job>) needs { poscar.store.SQLite, poscar.net.Queues, poscar.sync.Secrets, Editors, WebViews, System, std.sys.Fs, std.sys.Env, std.sys.Random } fails { poscar.store.StorageError } {
     for order in std.mem.take(mut s.settings_orders) {
         match order {
             .Save { restart } => save_accounts(mut s, directory, roster, restart)
             .SavePreferences => {
-                apply_preferences(s)
+                apply_preferences(mut s)
                 try { write_preferences(directory, s.preferences)? } catch {
                     std.sys.IoError { path, .. } => s.change_settings { mut now => now.error = "Could not write $path" }
                 }
             }
+            .SaveKeymap => {
+                try { write_keymap(keymap_path(), s.keymap)? } catch {
+                    std.sys.IoError { path, .. } => s.change_settings { mut now => now.error = "Could not write $path" }
+                }
+                Editors.set_keys(composer_keys(s.keymap))
+            }
+            .LoadKeymap => {
+                s.keymap = read_keymap(keymap_path())
+                Editors.set_keys(composer_keys(s.keymap))
+            }
+            .OpenKeymap => {
+                if !(std.sys.Fs.exists(keymap_path()) ?? false) {
+                    try { write_keymap(keymap_path(), s.keymap)? } catch { std.sys.IoError { path, .. } => s.change_settings { mut now => now.error = "Could not write $path" } }
+                }
+                let _ = WebViews.open_file(keymap_path(), 0)
+            }
+            .Record { is_on } => WebViews.record_keys(if is_on { 1 } else { 0 })
             .AskPassword { title, help } => {
                 // Only now does a new account need an id of its own.
                 let id = new_action_id()?
@@ -100,9 +117,25 @@ priv fn start_job(jobs: std.sync.Channel<poscar.sync.Job>, move job: poscar.sync
     poscar.net.Queues.push(poscar.sync.SETUP_QUEUE, 0)
 }
 
-priv fn apply_preferences(s: State) needs { System } {
+priv fn apply_preferences(mut s: State) needs { System } {
     System.set_menu_bar(if s.preferences.is_in_menu_bar { 1 } else { 0 })
-    System.set_hot_key(if s.preferences.has_hot_key { 1 } else { 0 })
+    System.set_dock(if s.preferences.is_in_dock { 1 } else { 0 })
+    let hint = keys_hint(s.preferences.hot_key)
+    s.hot_key_error = if System.set_hot_key(s.preferences.hot_key) != 0 { "" } else { "$hint is taken by another app or needs ⌘, ⌃ or ⌥." }
+}
+
+/// Shared with the Swift app, like the format.
+priv fn keymap_path() -> str needs { std.sys.Env } { std.path.join(std.sys.Env.var("HOME") ?? "/", ".config/poscar/keybindings.json") }
+
+/// For the native editor: a line with the chord and the event for each shortcut.
+priv fn composer_keys(keymap: Keymap) -> str {
+    let out: Vec<str> = []
+    for binding in keymap.composer {
+        for (command, _, name) in DRAFT_COMMANDS {
+            if command == binding.command && binding.chords.len() == 1 { out.push("${binding.chords[0].text()} $name") }
+        }
+    }
+    std.text.join(out, "\n")
 }
 
 /// Keeps the native signature editor with the account on show, and what is typed with the account.

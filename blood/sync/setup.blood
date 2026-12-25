@@ -1,4 +1,5 @@
-/// Tries out and saves sign-ins on a thread of its own; servers and the browser take their time.
+/// Work nobody waits for, on a thread of its own: trying out and saving sign-ins, where servers and
+/// the browser take their time, and listing the attachments of downloaded mail.
 namespace poscar.sync
 
 pub enum Job {
@@ -21,9 +22,10 @@ pub enum Outcome {
 @derive(std.Json)
 priv struct SignIn { email: str, name: str, refresh: str, access: str }
 
-pub fn run_setup(jobs: std.sync.Channel<Job>, events: std.sync.Channel<Event>) needs { poscar.net.Sockets, poscar.net.Queues, poscar.smtp.Streams, Secrets, std.sys.Poll, std.sys.Clock } {
+pub fn run_setup(jobs: std.sync.Channel<Job>, path: str, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.store.Thumbnails, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, poscar.smtp.Streams, Secrets, std.sys.Poll, std.sys.Clock } {
+    let has_files = true
     while true {
-        wait_for_orders(SETUP_QUEUE, 3_600_000)
+        wait_for_orders(SETUP_QUEUE, if has_files { 0 } else { 3_600_000 })
         let order: i64 = 0
         while poscar.net.Queues.pop(SETUP_QUEUE, mut order) != 0 {}
         while (move jobs.try_recv()) is .Ok(job) {
@@ -36,8 +38,28 @@ pub fn run_setup(jobs: std.sync.Channel<Job>, events: std.sync.Channel<Event>) n
                 .Forget { id } => Secrets.forget(id)
             }
         }
+        has_files = list_files(path, events)
     }
 }
+
+/// Goes through a few messages. Returns whether there may be more.
+priv fn list_files(path: str, events: std.sync.Channel<Event>) -> bool needs { poscar.store.SQLite, poscar.store.Thumbnails, poscar.mail.Charsets, poscar.net.Queues } {
+    try {
+        let db = poscar.store.open_mail(path)?
+        defer db.close()
+        let messages = poscar.store.index_files(db, FILES_AT_ONCE)?
+        if messages.is_empty() { return false }
+        report(events, .FilesListed { messages })
+        true
+    } catch {
+        poscar.store.StorageError { message } => {
+            report(events, .Problem { account: NO_ACCOUNT, text: "Listing attachments failed: $message" })
+            false
+        }
+    }
+}
+
+priv const FILES_AT_ONCE: i64 = 10
 
 pub fn all_ok(steps: Vec<Step>) -> bool {
     for step in steps {

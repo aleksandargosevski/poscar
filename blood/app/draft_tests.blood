@@ -85,3 +85,10 @@ test "send later knows tomorrow and Monday" {
     // On a Monday it means the next one.
     assert poscar.mail.stored_date(later_time(3, now - 86_400_000, zone)) == "2026-11-09 07:00:00.000"
 }
+
+test "reads mailto links" {
+    assert Mailto.parse("mailto:a%40b.com?subject=Zdravo%20%C5%A1ta%20ima&cc=c@d.com&body=1%0D%0A2%&to=e@f.rs") is .Some(m)
+        && m.to == "a@b.com, e@f.rs" && m.subject == "Zdravo šta ima" && m.cc == "c@d.com" && m.body == "1\n2%"
+    assert Mailto.parse("MAILTO:") is .Some(m) && m.to.is_empty()
+    assert Mailto.parse("https://x.rs") is .None
+}

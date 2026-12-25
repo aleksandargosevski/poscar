@@ -1,0 +1,113 @@
+/// The search field: what is suggested in it, and where a search looks.
+namespace poscar
+
+/// A person or a folder for the filter being typed.
+@derive(Eq)
+pub struct Suggestion {
+    pub title: str
+    pub detail: str
+    /// Empty for people.
+    pub icon: str = ""
+    /// What goes after the filter's name.
+    pub completion: str
+}
+
+priv const MAX_PEOPLE: u64 = 6
+priv const MAX_FOLDERS: u64 = 8
+priv const FILTERS: [str; 3] = ["from:", "to:", "in:"]
+priv const STANDARD_FOLDERS: [(str, str, str); 7] = [
+    ("inbox", "Inbox", "tray"), ("sent", "Sent", "paperplane"), ("drafts", "Drafts", "doc"), ("starred", "Starred", "star")
+    ("archive", "All Mail", "archivebox"), ("spam", "Spam", "xmark.octagon"), ("trash", "Trash", "trash")
+]
+
+/// The filter at the end of the text and what is typed after it.
+pub fn typed_filter(text: str) -> Option<(str, str)> {
+    let from: u64 = 0
+    let space: Option<u64> = try text.rfind(" ")
+    if space is .Some(at) { from = at + 1 }
+    let last = text[from..].clone()
+    for filter in FILTERS {
+        if std.text.lower(last).starts_with(filter) { return .Some((filter.clone(), last[filter.len()..].clone())) }
+    }
+    .None
+}
+
+pub fn State.type_search(mut s: State, move text: str) {
+    s.query = move text
+    s.is_typing = true
+    s.asks_servers = false
+    s.suggest()
+    if s.query.trim_view().is_empty() { return s.start_list() }
+    // Half a folder name would match nothing.
+    if typed_filter(s.query) is .Some(filter) && filter.0 == "in:" { return }
+    s.pending.search = true
+}
+
+/// Starts a filter in the search field.
+pub fn State.insert_filter(mut s: State, filter: str) {
+    let text = s.query.clone()
+    if !text.is_empty() && !text.ends_with(" ") { text.push(" ") }
+    s.type_search("$text$filter")
+}
+
+pub fn State.accept_suggestion(mut s: State, at: u64) {
+    if at >= s.suggestions.len() { return }
+    let .Some(filter) = typed_filter(s.query) else { return }
+    let kept = s.query[0..s.query.len() - filter.0.len() - filter.1.len()].clone()
+    s.type_search("$kept${filter.0}${s.suggestions[at].completion} ")
+}
+
+pub fn State.move_suggestion(mut s: State, step: i64) {
+    let count = s.suggestions.len().to_i64()
+    if count > 0 { s.suggestion = ((s.suggestion.to_i64() + step + count) % count).to_u64() }
+}
+
+/// ↩ goes on to what was found, and asks the servers for what is not here.
+pub fn State.submit_search(mut s: State) {
+    s.suggestions = []
+    if s.query.trim_view().is_empty() { return }
+    s.pending.search = true
+    s.asks_servers = true
+}
+
+/// Where the search looks: everywhere, or the mailbox its `in:` names. `.None` when there is no
+/// such folder.
+pub fn State.search_scope(s: State) -> Option<poscar.store.Mailbox> {
+    let q = poscar.store.SearchQuery.parse(s.query)
+    if q.folders.is_empty() { return .Some(poscar.store.Mailbox { kind: .Everywhere }) }
+    let name = q.folders[q.folders.len() - 1].clone()
+    if poscar.store.standard_kind(name) is .Some(kind) { return .Some(poscar.store.Mailbox { kind }) }
+    for folder in s.index.labels(.None) {
+        if std.text.lower(s.index.folders[folder.to_u64()].name) == std.text.lower(name) { return .Some(poscar.store.Mailbox { kind: .Label { folder } }) }
+    }
+    .None
+}
+
+priv fn State.suggest(mut s: State) {
+    s.suggestions = []
+    s.suggestion = 0
+    let .Some(filter) = typed_filter(s.query) else { return }
+    let needle = std.text.lower(filter.1)
+    if filter.0 != "in:" {
+        for person in s.contacts {
+            if s.suggestions.len() == MAX_PEOPLE { break }
+            if !std.text.lower(person.email).contains(needle) && !std.text.lower(person.name).contains(needle) { continue }
+            s.suggestions.push(Suggestion { title: person.display_name(), detail: if person.name.is_empty() { "" } else { person.email.clone() }, completion: person.email.clone() })
+        }
+        return
+    }
+    let all: Vec<Suggestion> = []
+    for (name, title, icon) in STANDARD_FOLDERS { all.push(Suggestion { title: title.clone(), detail: "in:$name", icon: icon.clone(), completion: name.clone() }) }
+    let seen: Set<str> = Set.new()
+    for position in s.index.labels(.None) {
+        let folder = s.index.folders[position.to_u64()]
+        if !seen.insert(std.text.lower(folder.name)) { continue }
+        // Names with spaces need quotes: in:"Moji projekti".
+        let completion = if folder.name.contains(" ") { "\"${folder.name}\"" } else { folder.name.clone() }
+        all.push(Suggestion { title: folder.name.clone(), detail: "in:$completion", icon: if s.index.accounts[folder.account.to_u64()].is_gmail { "tag" } else { "folder" }, completion })
+    }
+    for one in all {
+        let is_fit = std.text.lower(one.title).contains(needle) || std.text.lower(one.completion).starts_with(needle)
+        if is_fit && s.suggestions.len() < MAX_FOLDERS { s.suggestions.push(one.clone()) }
+    }
+}

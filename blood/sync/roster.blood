@@ -10,6 +10,9 @@ pub struct Roster {
     pub logins: Vec<Login> = []
     /// Grows with every change, which tells whether an index was read before or after it.
     pub version: u64 = 0
+    /// What the servers are asked for, and which search that is.
+    pub search: str = ""
+    pub search_number: u64 = 0
 }
 
 /// The thread of one slot: works for whichever account has it, until that changes.
@@ -21,7 +24,7 @@ pub fn run_slot(slot: u32, roster: std.sync.Mutex<Roster>, path: str, events: st
         if !last.is_empty() && previous is .None { forget(last, path, events) }
         if login is .Some(l) {
             last = l.owner.id.clone()
-            run_account(l, path, events)
+            run_account(l, roster, path, events)
         } else {
             last = ""
             wait_for_orders(FIRST_ACCOUNT_QUEUE + slot, 3_600_000)

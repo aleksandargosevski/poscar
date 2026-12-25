@@ -25,14 +25,14 @@ pub fn draw_draft(s: State, number: u32, mut v: ui.View<Msg>) {
     let .Some(at) = s.draft_position(number) else { return }
     let d = s.drafts[at]
     let p = Palette.of(s.is_dark)
-    bind_draft_keys(d, mut v)
+    bind_draft_keys(s, d, mut v)
     v.col("draft", ui.Box { h: .Fill, pad: ui.Insets { top: 34.0 }, style: v.style(ui.Style { bg: .Some(p.card) }) }) { mut v =>
-        if !d.error.is_empty() { draw_problem(d.error, p, mut v) }
+        if !d.error.is_empty() { draw_problem(d, p, mut v) }
         if s.index.accounts.len() > 1 { draw_from(s, d, p, mut v) }
-        draw_recipients(d, .To, "To", p, mut v)
+        draw_recipients(s, d, .To, "To", p, mut v)
         if d.shows_copies {
-            draw_recipients(d, .Cc, "Cc", p, mut v)
-            draw_recipients(d, .Bcc, "Bcc", p, mut v)
+            draw_recipients(s, d, .Cc, "Cc", p, mut v)
+            draw_recipients(s, d, .Bcc, "Bcc", p, mut v)
         }
         v.col("subject", ui.Box {}) { mut v =>
             v.row("entry", line_box()) { mut v =>
@@ -47,7 +47,7 @@ pub fn draw_draft(s: State, number: u32, mut v: ui.View<Msg>) {
         if d.shows_later { draw_later(s, d, p, mut v) } else { v.surface("body", EDITOR_SLOT, .Fill, .Fill) }
         draw_extras(d, p, mut v)
         draw_rule(p, mut v)
-        draw_bar(d, p, mut v)
+        draw_bar(s, d, p, mut v)
     }
 }
 
@@ -56,22 +56,18 @@ priv fn draft_msg(d: Draft, move msg: DraftMsg) -> Msg { .Draft { number: d.numb
 priv fn order(d: Draft, order: DraftOrder) -> Msg { .Draft { number: d.number, msg: .Do { order } } }
 
 /// The editor has the same keys; these work while an address or the subject is typed.
-priv fn bind_draft_keys(d: Draft, mut v: ui.View<Msg>) {
-    let shifted = ui.Mods { cmd: true, shift: true }
-    v.key(ui.KeyIn.Enter, ui.Mods { cmd: true }, order(d, .Send))
-    v.key(ui.KeyIn.Enter, shifted, order(d, .Later))
-    v.key(ui.KeyIn.Backspace, shifted, order(d, .Discard))
-    v.key(ui.KeyIn.Char { ch: 'w' }, ui.Mods { cmd: true }, order(d, .Close))
-    // With ⌘ the shell may deliver letters in either case.
-    v.key(ui.KeyIn.Char { ch: 'a' }, shifted, order(d, .Attach))
-    v.key(ui.KeyIn.Char { ch: 'A' }, shifted, order(d, .Attach))
-    v.key(ui.KeyIn.Char { ch: 'c' }, shifted, order(d, .Copies))
-    v.key(ui.KeyIn.Char { ch: 'C' }, shifted, order(d, .Copies))
-    v.key(ui.KeyIn.Char { ch: 'p' }, shifted, order(d, .Preview))
-    v.key(ui.KeyIn.Char { ch: 'P' }, shifted, order(d, .Preview))
-    v.key(ui.KeyIn.Escape, ui.Mods {}, if d.shows_later { order(d, .Later) } else if !d.suggestions.is_empty() { draft_msg(d, .CloseSuggestions) } else { order(d, .Close) })
+priv fn bind_draft_keys(s: State, d: Draft, mut v: ui.View<Msg>) {
+    for binding in s.keymap.composer {
+        if binding.chords.len() != 1 { continue }
+        for (command, usual, _) in DRAFT_COMMANDS {
+            if command != binding.command { continue }
+            let what = if usual == .Close && d.shows_later { order(d, .Later) } else if usual == .Close && !d.suggestions.is_empty() { draft_msg(d, .CloseSuggestions) } else { order(d, usual) }
+            binding.chords[0].bind(mut v) { => what.clone() }
+        }
+    }
     if d.shows_later {
         for i in 0..LATER_OPTIONS.len() { v.key(ui.KeyIn.Char { ch: '1' + i.to_u32() }, ui.Mods {}, order(d, .SendAt { option: i })) }
+        v.key(ui.KeyIn.Char { ch: '1' + LATER_OPTIONS.len().to_u32() }, ui.Mods {}, order(d, .ChooseTime))
     }
 }
 
@@ -87,10 +83,11 @@ priv fn draw_label(text: str, p: Palette, mut v: ui.View<Msg>) {
 
 priv fn draw_rule(p: Palette, mut v: ui.View<Msg>) { v.rect("rule${v.node_count()}", ui.Box { h: .Fixed(0.5), style: v.style(ui.Style { bg: .Some(p.line) }) }) }
 
-priv fn draw_problem(text: str, p: Palette, mut v: ui.View<Msg>) {
+priv fn draw_problem(d: Draft, p: Palette, mut v: ui.View<Msg>) {
     v.row("problem", ui.Box { pad: ui.Insets.xy(16.0, 9.0), gap: 8.0, align: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.srgb(245, 158, 11, 0.16)) }) }) { mut v =>
         v.system_symbol("icon", "exclamationmark.triangle.fill", 16.0, 12.0, 0, .Color { color: ui.Color.srgb(217, 119, 6, 1.0) })
-        v.text("text", text, v.style(text_style(p.ink, 13.0, ui.FACE_REGULAR)))
+        v.row("text", ui.Box {}) { mut v => v.text_box("words", d.error, .Fill, .Hug, v.style(text_style(p.ink, 13.0, ui.FACE_REGULAR))) }
+        draw_button("dismiss", "Dismiss", "", order(d, .Dismiss), p, mut v)
     }
 }
 
@@ -104,7 +101,7 @@ priv fn draw_from(s: State, d: Draft, p: Palette, mut v: ui.View<Msg>) {
 }
 
 /// Finished addresses as tokens, wrapped over as many rows as they need, then the text field.
-priv fn draw_recipients(d: Draft, line: Line, title: str, p: Palette, mut v: ui.View<Msg>) {
+priv fn draw_recipients(s: State, d: Draft, line: Line, title: str, p: Palette, mut v: ui.View<Msg>) {
     let list = d.list(line)
     let width = v.vp().w - LABEL_WIDTH - 40.0
     v.col(line_key(line), ui.Box {}) { mut v =>
@@ -130,7 +127,7 @@ priv fn draw_recipients(d: Draft, line: Line, title: str, p: Palette, mut v: ui.
             draw_label(title, p, mut v)
             v.field("field", NO_PLACEHOLDER, list.draft, field_spec(p, mut v), { move text => draft_msg(d, .Typed { line, text }) })
             bind_line_keys(d, line, mut v)
-            if line == .To && !d.shows_copies { draw_button("copies", "Cc/Bcc", "⇧⌘C", order(d, .Copies), p, mut v) }
+            if line == .To && !d.shows_copies { draw_button("copies", "Cc/Bcc", s.keymap.hint(.ToggleCcBcc), order(d, .Copies), p, mut v) }
         }
         if d.suggested_for == line { draw_suggestions(d, p, mut v) }
     }
@@ -227,24 +224,30 @@ priv fn draw_later(s: State, d: Draft, p: Palette, mut v: ui.View<Msg>) {
                 v.text("hint", "${i + 1}", v.style(text_style(p.muted, 11.0, ui.FACE_REGULAR)))
             }
         }
+        let row = v.style(ui.Style { radius: 7.0, hover_bg: .Some(p.ink.with_alpha(0.05)) })
+        v.row("choose", ui.Box { h: .Fixed(34.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(8.0, 0.0), max_w: 460.0, style: row }) { mut v =>
+            v.on_click(order(d, .ChooseTime))
+            one_line(mut v, "title", "Choose a time…", .Fill, text_style(p.ink, 13.5, ui.FACE_REGULAR))
+            v.text("hint", "${LATER_OPTIONS.len() + 1}", v.style(text_style(p.muted, 11.0, ui.FACE_REGULAR)))
+        }
         v.text("note", "Sent while Poscar is running, or the next time it starts.", v.style(text_style(p.muted, 12.0, ui.FACE_REGULAR)))
     }
 }
 
-priv fn draw_bar(d: Draft, p: Palette, mut v: ui.View<Msg>) {
+priv fn draw_bar(s: State, d: Draft, p: Palette, mut v: ui.View<Msg>) {
     v.row("bar", ui.Box { h: .Fixed(50.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
         let white = ui.Color.srgb(255, 255, 255, 1.0)
         let style = v.style(ui.Style { radius: 7.0, bg: .Some(p.unread), hover_bg: .Some(p.unread.with_alpha(0.9)) })
         v.row("send", ui.Box { w: .Hug, h: .Fixed(30.0), gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0), style }) { mut v =>
             v.on_click(order(d, .Send))
             v.text("text", "Send", v.style(text_style(white, 13.0, ui.FACE_SEMIBOLD)))
-            v.text("hint", "⌘↩", v.style(text_style(white.with_alpha(0.75), 11.0, ui.FACE_REGULAR)))
+            v.text("hint", s.keymap.hint(.Send), v.style(text_style(white.with_alpha(0.75), 11.0, ui.FACE_REGULAR)))
         }
-        draw_button("later", "Send later", "⇧⌘↩", order(d, .Later), p, mut v)
-        draw_button("attach", "Attach", "⇧⌘A", order(d, .Attach), p, mut v)
+        draw_button("later", "Send later", s.keymap.hint(.SendLater), order(d, .Later), p, mut v)
+        draw_button("attach", "Attach", s.keymap.hint(.AttachFile), order(d, .Attach), p, mut v)
         v.row("space", ui.Box {}) { mut v => v.space() }
-        draw_button("preview", if d.shows_preview { "Edit" } else { "Preview" }, "⇧⌘P", order(d, .Preview), p, mut v)
-        draw_button("discard", "Discard", "⇧⌘⌫", order(d, .Discard), p, mut v)
+        draw_button("preview", if d.shows_preview { "Edit" } else { "Preview" }, s.keymap.hint(.TogglePreview), order(d, .Preview), p, mut v)
+        draw_button("discard", "Discard", s.keymap.hint(.DiscardDraft), order(d, .Discard), p, mut v)
     }
 }
 

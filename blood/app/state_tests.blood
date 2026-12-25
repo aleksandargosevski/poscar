@@ -4,7 +4,10 @@ priv fn sample(count: i64) -> State { State.sample(count, ROW_HEIGHT * 5.0) }
 
 priv fn press(mut s: State, keys: str) {
     let cmds = ui.Cmds.new<Msg>()
-    for i in 0..keys.len() { s.update(.Key(keys.byte(i).to_u32()), mut cmds) }
+    for i in 0..keys.len() {
+        let name = if keys.byte(i) == ' ' { "space" } else { keys[i..i + 1].clone() }
+        if Chord.parse(name) is .Some(chord) { s.update(.Press { chord }, mut cmds) }
+    }
 }
 
 /// The last action the keys asked for.
@@ -90,7 +93,9 @@ test "g then a letter changes the mailbox" {
     assert s.mailbox.kind == .Archive
     press(mut s, "gx")
     assert s.mailbox.kind == .Archive
-    press(mut s, "gi1")
+    press(mut s, "gi")
+    let cmds = ui.Cmds.new<Msg>()
+    s.update(.Do { command: .GoAccount { number: 1 } }, mut cmds)
     assert s.mailbox == poscar.store.Mailbox { account: .Some(0) }
 }
 
@@ -209,4 +214,38 @@ test "quitting waits for what was just sent, unless asked twice" {
     assert s.must_quit
     s.update(.ShowWindow, mut cmds)
     assert !s.is_quitting && !s.must_quit
+}
+
+test "filters are suggested and completed in the search field" {
+    let s = sample(3)
+    s.contacts = [poscar.mail.Address { name: "Ana Petrović", email: "ana@x.rs" }, poscar.mail.Address { email: "bora@x.rs" }]
+    let cmds = ui.Cmds.new<Msg>()
+    s.update(.Typed("ponuda from:pet"), mut cmds)
+    assert s.suggestions.len() == 1 && s.suggestions[0].detail == "ana@x.rs"
+    s.update(.AcceptSuggestion { at: CHOSEN }, mut cmds)
+    assert s.query == "ponuda from:ana@x.rs " && s.suggestions.is_empty() && s.pending.search
+    s.update(.Filter { filter: "in:" }, mut cmds)
+    assert s.query == "ponuda from:ana@x.rs in:" && s.suggestions.len() == 8
+    s.update(.Suggest { step: -1 }, mut cmds)
+    assert s.suggestion == 7
+    s.update(.Typed("in:pos"), mut cmds)
+    assert s.suggestions[0].completion == "Posao"
+    s.update(.Typed("in:posao x"), mut cmds)
+    assert s.search_scope() is .Some(scope) && scope.kind is .Label { .. } && s.viewed_kind() is .Label { .. }
+    s.update(.Typed("in:nema x"), mut cmds)
+    assert s.search_scope() is .None
+    s.update(.Typed("in:inbox "), mut cmds)
+    assert s.search_scope() == .Some(poscar.store.Mailbox { kind: .Inbox })
+}
+
+test "a shortcut that is not finished gives way to the next key" {
+    let s = sample(5)
+    press(mut s, "gj")
+    assert s.selected == 1 && s.pressed.is_empty()
+    press(mut s, "g")
+    let cmds = ui.Cmds.new<Msg>()
+    s.update(.PressDone(2), mut cmds)
+    assert s.pressed.is_empty()
+    press(mut s, "g")
+    assert s.selected == 1 && s.pressed.len() == 1
 }

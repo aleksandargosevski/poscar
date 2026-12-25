@@ -4,6 +4,7 @@ namespace poscar
 pub extern service Editors {
     fn attach(draft: u32, title: [u8], body: [u8]) -> i32 = "poscar_compose_attach"
     fn detach(draft: u32) = "poscar_compose_detach"
+    fn set_keys(keys: [u8]) = "poscar_compose_set_keys"
     fn set_text(draft: u32, text: [u8]) = "poscar_compose_set_text"
     fn place(draft: u32, x: f32, y: f32, w: f32, h: f32, shows_preview: i32) = "poscar_compose_place"
     fn hide(draft: u32) = "poscar_compose_hide"
@@ -14,6 +15,7 @@ pub extern service Editors {
     fn choose_files(draft: u32) = "poscar_compose_choose_files"
     fn chosen(draft: u32, mut out: [u8]) -> u64 = "poscar_compose_chosen"
     fn ask(draft: u32, question: [u8], button: [u8], answer: [u8]) = "poscar_compose_ask"
+    fn ask_time(draft: u32) = "poscar_compose_ask_time"
     fn mime_type(extension: [u8], mut out: [u8]) -> u64 = "poscar_mime_type"
 }
 
@@ -28,6 +30,20 @@ priv fn compose_new(mut s: State, db: poscar.store.Database) needs { poscar.stor
     if s.index.accounts.is_empty() { return }
     let account = s.mailbox.account ?? 0
     let d = Draft.new(s.next_draft(), account, s.index.accounts[account.to_u64()])
+    open_draft(mut s, move d, db)?
+}
+
+/// Opens a message for a link such as `mailto:a@b.com?subject=Hi&cc=c@d.com&body=Text`.
+priv fn compose_to(mut s: State, link: Mailto, db: poscar.store.Database) needs { poscar.store.SQLite } fails { poscar.store.StorageError } {
+    if s.index.accounts.is_empty() { return }
+    let account = s.mailbox.account ?? 0
+    let d = Draft.new(s.next_draft(), account, s.index.accounts[account.to_u64()])
+    d.to = poscar.mail.Recipients.of(poscar.mail.parse_addresses(link.to))
+    d.cc = poscar.mail.Recipients.of(poscar.mail.parse_addresses(link.cc))
+    d.shows_copies = !link.cc.is_empty()
+    d.subject = link.subject.clone()
+    d.body = link.body.clone()
+    d.starts_in = if link.to.is_empty() { .To } else { .Body }
     open_draft(mut s, move d, db)?
 }
 
@@ -120,6 +136,9 @@ priv fn run_draft_orders(mut s: State, db: poscar.store.Database) needs { poscar
                 let time = s.drafts[at].asked_time
                 send_draft(mut s, at, time, true, db)?
             }
+            .ChooseTime => Editors.ask_time(number)
+            .SendWhen { time } => send_draft(mut s, at, .Some(std.num.max(time, s.now)), false, db)?
+            .Dismiss => s.drafts[at].error = ""
             .SendAt { option } => {
                 let time = later_time(option, s.now, s.zone_ms)
                 send_draft(mut s, at, .Some(time), false, db)?

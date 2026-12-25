@@ -1,0 +1,165 @@
+/// The attachment library: a row for every attachment of downloaded mail, with a small preview.
+namespace poscar.store
+
+pub shareable extern service Thumbnails {
+    fn make(data: [u8], mime_type: [u8], extension: [u8], mut out: [u8]) -> u64 = "poscar_thumbnail"
+    fn pixels(jpeg: [u8], width: u32, height: u32, mut out: [u8]) -> i32 = "poscar_thumbnail_pixels"
+}
+
+pub struct FileRecord {
+    pub id: i64
+    pub message: i64
+    /// Which of the message's attachments it is.
+    pub index: u64
+    pub filename: str
+    pub kind: str
+    pub size: u64
+    pub date: i64
+    pub sender: str
+    pub subject: str
+    pub has_preview: bool
+}
+
+pub struct FileFilter { pub text: str = "", pub kind: str = "", pub account: str = "" }
+
+/// Name in the database, title and icon.
+pub const FILE_KINDS: [(str, str, str); 7] = [
+    ("image", "Images", "photo"), ("pdf", "PDFs", "doc.richtext"), ("document", "Documents", "doc.text"), ("spreadsheet", "Spreadsheets", "tablecells")
+    ("presentation", "Presentations", "rectangle.on.rectangle"), ("archive", "Archives", "doc.zipper"), ("other", "Other", "doc")
+]
+
+priv const EXTENSIONS: [(str, str); 7] = [
+    ("pdf", " pdf ")
+    ("image", " png jpg jpeg gif webp heic heif tif tiff bmp svg ico avif ")
+    ("spreadsheet", " xls xlsx xlsm csv tsv numbers ods ")
+    ("presentation", " ppt pptx key odp ")
+    ("archive", " zip rar 7z gz tgz tar bz2 xz ")
+    ("document", " doc docx pages odt rtf txt md html htm xml json log ics vcf eml ")
+    ("other", "")
+]
+
+priv const MAX_FILES: i64 = 600
+priv const PREVIEW_BYTES: u64 = 400_000
+/// Making a preview of something bigger takes too long.
+priv const MAX_PREVIEWED: u64 = 40_000_000
+
+/// By extension, and by what the sender says when that tells nothing.
+pub fn file_kind(filename: str, mime_type: str) -> str {
+    let extension = extension_of(filename)
+    for (kind, extensions) in EXTENSIONS {
+        if !extension.is_empty() && extensions.contains(" $extension ") { return kind.clone() }
+    }
+    let mime = std.text.lower(mime_type)
+    if mime == "application/pdf" { return "pdf" }
+    if mime.starts_with("image/") { return "image" }
+    if mime.starts_with("text/") { return "document" }
+    "other"
+}
+
+pub fn extension_of(filename: str) -> str {
+    let dot: Option<u64> = try filename.rfind(".")
+    if dot is .Some(at) { std.text.lower(filename[at + 1..].clone()) } else { "" }
+}
+
+/// Files of the next messages that have none listed yet, newest first. Returns the messages
+/// it went through; none means that all are done.
+pub fn index_files(db: Database, limit: i64) -> Vec<i64> needs { SQLite, Thumbnails, poscar.mail.Charsets } fails { StorageError } {
+    let waiting: Vec<(i64, str, str, str, str)> = []
+    {
+        let query = db.query("SELECT id, accountId, date, CASE WHEN fromName <> '' THEN fromName ELSE fromEmail END, subject FROM message WHERE hasBody = 1 AND hasAttachments = 1 AND attachmentsIndexed = 0 ORDER BY date DESC LIMIT ?", [.Int(limit)])?
+        defer query.finish()
+        while query.next()? { waiting.push((query.int(0), query.text(1), query.text(2), query.text(3), query.text(4))) }
+    }
+    for (id, account, date, sender, subject) in waiting {
+        let raw = body(db, id)?
+        let message = poscar.mail.Message.parse(raw)
+        let rows: Vec<Vec<Value>> = []
+        for i in 0..message.attachments.len() {
+            let a = message.attachments[i]
+            if !message.shows(a) { continue }
+            let preview = preview_of(a, raw)
+            rows.push([
+                .Int(id), .Int(i.to_i64()), .Text(account.clone()), .Text(a.filename.clone()), .Text(a.mime_type.clone()), .Text(file_kind(a.filename, a.mime_type)), .Int(a.size.to_i64())
+                .Text(date.clone()), .Text(sender.clone()), .Text(subject.clone()), if preview.is_empty() { .Null } else { .Blob(preview) }
+            ])
+        }
+        db.write { =>
+            let _ = db.execute("DELETE FROM attachment WHERE messageRowId = ?", [.Int(id)])?
+            for row in rows { let _ = db.execute("INSERT INTO attachment (messageRowId, attachmentIndex, accountId, filename, mimeType, kind, size, date, sender, subject, thumbnail) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", row)? }
+            let _ = db.execute("UPDATE message SET attachmentsIndexed = 1 WHERE id = ?", [.Int(id)])?
+        }?
+    }
+    let ids: Vec<i64> = []
+    for (id, _, _, _, _) in waiting { ids.push(id) }
+    ids
+}
+
+/// A JPEG, empty when there is no preview.
+priv fn preview_of(a: poscar.mail.Attachment, raw: [u8]) -> Vec<u8> needs { Thumbnails } {
+    let kind = file_kind(a.filename, a.mime_type)
+    if (kind != "image" && kind != "pdf") || a.size > MAX_PREVIEWED { return [] }
+    let buffer = std.bytes.Bytes.zeroed(PREVIEW_BYTES)
+    let len = Thumbnails.make(a.data(raw), a.mime_type, extension_of(a.filename), mut buffer.slice_mut(0, PREVIEW_BYTES))
+    buffer.truncate(len)
+    buffer.into_vec()
+}
+
+pub fn load_files(db: Database, filter: FileFilter) -> Vec<FileRecord> needs { SQLite } fails { StorageError } {
+    let sql = "SELECT id, messageRowId, attachmentIndex, filename, kind, size, date, sender, subject, thumbnail IS NOT NULL FROM attachment WHERE 1"
+    let values: Vec<Value> = []
+    if !filter.kind.is_empty() {
+        sql.push(" AND kind = ?")
+        values.push(.Text(filter.kind.clone()))
+    }
+    if !filter.account.is_empty() {
+        sql.push(" AND accountId = ?")
+        values.push(.Text(filter.account.clone()))
+    }
+    let text = filter.text.trim()
+    if !text.is_empty() {
+        sql.push(" AND (filename LIKE ? OR sender LIKE ? OR subject LIKE ?)")
+        for _ in 0..3 { values.push(.Text("%${text.replace("%", "")}%")) }
+    }
+    sql.push(" ORDER BY date DESC, id LIMIT $MAX_FILES")
+    let query = db.query(sql, values)?
+    defer query.finish()
+    let out: Vec<FileRecord> = []
+    while query.next()? {
+        out.push(FileRecord {
+            id: query.int(0), message: query.int(1), index: query.int(2).to_u64(), filename: query.text(3), kind: query.text(4), size: query.int(5).to_u64()
+            date: parse_date(query.text(6)), sender: query.text(7), subject: query.text(8), has_preview: query.bool(9)
+        })
+    }
+    out
+}
+
+/// How many files there are of each of `FILE_KINDS`.
+pub fn count_files(db: Database, account: str) -> Vec<u64> needs { SQLite } fails { StorageError } {
+    let out: Vec<u64> = []
+    for (kind, _, _) in FILE_KINDS {
+        out.push(db.number("SELECT count(*) FROM attachment WHERE kind = ?1 AND (?2 = '' OR accountId = ?2)", [.Text(kind.clone()), .Text(account.clone())])?.to_u64())
+    }
+    out
+}
+
+/// The JPEG of a file, empty when it has none.
+pub fn load_preview(db: Database, id: i64) -> Vec<u8> needs { SQLite } fails { StorageError } {
+    let query = db.query("SELECT COALESCE(thumbnail, x'') FROM attachment WHERE id = ?", [.Int(id)])?
+    defer query.finish()
+    if query.next()? { query.bytes(0) } else { [] }
+}
+
+/// The previews of a message's attachments, by their index.
+pub fn message_previews(db: Database, message: i64) -> Vec<(u64, Vec<u8>)> needs { SQLite } fails { StorageError } {
+    let query = db.query("SELECT attachmentIndex, thumbnail FROM attachment WHERE messageRowId = ? AND thumbnail IS NOT NULL", [.Int(message)])?
+    defer query.finish()
+    let out: Vec<(u64, Vec<u8>)> = []
+    while query.next()? { out.push((query.int(0).to_u64(), query.bytes(1))) }
+    out
+}
+
+test "tells kinds of files apart" {
+    for (name, mime, kind) in [("Ponuda.PDF", "application/octet-stream", "pdf"), ("a.heic", "", "image"), ("bez nastavka", "image/png", "image"), ("t.xlsx", "application/zip", "spreadsheet"), ("a.b.zip", "", "archive"), ("x", "text/plain", "document"), ("firmware.bin", "application/octet-stream", "other")] {
+        assert file_kind(name, mime) == kind
+    }
+}

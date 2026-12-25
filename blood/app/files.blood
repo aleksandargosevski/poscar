@@ -1,0 +1,150 @@
+/// The attachment library on screen: a grid of cards.
+namespace poscar
+
+pub const FILE_MARGIN: f32 = 22.0
+pub const FILE_GAP: f32 = 16.0
+pub const CARD_HEIGHT: f32 = 190.0
+pub const PREVIEW_HEIGHT: f32 = 124.0
+priv const CARD_WIDTH: f32 = 170.0
+/// Above the grid: the search field and the kinds.
+pub const FILES_TOP: f32 = 146.0
+
+pub struct Files {
+    pub filter: poscar.store.FileFilter = poscar.store.FileFilter {}
+    pub list: Vec<poscar.store.FileRecord> = []
+    /// For each of `FILE_KINDS`.
+    pub counts: Vec<u64> = []
+    pub selected: u64 = 0
+    pub offset: f32 = 0.0
+    /// Previews in the window's memory, with the width they were made for.
+    pub images: Map<i64, (u32, ui.ImageId)> = Map.new()
+}
+
+@derive(Eq)
+pub enum FilesMsg {
+    Typed { text: str }
+    Kind { kind: str }
+    /// The next account, or all of them after the last.
+    NextAccount
+    Select { row: u64 }
+    Open { row: u64 }
+    Save { row: u64 }
+    /// The conversation the file came with.
+    ShowMessage { row: u64 }
+}
+
+/// What the main loop does with a file.
+@derive(Copy, Eq)
+pub enum FileUse { Open, Save }
+
+pub fn State.show_files(mut s: State) {
+    s.close()
+    s.shows_queue = false
+    s.is_typing = false
+    if !s.query.is_empty() {
+        s.query = ""
+        s.start_list()
+    }
+    if s.files is .None { s.files = .Some(Files {}) }
+    s.pending.files = true
+}
+
+pub fn State.change_files(mut s: State, change: |mut Files| -> ()) {
+    let .Some(files) = std.mem.replace(mut s.files, .None) else { return }
+    change(mut files)
+    s.files = .Some(move files)
+}
+
+pub fn State.update_files(mut s: State, move msg: FilesMsg) {
+    let .Some(files) = s.files else { return }
+    let accounts: Vec<str> = [""]
+    for a in s.index.accounts { accounts.push(a.id.clone()) }
+    match move msg {
+        .Typed { text } => {
+            s.is_typing = true
+            s.refilter { mut f => f.filter.text = text.clone() }
+        }
+        .Kind { kind } => s.refilter { mut f => f.filter.kind = kind.clone() }
+        .NextAccount => {
+            let next: u64 = 0
+            for i in 0..accounts.len() { if accounts[i] == files.filter.account { next = (i + 1) % accounts.len() } }
+            s.refilter { mut f => f.filter.account = accounts[next].clone() }
+        }
+        .Select { row } => s.change_files { mut f => f.selected = row }
+        .Open { row } => s.use_file(row, .Open)
+        .Save { row } => s.use_file(row, .Save)
+        .ShowMessage { row } => if row < files.list.len() {
+            let message = files.list[row].message
+            s.files = .None
+            s.reveal(message)
+        }
+    }
+}
+
+priv fn State.refilter(mut s: State, change: |mut Files| -> ()) {
+    s.change_files(change)
+    s.change_files { mut f =>
+        f.selected = 0
+        f.offset = 0.0
+    }
+    s.pending.files = true
+}
+
+priv fn State.use_file(mut s: State, row: u64, how: FileUse) {
+    s.change_files { mut f => f.selected = row }
+    s.pending.file = .Some((row, how))
+}
+
+/// Keys of the grid: arrows or hjkl move, ↩ opens and `o` saves. Returns whether it was one.
+pub fn State.press_in_files(mut s: State, chord: Chord) -> bool {
+    let .Some(files) = s.files else { return false }
+    if s.is_typing || !s.pressed.is_empty() || files.list.is_empty() || chord.cmd || chord.ctrl || chord.opt || chord.shift { return false }
+    let columns = s.file_columns().to_i64()
+    let step: i64 = match chord.key {
+        "right" | "l" => 1
+        "left" | "h" => -1
+        "down" | "j" => columns
+        "up" | "k" => -columns
+        "enter" => {
+            s.use_file(files.selected, .Open)
+            return true
+        }
+        "o" => {
+            s.use_file(files.selected, .Save)
+            return true
+        }
+        _ => return false
+    }
+    let target = std.num.clamp(files.selected.to_i64() + step, 0, files.list.len().to_i64() - 1).to_u64()
+    let offset = files.offset
+    s.change_files { mut f => f.selected = target }
+    let top = (target / s.file_columns()).to_f32() * (CARD_HEIGHT + FILE_GAP)
+    let height = s.files_height()
+    if top < offset { s.scroll_files(top) } else if top + CARD_HEIGHT + FILE_GAP > offset + height { s.scroll_files(top + CARD_HEIGHT + FILE_GAP - height) }
+    true
+}
+
+pub fn State.scroll_files(mut s: State, offset: f32) {
+    let .Some(files) = s.files else { return }
+    let rows = (files.list.len() + s.file_columns() - 1) / s.file_columns()
+    let most = std.num.max(rows.to_f32() * (CARD_HEIGHT + FILE_GAP) - s.files_height(), 0.0)
+    s.change_files { mut f => f.offset = std.num.clamp(offset, 0.0, most) }
+}
+
+pub fn State.content_width(s: State) -> f32 { std.num.max(s.window_width - if s.hides_sidebar { 0.0 } else { s.preferences.sidebar_width }, 300.0) }
+pub fn State.files_height(s: State) -> f32 { std.num.max(s.list_height + LIST_TOP - FILES_TOP, CARD_HEIGHT) }
+pub fn State.file_columns(s: State) -> u64 { std.num.max(((s.content_width() - 2.0 * FILE_MARGIN + FILE_GAP) / (CARD_WIDTH + FILE_GAP)).to_u64(), 1) }
+
+pub fn State.card_width(s: State) -> f32 {
+    let columns = s.file_columns().to_f32()
+    (s.content_width() - 2.0 * FILE_MARGIN - FILE_GAP * (columns - 1.0)) / columns
+}
+
+/// The files in view.
+pub fn State.visible_files(s: State) -> (u64, u64) {
+    let .Some(files) = s.files else { return (0, 0) }
+    let row = CARD_HEIGHT + FILE_GAP
+    let first = (files.offset / row).to_u64() * s.file_columns()
+    let count = ((s.files_height() / row).to_u64() + 2) * s.file_columns()
+    (std.num.min(first, files.list.len()), std.num.min(first + count, files.list.len()))
+}

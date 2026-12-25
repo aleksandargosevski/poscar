@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
 #import <UserNotifications/UserNotifications.h>
+#import "poscar_keys.h"
 
 void poscar_post_event(NSString *event);
 NSWindow *poscar_main_window(void);
@@ -72,6 +73,9 @@ static OSStatus on_hot_key(EventHandlerCallRef next, EventRef event, void *conte
     NSAppleEventManager *events = NSAppleEventManager.sharedAppleEventManager;
     [events setEventHandler:self andSelector:@selector(quit:) forEventClass:kCoreEventClass andEventID:kAEQuitApplication];
     [events setEventHandler:self andSelector:@selector(show:) forEventClass:kCoreEventClass andEventID:kAEReopenApplication];
+    [events setEventHandler:self andSelector:@selector(openURL:) forEventClass:kInternetEventClass andEventID:kAEGetURL];
+    [NSApp addObserver:self forKeyPath:@"effectiveAppearance" options:0 context:NULL];
+    [poscar_main_window() setFrameAutosaveName:@"PoscarMain"];
     [NSWorkspace.sharedWorkspace.notificationCenter addObserverForName:NSWorkspaceDidWakeNotification object:nil queue:NSOperationQueue.mainQueue
         usingBlock:^(NSNotification *note) { post(@"wake"); }];
 
@@ -103,6 +107,16 @@ static OSStatus on_hot_key(EventHandlerCallRef next, EventRef event, void *conte
     self.item.button.image = status_image(unread);
     self.item.button.accessibilityLabel = unread ? [NSString stringWithFormat:@"Pošćar, %u unread", unread] : @"Pošćar";
     NSApp.dockTile.badgeLabel = unread ? @(unread).stringValue : nil;
+}
+
+- (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object change:(NSDictionary *)change context:(void *)context { post(@"redraw"); }
+
+// A mailto: link from another app, in hex since it may hold any character.
+- (void)openURL:(NSAppleEventDescriptor *)event {
+    NSData *url = [[event paramDescriptorForKeyword:keyDirectObject].stringValue dataUsingEncoding:NSUTF8StringEncoding];
+    NSMutableString *hex = [NSMutableString new];
+    for (NSUInteger i = 0; i < url.length; i++) [hex appendFormat:@"%02x", ((const uint8_t *)url.bytes)[i]];
+    post([@"mail/" stringByAppendingString:hex]);
 }
 
 - (void)show:(id)sender { post(@"show"); }
@@ -149,13 +163,53 @@ void poscar_system_menu_bar(int32_t is_on) {
     shared.item = nil;
 }
 
-void poscar_system_hot_key(int32_t is_on) {
+// Takes a chord such as `ctrl+opt+m`, or nothing for none. Returns 0 when it cannot be had.
+int32_t poscar_system_hot_key(const uint8_t *chord, size_t len) {
     static EventHotKeyRef key;
     if (key) UnregisterEventHotKey(key);
     key = NULL;
-    if (!is_on) return;
-    OSStatus status = RegisterEventHotKey(kVK_ANSI_M, controlKey | optionKey, (EventHotKeyID){ HOT_KEY_SIGNATURE, 1 }, GetApplicationEventTarget(), 0, &key);
-    if (status != noErr) NSLog(@"Poscar: ⌃⌥M is taken by another app (%d)", (int)status);
+    if (len == 0) return 1;
+    uint32_t code, modifiers;
+    if (!poscar_hot_key_code(text(chord, len), &code, &modifiers)) return 0;
+    return RegisterEventHotKey(code, modifiers, (EventHotKeyID){ HOT_KEY_SIGNATURE, 1 }, GetApplicationEventTarget(), 0, &key) == noErr;
+}
+
+// Without a Dock icon the app also has no menu bar and is not among those ⌘⇥ goes through.
+void poscar_system_dock(int32_t is_on) {
+    NSApplicationActivationPolicy policy = is_on ? NSApplicationActivationPolicyRegular : NSApplicationActivationPolicyAccessory;
+    if (NSApp.activationPolicy == policy) return;
+    NSWindow *front = NSApp.keyWindow;
+    [NSApp setActivationPolicy:policy];
+    // Changing it hides the windows.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!front) return;
+        [NSApp activateIgnoringOtherApps:YES];
+        [front makeKeyAndOrderFront:nil];
+    });
+}
+
+// 1 when allowed, 0 when not and -1 while it is not known.
+int32_t poscar_system_notifications_allowed(void) {
+    static int32_t allowed = -1;
+    [center() getNotificationSettingsWithCompletionHandler:^(UNNotificationSettings *settings) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            int32_t now = settings.authorizationStatus == UNAuthorizationStatusAuthorized || settings.authorizationStatus == UNAuthorizationStatusProvisional;
+            if (now == allowed) return;
+            allowed = now;
+            post(@"redraw");
+        });
+    }];
+    return allowed;
+}
+
+// A setting of the Swift app as text, empty when it was never changed.
+uint64_t poscar_system_swift_setting(const uint8_t *name, size_t name_len, uint8_t *out, size_t cap) {
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue((__bridge CFStringRef)text(name, name_len), (__bridge CFStringRef)SWIFT_VERSION));
+    if (!value) return 0;
+    NSData *data = [[value description] dataUsingEncoding:NSUTF8StringEncoding];
+    size_t len = MIN(cap, data.length);
+    memcpy(out, data.bytes, len);
+    return len;
 }
 
 void poscar_system_notification_settings(void) {

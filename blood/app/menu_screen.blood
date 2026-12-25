@@ -19,7 +19,7 @@ pub fn draw_menu(s: State, p: Palette, mut v: ui.View<Msg>) {
             let style = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.card), border_w: 1.0, border: .Some(p.line), radius: PANEL_RADIUS, shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: 0.18 })
             v.col("panel", ui.Box { w: .Fixed(if is_wide { std.num.min(v.vp().w - 60.0, 940.0) } else { MENU_WIDTH }), h: .Hug, style }) { mut v =>
                 v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseMenu)
-                if is_wide { draw_shortcuts(menu, p, mut v) } else { draw_choices(menu, p, mut v) }
+                if is_wide { draw_shortcuts(s, p, mut v) } else { draw_choices(menu, p, mut v) }
             }
         }
     }
@@ -73,22 +73,23 @@ priv fn bind_menu_keys(mut v: ui.View<Msg>) {
 }
 
 /// Which groups stand in each column.
-priv const SHORTCUT_COLUMNS: [[str; 3]; 3] = [["Move", "Conversation", "Write"], ["Organize", "Select", "Mail"], ["Go to", "", ""]]
+priv const SHORTCUT_COLUMNS: [[Group; 2]; 3] = [[.Navigation, .Compose], [.Actions, .App], [.GoTo, .Composer]]
 
-priv fn draw_shortcuts(menu: Menu, p: Palette, mut v: ui.View<Msg>) {
+priv fn draw_shortcuts(s: State, p: Palette, mut v: ui.View<Msg>) {
     v.key(ui.KeyIn.Char { ch: '?' }, ui.Mods { shift: true }, .CloseMenu)
     v.row("columns", ui.Box { gap: 36.0, pad: ui.Insets.all(24.0) }) { mut v =>
         for i in 0..SHORTCUT_COLUMNS.len() {
-            v.col_ix(i, ui.Box { gap: 5.0 }) { mut v =>
+            v.col_ix(i, ui.Box { gap: 3.0 }) { mut v =>
                 for group in SHORTCUT_COLUMNS[i] {
-                    if group.is_empty() { continue }
-                    v.row(group, ui.Box { h: .Fixed(26.0), align: .Center }) { mut v => v.text("name", group, v.style(text_style(p.ink, 13.0, ui.FACE_SEMIBOLD))) }
-                    for j in 0..menu.all.len() {
-                        let item = menu.all[j]
-                        if item.detail != group || item.hint.is_empty() { continue }
+                    v.row(group_name(group), ui.Box { h: .Fixed(26.0), align: .Center }) { mut v => v.text("name", group_name(group), v.style(text_style(p.ink, 13.0, ui.FACE_SEMIBOLD))) }
+                    for j in 0..COMMANDS.len() {
+                        let info = COMMANDS[j]
+                        let hint = s.keymap.hint(info.command)
+                        if info.group != group || hint.is_empty() { continue }
+                        if info.command is .GoAccount { number } && number.to_u64() > s.index.accounts.len() { continue }
                         v.row_ix(j, ui.Box { h: .Fixed(18.0), gap: 8.0 }) { mut v =>
-                            one_line(mut v, "title", item.title, .Fill, text_style(p.muted, 12.5, ui.FACE_REGULAR))
-                            v.text("hint", item.hint, v.style(text_style(p.ink, 12.5, ui.FACE_MEDIUM)))
+                            one_line(mut v, "title", info.title, .Fill, text_style(p.muted, 12.5, ui.FACE_REGULAR))
+                            v.text("hint", hint, v.style(text_style(p.ink, 12.5, ui.FACE_MEDIUM)))
                         }
                     }
                 }

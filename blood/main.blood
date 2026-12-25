@@ -12,6 +12,8 @@ pub extern service WebViews {
     fn cover(x: f32, y: f32, w: f32, h: f32, radius: f32, is_modal: i32) = "poscar_web_cover"
     fn focus(message: u32) = "poscar_web_focus"
     fn scroll(pages: f32) = "poscar_web_scroll"
+    fn record_keys(is_on: i32) = "poscar_record_keys"
+    fn set_typing(is_on: i32) = "poscar_set_typing"
     fn is_dark() -> i32 = "poscar_is_dark"
     fn open_file(path: [u8], reveals: i32) -> i32 = "poscar_open_file"
 }
@@ -19,7 +21,10 @@ pub extern service WebViews {
 pub extern service System {
     fn start() -> i32 = "poscar_system_start"
     fn set_menu_bar(is_on: i32) = "poscar_system_menu_bar"
-    fn set_hot_key(is_on: i32) = "poscar_system_hot_key"
+    fn set_hot_key(chord: [u8]) -> i32 = "poscar_system_hot_key"
+    fn set_dock(is_on: i32) = "poscar_system_dock"
+    fn notifications_allowed() -> i32 = "poscar_system_notifications_allowed"
+    fn swift_setting(name: [u8], mut out: [u8]) -> u64 = "poscar_system_swift_setting"
     fn open_notifications() = "poscar_system_notification_settings"
     fn ask(question: [u8], detail: [u8], button: [u8], answer: [u8]) = "poscar_system_ask"
     fn ask_password(title: [u8], help: [u8]) = "poscar_system_ask_password"
@@ -39,7 +44,7 @@ priv const PROBE_TIMEOUT_MS: u64 = 20_000
 /// when left out. No two copies of Poscar may use one at the same time.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Random } {
     let args = std.os.args()
-    provide { poscar.store.SQLite, poscar.net.Sockets, poscar.net.Queues, poscar.sync.Secrets, poscar.smtp.Streams, Editors, poscar.mail.Charsets, WebViews, System, ui.WindowHost, std.tasks.PoolTasks } {
+    provide { poscar.store.SQLite, poscar.store.Thumbnails, poscar.net.Sockets, poscar.net.Queues, poscar.sync.Secrets, poscar.smtp.Streams, Editors, poscar.mail.Charsets, WebViews, System, ui.WindowHost, std.tasks.PoolTasks } {
         try {
             if args.len() == 3 && args[0] == "--probe" {
                 probe(args[1], std.num.parse_u64(args[2])?.to_u16())?

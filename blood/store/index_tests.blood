@@ -88,7 +88,8 @@ test "shows trashed messages only in Trash or when nothing else is left" {
         assert trash.len() == 2
         assert index.messages(trash[0].id, .Trash).len() == 1
         assert index.messages(trash[0].id, .Inbox).len() == 2
-        let found = index.list_of([8])
+        assert index.list_of([8, 5], Mailbox {}).len() == 1
+        let found = index.list_of([8], Mailbox { kind: .Everywhere })
         assert found.len() == 1
         assert index.messages(found[0].id, .Everywhere).len() == 1
     }

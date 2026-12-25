@@ -2,7 +2,6 @@
 namespace poscar
 
 pub const READER_SLOT: u32 = 1
-priv const SIDEBAR_WIDTH: f32 = 236.0
 priv const MARGIN: f32 = 32.0
 pub const TOAST_RADIUS: f32 = 9.0
 
@@ -37,12 +36,12 @@ pub fn declare_windows(s: State, mut shell: ui.app.Shell<Win, Msg>, web_events: 
         theme: if s.is_dark { .Dark } else { .Light }
     })
     shell.on_close(.Hide)
-    shell.on_change { info => Msg.Resized(info.h) }
+    shell.on_change { info => Msg.Resized { width: info.w, height: info.h } }
     shell.fd(web_events, .WebEvent)
     shell.fd(sync_events, .SyncEvent)
     // Keeps "3m ago" right.
     shell.every("tick", std.time.seconds(30), .Tick)
-    if !s.toast.is_empty() { shell.every("toast ${s.toast_number}", std.time.seconds(5), .ToastDone(s.toast_number)) }
+    if !s.toast.is_empty() { shell.every("toast ${s.toast_number}", std.time.seconds(if s.is_toast_error { 8 } else { 5 }), .ToastDone(s.toast_number)) }
     if s.settings is .Some(_) {
         shell.window_with(Win.Settings, SETTINGS_TITLE, ui.app.WindowSpec {
             kind: .Standard { initial_size: ui.app.Size.new(800.0, 680.0), min: .Some(ui.app.Size.new(720.0, 640.0)), close: .Ask }
@@ -72,13 +71,15 @@ priv fn draw_mail(s: State, mut v: ui.View<Msg>) {
     bind_keys(s, mut v)
     v.stack("root", ui.Box { h: .Fill }) { mut v =>
         v.row("window", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.canvas) }) }) { mut v =>
-            draw_sidebar(s, p, mut v)
+            if !s.hides_sidebar { draw_sidebar(s, p, mut v) }
             if s.is_open {
                 v.surface("reader", READER_SLOT, .Fill, .Fill)
             } else {
                 v.col("main", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-                    draw_search(s, p, mut v)
-                    if s.shows_queue { draw_queue(s, p, mut v) } else { draw_list(s, p, mut v) }
+                    if s.files is .Some(_) { return draw_files(s, p, mut v) }
+                draw_search(s, p, mut v)
+                    draw_suggestions_for_search(s, p, mut v)
+                if s.shows_queue { draw_queue(s, p, mut v) } else { draw_list(s, p, mut v) }
                 }
                 v.on_input { move event =>
                     if event.kind is .Wheel { dy, precise, .. } { .Send(.Scroll(if precise { dy } else { dy * 3.0 })) } else { .Pass }
@@ -90,42 +91,51 @@ priv fn draw_mail(s: State, mut v: ui.View<Msg>) {
     }
 }
 
+priv const FILE_KEYS: [str; 10] = ["left", "right", "up", "down", "h", "j", "k", "l", "enter", "o"]
+
 priv fn bind_keys(s: State, mut v: ui.View<Msg>) {
     // The menu has keys of its own.
     if s.menu is .Some(_) { return }
-    v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, .OpenMenu { mode: .Actions })
-    v.key(ui.KeyIn.Char { ch: 'p' }, ui.Mods { cmd: true }, .OpenMenu { mode: .Commands })
-    v.key(ui.KeyIn.Char { ch: 'w' }, ui.Mods { cmd: true }, .Hide)
-    v.key(ui.KeyIn.Char { ch: ',' }, ui.Mods { cmd: true }, .Settings { msg: .Open })
-    v.key(ui.KeyIn.Escape, ui.Mods {}, .Escape)
-    v.key(ui.KeyIn.Enter, ui.Mods {}, .Enter)
-    v.key(ui.KeyIn.Char { ch: 'f' }, ui.Mods { cmd: true }, .Key('/'))
-    for i in 0..10u32 { v.key(ui.KeyIn.Char { ch: '0' + i }, ui.Mods { cmd: true }, .Key('0' + i)) }
-    v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods { cmd: true }, .CheckMail)
-    v.key(ui.KeyIn.Down, ui.Mods {}, .Key('j'))
-    v.key(ui.KeyIn.Up, ui.Mods {}, .Key('k'))
-    // While a search is typed, letters belong to the field.
-    if s.is_typing { return }
-    v.key(ui.KeyIn.Space, ui.Mods {}, .Key(' '))
-    let plain = "gjknpoluhi/satdezcrfxvy"
-    for i in 0..plain.len() { v.key(ui.KeyIn.Char { ch: plain.byte(i).to_u32() }, ui.Mods {}, .Key(plain.byte(i).to_u32())) }
-    let shifted = "G!#JKIUL*?"
-    for i in 0..shifted.len() { v.key(ui.KeyIn.Char { ch: shifted.byte(i).to_u32() }, ui.Mods { shift: true }, .Key(shifted.byte(i).to_u32())) }
+    if s.is_typing { v.key(ui.KeyIn.Enter, ui.Mods {}, .Enter) }
+    let bound: Set<str> = Set.new()
+    for binding in s.keymap.mail {
+        for chord in binding.chords {
+            // While a search is typed, letters belong to the field.
+            if (s.is_typing && !chord.works_while_typing()) || !bound.insert(chord.text()) { continue }
+            chord.bind(mut v) { => Msg.Press { chord: chord.clone() } }
+        }
+    }
+    if s.files is .Some(_) {
+        // The grid's keys, whatever the user's own shortcuts are.
+        for name in FILE_KEYS {
+            let chord = Chord { key: name.clone() }
+            if !s.is_typing && bound.insert(chord.text()) { chord.bind(mut v) { => Msg.Press { chord: chord.clone() } } }
+        }
+        return
+    }
+    v.key(ui.KeyIn.Down, ui.Mods {}, .Do { command: .NextThread })
+    v.key(ui.KeyIn.Up, ui.Mods {}, .Do { command: .PreviousThread })
 }
 
 priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
-    let box = ui.Box { w: .Fixed(SIDEBAR_WIDTH), h: .Fill, gap: 2.0, pad: ui.Insets { left: 12.0, top: 52.0, right: 12.0 }, style: v.style(ui.Style { bg: .Some(p.sidebar) }) }
+    let box = ui.Box { w: .Fixed(s.preferences.sidebar_width), h: .Fill, gap: 2.0, pad: ui.Insets { left: 12.0, top: 52.0, right: 12.0 }, style: v.style(ui.Style { bg: .Some(p.sidebar) }) }
     v.col("sidebar", box) { mut v =>
         draw_scope(s, p, mut v, 0, "All Accounts", .None)
         for i in 0..s.index.accounts.len() {
             draw_scope(s, p, mut v, i + 1, s.index.accounts[i].email, .Some(i.to_u32()))
+        }
+        v.row("files", side_row(p, mut v, s.files is .Some(_))) { mut v =>
+            v.on_click(.Do { command: .GoAttachments })
+            v.system_symbol("icon", "paperclip", 18.0, 13.0, 0, .Color { color: p.muted })
+            one_line(mut v, "name", "Attachments", .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
+            v.text("hint", s.keymap.hint(.GoAttachments), v.style(text_style(p.muted, 11.0, ui.FACE_REGULAR)))
         }
         if !s.queued.is_empty() {
             v.row("queue", side_row(p, mut v, s.shows_queue)) { mut v =>
                 v.on_click(.ShowQueue)
                 v.system_symbol("icon", "clock", 18.0, 13.0, 0, .Color { color: p.muted })
                 one_line(mut v, "name", "Scheduled  ${s.queued.len()}", .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
-                v.text("hint", "g o", v.style(text_style(p.muted, 11.0, ui.FACE_REGULAR)))
+                v.text("hint", s.keymap.hint(.GoScheduled), v.style(text_style(p.muted, 11.0, ui.FACE_REGULAR)))
             }
         }
         v.space()
@@ -137,7 +147,7 @@ priv fn draw_sidebar(s: State, p: Palette, mut v: ui.View<Msg>) {
 priv fn draw_scope(s: State, p: Palette, mut v: ui.View<Msg>, number: u64, title: str, account: Option<u32>) {
     let is_focused = s.mailbox.account == account
     let color = if account is .Some(i) { ui.Color.from_rgb(s.index.accounts[i.to_u64()].color, 1.0) } else { p.muted }
-    let hint = if number < 10 { "⌘$number" } else { "" }
+    let hint = if number == 0 { s.keymap.hint(.GoUnified) } else if number < 10 { s.keymap.hint(.GoAccount { number: number.to_u32() }) } else { "" }
     v.row_at("scope", number, side_row(p, mut v, false)) { mut v =>
         v.on_click(.ShowAccount(account))
         v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { bg: .Some(color), corners: .Circle }) })
@@ -152,29 +162,29 @@ priv fn draw_scope(s: State, p: Palette, mut v: ui.View<Msg>, number: u64, title
             v.on_click(.OpenMenu { mode: .GoToLabel })
             v.system_symbol("icon", "tag", 18.0, 13.0, 0, .Color { color: p.muted })
             one_line(mut v, "name", s.index.folders[folder.to_u64()].name, .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
-            v.text("hint", "g l", v.style(text_style(p.muted, 11.0, ui.FACE_REGULAR)))
+            v.text("hint", s.keymap.hint(.GoLabel), v.style(text_style(p.muted, 11.0, ui.FACE_REGULAR)))
         }
     }
     for i in 0..MAILBOXES.len() {
-        let (kind, name, icon, keys) = MAILBOXES[i]
-        let is_shown = s.query.is_empty() && !s.shows_queue && s.mailbox.kind == kind
+        let (kind, name, icon, command) = MAILBOXES[i]
+        let is_shown = s.query.is_empty() && !s.shows_queue && s.files is .None && s.mailbox.kind == kind
         v.row_at("mailbox", i, side_row(p, mut v, is_shown)) { mut v =>
             v.on_click(.Show(poscar.store.Mailbox { account, kind }))
             v.system_symbol("icon", icon, 18.0, 13.0, 0, .Color { color: p.muted })
             one_line(mut v, "name", name, .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
-            v.text("hint", keys, v.style(text_style(p.muted, 11.0, ui.FACE_REGULAR)))
+            v.text("hint", s.keymap.hint(command), v.style(text_style(p.muted, 11.0, ui.FACE_REGULAR)))
         }
     }
 }
 
-priv const MAILBOXES: [(poscar.store.Kind, str, str, str); 7] = [
-    (.Inbox, "Inbox", "tray", "g i")
-    (.Starred, "Starred", "star", "g s")
-    (.Sent, "Sent", "paperplane", "g t")
-    (.Drafts, "Drafts", "doc", "g d")
-    (.Archive, "All Mail", "archivebox", "g a")
-    (.Spam, "Spam", "xmark.octagon", "g !")
-    (.Trash, "Trash", "trash", "g #")
+priv const MAILBOXES: [(poscar.store.Kind, str, str, Command); 7] = [
+    (.Inbox, "Inbox", "tray", .GoInbox)
+    (.Starred, "Starred", "star", .GoStarred)
+    (.Sent, "Sent", "paperplane", .GoSent)
+    (.Drafts, "Drafts", "doc", .GoDrafts)
+    (.Archive, "All Mail", "archivebox", .GoAllMail)
+    (.Spam, "Spam", "xmark.octagon", .GoSpam)
+    (.Trash, "Trash", "trash", .GoTrash)
 ]
 
 pub fn side_row(p: Palette, mut v: ui.View<Msg>, is_selected: bool) -> ui.Box {
@@ -194,13 +204,41 @@ priv fn draw_badge(p: Palette, mut v: ui.View<Msg>, count: u64) {
 priv fn draw_search(s: State, p: Palette, mut v: ui.View<Msg>) {
     v.col("top", ui.Box { h: .Fixed(LIST_TOP), pad: ui.Insets { left: MARGIN, top: 44.0, right: MARGIN } }) { mut v =>
         let style = v.style(ui.Style { bg: .Some(p.card), radius: 10.0, border_w: 0.5, border: .Some(p.line), color: .Some(p.ink), font: ui.Font.sized(13.5, ui.FACE_REGULAR) })
-        v.field("search", "Search all mail  /", s.query, ui.FieldSpec { h: .Fixed(36.0), style }, { move text => Msg.Typed(move text) })
+        v.field("search", "Search all mail  ${s.keymap.hint(.Search)}", s.query, ui.FieldSpec { h: .Fixed(36.0), style }, { move text => Msg.Typed(move text) })
+        if !s.suggestions.is_empty() {
+            v.on_key(ui.KeyIn.Down, ui.Mods {}, .Suggest { step: 1 })
+            v.on_key(ui.KeyIn.Up, ui.Mods {}, .Suggest { step: -1 })
+            v.on_key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { ctrl: true }, .Suggest { step: 1 })
+            v.on_key(ui.KeyIn.Char { ch: 'p' }, ui.Mods { ctrl: true }, .Suggest { step: -1 })
+            v.on_key(ui.KeyIn.Tab, ui.Mods {}, .AcceptSuggestion { at: CHOSEN })
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .AcceptSuggestion { at: CHOSEN })
+            v.on_key(ui.KeyIn.Escape, ui.Mods {}, .CloseSuggestions)
+        }
+    }
+}
+
+/// People and folders for the filter being typed, between the field and the list.
+priv fn draw_suggestions_for_search(s: State, p: Palette, mut v: ui.View<Msg>) {
+    if s.suggestions.is_empty() || !s.is_typing { return }
+    v.col("suggestions", ui.Box { pad: ui.Insets { left: MARGIN, right: MARGIN, bottom: 8.0 } }) { mut v =>
+        for i in 0..s.suggestions.len() {
+            let one = s.suggestions[i]
+            let base = ui.Style { radius: 7.0, hover_bg: .Some(p.ink.with_alpha(0.04)) }
+            let style = v.style(if i == s.suggestion { base.with_bg(p.ink.with_alpha(0.08)) } else { base })
+            v.row_ix(i, ui.Box { h: .Fixed(30.0), gap: 10.0, align: .Center, pad: ui.Insets.xy(10.0, 0.0), style }) { mut v =>
+                v.on_click(.AcceptSuggestion { at: i })
+                v.system_symbol("icon", if one.icon.is_empty() { "person" } else { one.icon }, 18.0, 12.0, 0, .Color { color: p.muted })
+                v.text("title", one.title, v.style(text_style(p.ink, 13.0, ui.FACE_REGULAR)))
+                one_line(mut v, "detail", one.detail, .Fill, text_style(p.muted, 13.0, ui.FACE_REGULAR))
+                if i == s.suggestion { v.text("hint", "⇥", v.style(text_style(p.muted, 11.0, ui.FACE_MEDIUM))) }
+            }
+        }
     }
 }
 
 priv fn draw_list(s: State, p: Palette, mut v: ui.View<Msg>) {
     if s.rows.is_empty() {
-        let text = if s.query.is_empty() { "All done here" } else { "No results" }
+        let text = if s.query.is_empty() { "All done here" } else { if s.searching > 0 { "Searching…" } else { "No results" } }
         v.row("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
             v.text("text", text, v.style(text_style(p.muted, 17.0, ui.FACE_REGULAR)))
         }
@@ -273,11 +311,11 @@ priv fn draw_thread(s: State, p: Palette, mut v: ui.View<Msg>, row: u64, positio
 priv fn draw_toast(s: State, p: Palette, mut v: ui.View<Msg>) {
     if s.toast.is_empty() && s.checked.is_empty() { return }
     let text = if s.toast.is_empty() { "${s.checked.len()} selected" } else { s.toast.clone() }
-    let hint = if s.toast.is_empty() { "⌘K  actions" } else if s.can_undo_toast { "z  undo" } else { "" }
+    let hint = if s.toast.is_empty() { "${s.keymap.hint(.ShowActions)}  actions" } else if s.can_undo_toast { "${s.keymap.hint(.Undo)}  undo" } else { "" }
     let style = v.style(ui.Style { bg: .Some(p.ink), radius: TOAST_RADIUS })
     // Layers take every key and click below them unless told otherwise.
     let line = v.style(ui.Style { overlay: true, blocks_input: false })
-    v.row("toast-line", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Center, pad: ui.Insets { left: SIDEBAR_WIDTH, bottom: 14.0 }, style: line }) { mut v =>
+    v.row("toast-line", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .Center, pad: ui.Insets { left: if s.hides_sidebar { 0.0 } else { s.preferences.sidebar_width }, bottom: 14.0 }, style: line }) { mut v =>
         v.row("toast", ui.Box { w: .Hug, h: .Fixed(32.0), max_w: 700.0, gap: 12.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style }) { mut v =>
             v.text("text", text, v.style(text_style(p.canvas, 13.0, ui.FACE_MEDIUM)))
             if !hint.is_empty() { v.text("hint", hint, v.style(text_style(p.canvas.with_alpha(0.6), 12.0, ui.FACE_REGULAR))) }

@@ -1,0 +1,111 @@
+/// Searches such as `from:ana to:marko in:sent ponuda`. Gmail gets the text as typed; other
+/// servers and the local index get what it means.
+namespace poscar.store
+
+priv const SEARCH_LIMIT: i64 = 500
+
+pub struct SearchQuery {
+    pub words: Vec<str> = []
+    pub from: Vec<str> = []
+    pub to: Vec<str> = []
+    /// Folders or labels, as typed.
+    pub folders: Vec<str> = []
+}
+
+pub fn SearchQuery.parse(text: str) -> SearchQuery {
+    let q = SearchQuery {}
+    for token in tokens(text) {
+        let lower = std.text.lower(token)
+        let colon: Option<u64> = try token.find(":")
+        if colon is .Some(at) && at + 1 < token.len() {
+            let value = token[at + 1..].clone()
+            match lower[0..at] {
+                "from" => q.from.push(value)
+                "to" => q.to.push(value)
+                "in" => q.folders.push(value)
+                // Gmail's other operators (has:, label:) only make sense on its server.
+                _ => {}
+            }
+        }
+        if !token.contains(":") { q.words.push(token.clone()) }
+    }
+    q
+}
+
+/// Whether nothing but a folder is asked for.
+pub fn SearchQuery.is_empty(q: SearchQuery) -> bool { q.words.is_empty() && q.from.is_empty() && q.to.is_empty() }
+
+/// Words, keeping `from:"Ana Petrović"` together without its quotes.
+priv fn tokens(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let current = std.bytes.Bytes.new()
+    let is_quoted = false
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '"' {
+            is_quoted = !is_quoted
+        } else if (c == ' ' || c == '\t') && !is_quoted {
+            if current.len() > 0 { out.push(std.text.from_utf8_lossy(current.view_range(0, current.len()))) }
+            current.clear()
+        } else {
+            current.push_byte(c)
+        }
+    }
+    if current.len() > 0 { out.push(std.text.from_utf8_lossy(current.view_range(0, current.len()))) }
+    out
+}
+
+/// The mailbox `in:` means with this name, following Gmail: `.None` for the user's own labels.
+pub fn standard_kind(name: str) -> Option<Kind> {
+    match std.text.lower(name) {
+        "inbox" => .Some(.Inbox)
+        "sent" | "sentmail" => .Some(.Sent)
+        "draft" | "drafts" => .Some(.Drafts)
+        "starred" | "flagged" => .Some(.Starred)
+        "spam" | "junk" => .Some(.Spam)
+        "trash" | "bin" | "deleted" => .Some(.Trash)
+        "archive" | "allmail" | "all-mail" => .Some(.Archive)
+        "anywhere" | "all" => .Some(.Everywhere)
+        _ => .None
+    }
+}
+
+/// Row ids of messages with words starting like every word, and from and to these people.
+pub fn search(db: Database, q: SearchQuery) -> Vec<i64> needs { SQLite } fails { StorageError } {
+    if q.is_empty() { return [] }
+    let sql = "SELECT id FROM message WHERE hidden = 0"
+    let values: Vec<Value> = []
+    for (people, columns) in [(q.from.clone(), "(fromEmail LIKE ? ESCAPE '\\' OR fromName LIKE ? ESCAPE '\\')"), (q.to.clone(), "(toAddresses LIKE ? ESCAPE '\\' OR ccAddresses LIKE ? ESCAPE '\\')")] {
+        for person in people {
+            sql.push(" AND $columns")
+            let pattern = "%${person.replace("\\", "").replace("%", "\\%").replace("_", "\\_")}%"
+            values.push(.Text(pattern.clone()))
+            values.push(.Text(pattern))
+        }
+    }
+    let words = match_pattern(q.words)
+    if !words.is_empty() {
+        sql.push(" AND id IN (SELECT rowid FROM message_fts WHERE message_fts MATCH ?)")
+        values.push(.Text(words))
+    }
+    sql.push(" ORDER BY date DESC LIMIT $SEARCH_LIMIT")
+    let query = db.query(sql, values)?
+    defer query.finish()
+    let ids: Vec<i64> = []
+    while query.next()? { ids.push(query.int(0)) }
+    ids
+}
+
+/// Quotes each word, so that nothing typed is read as FTS5 syntax.
+priv fn match_pattern(words: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for word in words { out.push("\"${word.replace("\"", "")}\"*") }
+    std.text.join(out, " ")
+}
+
+test "reads filters, quotes and words" {
+    let q = SearchQuery.parse("From:ana to:\"Marko P\" in:sent  ponuda has:attachment \"čaj ok\" to:")
+    assert q.from == ["ana"] && q.to == ["Marko P"] && q.folders == ["sent"] && q.words == ["ponuda", "čaj ok"]
+    assert SearchQuery.parse("in:sent").is_empty() && !SearchQuery.parse("x").is_empty()
+    assert match_pattern(["a\"b", "c*"]) == "\"ab\"* \"c*\"*"
+}

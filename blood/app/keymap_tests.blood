@@ -1,0 +1,39 @@
+namespace poscar
+
+priv fn pressed(text: str) -> Vec<Chord> { parse_keys(text) ?? [] }
+
+test "reads chords the way the Swift app writes them" {
+    for (text, same, hint) in [("cmd+shift+a", "shift+cmd+a", "⇧⌘A"), ("cmd+K", "shift+cmd+k", "⇧⌘K"), ("shift+o", "O", "O"), ("#", "#", "#"), ("shift+space", "shift+space", "⇧space"), ("Return", "enter", "↩"), ("cmd++", "cmd++", "⌘+"), ("+", "+", "+"), ("alt+m", "opt+m", "⌥M")] {
+        assert Chord.parse(text) is .Some(c) && c.text() == same && c.hint() == hint
+    }
+    for bad in ["", "hyper+a", "cmd+", "ab"] { assert Chord.parse(bad) is .None }
+}
+
+test "every command's own keys can be read, and none is taken twice" {
+    for (preset, _, _) in PRESETS {
+        let k = Keymap.of(preset, Map.new())
+        for info in COMMANDS {
+            for keys in k.keys_of(info) { assert parse_keys(keys) is .Some(_) }
+            assert k.conflicts(info).is_empty()
+        }
+    }
+}
+
+test "presets and the user's own keys" {
+    let k = Keymap.read("{\"preset\":\"vim\",\"bindings\":{\"archive\":[\"y y\",\"cmd+e\"],\"removeLabel\":[],\"nonsense\":[\"a\"],\"spam\":[\"hyper+x\"]}}")
+    assert k.preset == .Vim && k.warnings.len() == 2
+    assert look_up(k.mail, pressed("y y")) is .Found(.Archive)
+    assert look_up(k.mail, pressed("y")) is .Started
+    assert look_up(k.mail, pressed("e")) is .Nothing && look_up(k.mail, pressed("!")) is .Nothing
+    assert look_up(k.mail, pressed("d d")) is .Found(.Trash)
+    assert look_up(k.composer, pressed("cmd+enter")) is .Found(.Send)
+    assert k.hint(.Archive) == "y y" && k.hint(.RemoveLabel) == ""
+    let again = Keymap.read(k.text())
+    assert again.changed == k.changed && again.warnings.is_empty()
+    assert Keymap.of(.Superhuman, Map.new()).hint(.GoScheduled) == "g h"
+    assert Keymap.of(.Gmail, Map.new()).hint(.Label) == "l"
+    assert Keymap.read("nonsense").warnings.len() == 1
+    let both: Map<str, Vec<str>> = Map.new()
+    both.insert("archive", ["s"])
+    assert Keymap.of(.Vim, both).conflicts(command_info(.Archive)) == ["Star"]
+}

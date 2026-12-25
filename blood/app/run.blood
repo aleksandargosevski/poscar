@@ -7,7 +7,7 @@ priv const FIRST_LOAD: u64 = 2_000
 /// Bigger conversations are not prepared ahead; they would make the list stutter.
 priv const PRELOAD_MAX_BYTES: i64 = 3_000_000
 
-priv fn run(directory: str, logs_timing: bool, is_offline: bool) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, poscar.sync.Secrets, poscar.smtp.Streams, Editors, WebViews, System, ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { poscar.store.StorageError, std.sys.IoError, std.Malformed, std.json.Bad } {
+priv fn run(directory: str, logs_timing: bool, is_offline: bool) needs { poscar.store.SQLite, poscar.store.Thumbnails, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, poscar.sync.Secrets, poscar.smtp.Streams, Editors, WebViews, System, ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { poscar.store.StorageError, std.sys.IoError, std.Malformed, std.json.Bad } {
     let started = std.sys.Clock.now()
     std.sys.Fs.make_dir_all(directory)?
     let state = State { index: poscar.store.Index.of([]), stored: read_accounts(directory)?, preferences: read_preferences(directory) }
@@ -36,7 +36,7 @@ priv fn run(directory: str, logs_timing: bool, is_offline: bool) needs { poscar.
         let sender = fork {
             if !is_offline { poscar.sync.run_sender(roster, path, events) }
         }
-        let setup = fork { poscar.sync.run_setup(jobs, events) }
+        let setup = fork { poscar.sync.run_setup(jobs, path, events) }
         let slots = if is_offline { 0 } else { poscar.sync.MAX_ACCOUNTS.to_u64() }
         let workers = fork {
             std.tasks.for_n_unordered(slots, std.num.max(slots, 1)) { i => poscar.sync.run_slot(i.to_u32(), roster, path, events) }
@@ -59,7 +59,7 @@ priv fn run(directory: str, logs_timing: bool, is_offline: bool) needs { poscar.
     }
 }
 
-priv fn run_window(mut state: State, db: poscar.store.Database, directory: str, roster: std.sync.Mutex<poscar.sync.Roster>, jobs: std.sync.Channel<poscar.sync.Job>, events: std.sync.Channel<poscar.sync.Event>, logs_timing: bool, started: u64) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Queues, poscar.sync.Secrets, Editors, WebViews, System, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { poscar.store.StorageError } {
+priv fn run_window(mut state: State, db: poscar.store.Database, directory: str, roster: std.sync.Mutex<poscar.sync.Roster>, jobs: std.sync.Channel<poscar.sync.Job>, events: std.sync.Channel<poscar.sync.Event>, logs_timing: bool, started: u64) needs { poscar.store.SQLite, poscar.store.Thumbnails, poscar.mail.Charsets, poscar.net.Queues, poscar.sync.Secrets, Editors, WebViews, System, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { poscar.store.StorageError } {
     let runner = ui.app.Runner.open<Win, Msg>()
     defer runner.close()
     let web_events = WebViews.start(if logs_timing { 1 } else { 0 })
@@ -70,6 +70,8 @@ priv fn run_window(mut state: State, db: poscar.store.Database, directory: str, 
     let last_cover: u64 = 0
     let last_unread: u64 = 0
     let is_started = false
+    state.keymap = read_keymap(keymap_path())
+    Editors.set_keys(composer_keys(state.keymap))
     state.has_google = poscar.sync.Secrets.has_google() != 0
     // Without an account there is nothing else to do.
     if state.stored.is_empty() { state.update_settings(.Open) }
@@ -77,7 +79,7 @@ priv fn run_window(mut state: State, db: poscar.store.Database, directory: str, 
         // The menu it adds to comes with the first window.
         if !is_started && System.start() != 0 {
             is_started = true
-            apply_preferences(state)
+            apply_preferences(mut state)
         }
         place_reader(state, mut runner)
         // What covers the reading pane is known once it is drawn.
@@ -97,11 +99,21 @@ priv fn run_window(mut state: State, db: poscar.store.Database, directory: str, 
             System.front()
             runner.invalidate_all()
         }
-        if work(mut state, db, logs_timing)? { runner.invalidate_all() }
+        if work(mut state, db, roster, logs_timing)? { runner.invalidate_all() }
         if !state.draft_orders.is_empty() {
             run_draft_orders(mut state, db)?
             runner.invalidate_all()
         }
+        WebViews.set_typing(if state.is_typing || state.menu is .Some(_) { 1 } else { 0 })
+        let is_dark = WebViews.is_dark() != 0
+        let notifications = if state.settings is .Some(_) { System.notifications_allowed() } else { state.notifications }
+        if is_dark != state.is_dark || notifications != state.notifications {
+            state.is_dark = is_dark
+            state.notifications = notifications
+            runner.invalidate_all()
+            runner.wake_now()
+        }
+        load_previews(mut state, db, mut runner)?
         tend_signature(mut state, mut runner)
         if !state.settings_orders.is_empty() {
             run_settings_orders(mut state, directory, roster, jobs)?
@@ -147,6 +159,33 @@ priv fn take_events(mut s: State, events: std.sync.Channel<poscar.sync.Event>, l
                     is_changed = is_changed || !s.problem_of(id).is_empty()
                     s.set_problem(id, "")
                 }
+                .FilesListed { messages } => {
+                    if s.files is .Some(_) { s.pending.files = true }
+                    // Previews for what is being read.
+                    let shown = if s.is_open { s.index.messages(s.threads[s.selected].id, s.viewed_kind()) } else { [] }
+                    for position in shown {
+                        if messages.contains(s.index.entries[position.to_u64()].id) {
+                            s.page_version += 1
+                            s.pending.open = true
+                            break
+                        }
+                    }
+                }
+                .Found { number, messages, problem } => if number == s.search_number && s.searching > 0 {
+                    s.searching -= 1
+                    let is_new = false
+                    for id in messages {
+                        if !s.found.contains(id) {
+                            s.found.push(id)
+                            is_new = true
+                        }
+                    }
+                    if is_new { s.relist_after([s.selected_message() ?? -1]) }
+                    // Mail from the server is listed once the index has it.
+                    if is_new { poscar.net.Queues.push(poscar.sync.LOADER_QUEUE, 0) }
+                    if !problem.is_empty() { s.complain(problem) }
+                    is_changed = true
+                }
                 .Setup { outcome } => {
                     s.finish_try(outcome)
                     is_changed = true
@@ -169,7 +208,7 @@ priv fn take_events(mut s: State, events: std.sync.Channel<poscar.sync.Event>, l
                 }
                 .NotSent { outbox } => {
                     s.undoable.retain { entry => entry != .Send(outbox) }
-                    s.say("A message was not sent")
+                    s.complain("A message was not sent")
                     s.pending.reopen = .Some(outbox)
                     s.show_window()
                     is_changed = true
@@ -177,7 +216,7 @@ priv fn take_events(mut s: State, events: std.sync.Channel<poscar.sync.Event>, l
                 .Problem { account, text } => if !text.is_empty() {
                     if account.to_u64() < s.slots.len() { s.set_problem(s.slots[account.to_u64()].clone(), text) }
                     s.status = text.clone()
-                    s.say(move text)
+                    s.complain(text)
                     is_changed = true
                 }
                 .Loaded { index, revision, roster } => {
@@ -199,7 +238,7 @@ priv fn take_events(mut s: State, events: std.sync.Channel<poscar.sync.Event>, l
 }
 
 /// Does what the last input asked for. Returns whether the window has to be drawn again.
-priv fn work(mut s: State, db: poscar.store.Database, logs_timing: bool) -> bool needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Queues, WebViews, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { poscar.store.StorageError } {
+priv fn work(mut s: State, db: poscar.store.Database, roster: std.sync.Mutex<poscar.sync.Roster>, logs_timing: bool) -> bool needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Queues, WebViews, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { poscar.store.StorageError } {
     let todo = std.mem.replace(mut s.pending, Pending {})
     tell_time(mut s)
     let is_changed = false
@@ -241,13 +280,41 @@ priv fn work(mut s: State, db: poscar.store.Database, logs_timing: bool) -> bool
         s.say(SENDING_TOAST.clone())
         is_changed = true
     }
+    if todo.files && s.files is .Some(files) {
+        let list = poscar.store.load_files(db, files.filter)?
+        let counts = poscar.store.count_files(db, files.filter.account)?
+        s.change_files { mut f =>
+            f.selected = std.num.min(f.selected, if list.is_empty() { 0 } else { list.len() - 1 })
+            f.list = list.clone()
+            f.counts = counts.clone()
+        }
+        is_changed = true
+    }
+    if todo.file is .Some(chosen) && s.files is .Some(files) && chosen.0 < files.list.len() {
+        let file = files.list[chosen.0]
+        open_attachment(mut s, file.message, file.index, chosen.1 == .Save, db)?
+        is_changed = true
+    }
+    if todo.open_files { open_all_files(mut s, db)? }
+    if todo.contacts && s.contacts.is_empty() { s.contacts = poscar.store.load_contacts(db)? }
     if todo.close { WebViews.hide() }
     if todo.scroll_pages != 0.0 { WebViews.scroll(todo.scroll_pages) }
     if todo.focus is .Some(message) { WebViews.focus(message.to_u32()) }
     if todo.search {
         let from = std.sys.Clock.now()
-        s.found = poscar.store.search(db, s.query)?
+        if s.contacts.is_empty() { s.contacts = poscar.store.load_contacts(db)? }
+        s.found = poscar.store.search(db, poscar.store.SearchQuery.parse(s.query))?
         s.start_list()
+        s.search_number += 1
+        s.searching = 0
+        if s.asks_servers {
+            s.searching = s.index.accounts.len()
+            roster.with { mut r =>
+                r.search = s.query.trim()
+                r.search_number = s.search_number
+            }
+            for a in s.index.accounts { poscar.net.Queues.push(poscar.sync.FIRST_ACCOUNT_QUEUE + a.slot, poscar.sync.SEARCH) }
+        }
         if logs_timing { std.sys.Stdio.eprintln("search: ${s.threads.len()} conversations in ${elapsed(from)}") }
         is_changed = true
     }
@@ -363,7 +430,7 @@ priv fn page_key(s: State, position: u64) -> u64 {
         .Trash | .Spam => 1
         _ => 0
     }
-    (latest.id.to_u64() << 14) | (s.missing(position).len() & 63) << 8 | (s.threads[position].count.to_u64() & 63) << 2 | scope << 1 | images
+    (latest.id.to_u64() << 22) | (s.page_version & 255) << 14 | (s.missing(position).len() & 63) << 8 | (s.threads[position].count.to_u64() & 63) << 2 | scope << 1 | images
 }
 
 /// Whether the conversation can be prepared without a noticeable pause.
@@ -387,6 +454,7 @@ priv fn prepare(mut s: State, position: u64, db: poscar.store.Database) -> bool 
         owner = s.index.accounts[entry.account.to_u64()].email.clone()
         let raw = poscar.store.body(db, entry.id)?
         let recipients = poscar.mail.parse_addresses(entry.to)
+        recipients.append_move(poscar.mail.parse_addresses(poscar.store.copies(db, entry.id)?))
         items.push(poscar.render.Item {
             id: entry.id
             from: poscar.mail.Address { name: entry.from_name.clone(), email: entry.from_email.clone() }
@@ -394,7 +462,8 @@ priv fn prepare(mut s: State, position: u64, db: poscar.store.Database) -> bool 
             date: long_date(entry.date, s.zone_ms)
             snippet: entry.snippet.clone()
             seen: entry.seen
-            body: if raw.is_empty() { .Missing } else { body_of(raw, entry.id) }
+            body: if raw.is_empty() { .Missing } else { body_of(raw, entry.id, poscar.store.message_previews(db, entry.id)?) }
+            folder: folder_tag(s, entry)
         })
     }
     let subject = s.index.entries[s.threads[position].latest.to_u64()].subject
@@ -403,12 +472,25 @@ priv fn prepare(mut s: State, position: u64, db: poscar.store.Database) -> bool 
     false
 }
 
-priv fn body_of(raw: [u8], id: i64) -> poscar.render.Body needs { poscar.mail.Charsets } {
+/// Search shows mail from Trash and Spam too, so those messages say where they are.
+priv fn folder_tag(s: State, entry: poscar.store.Entry) -> str {
+    if s.viewed_kind() is .Trash | .Spam { return "" }
+    match s.index.folders[entry.folder.to_u64()].role {
+        .Trash => "Trash"
+        .Junk => "Spam"
+        _ => ""
+    }
+}
+
+priv fn body_of(raw: [u8], id: i64, previews: Vec<(u64, Vec<u8>)>) -> poscar.render.Body needs { poscar.mail.Charsets } {
     let message = poscar.mail.Message.parse(raw)
     let files: Vec<poscar.render.File> = []
     for i in 0..message.attachments.len() {
         let a = message.attachments[i]
-        if message.shows(a) { files.push(poscar.render.File { id: i, name: a.filename.clone(), size: a.size }) }
+        if !message.shows(a) { continue }
+        let preview: Vec<u8> = []
+        for (index, jpeg) in previews { if index == i { preview = jpeg.clone() } }
+        files.push(poscar.render.File { id: i, name: a.filename.clone(), size: a.size, preview })
     }
     .Ready { document: poscar.render.Document.of(message, raw, id), is_plain: message.html is .None, files }
 }
@@ -428,6 +510,8 @@ priv fn open_events(mut s: State, db: poscar.store.Database) needs { poscar.net.
             let number = (std.num.parse_u64(parts[3]) ?? 0).to_u32()
             if number == SIGNATURE_EDITOR && parts[4] == "close" {
                 s.update_settings(.Close)
+            } else if parts[4].starts_with("at-") {
+                s.draft_orders.push((number, .SendWhen { time: std.num.parse_i64(parts[4][3..]) ?? s.now }))
             } else if order_named(parts[4]) is .Some(order) {
                 s.draft_orders.push((number, order))
             }
@@ -436,8 +520,9 @@ priv fn open_events(mut s: State, db: poscar.store.Database) needs { poscar.net.
             match parts[3] {
                 "show" => s.update(.ShowWindow, mut cmds)
                 "quit" => s.update(.Quit, mut cmds)
-                "check" => s.update(.CheckMail, mut cmds)
+                "check" => s.pending.check_mail = true
                 "compose" => s.pending.compose = true
+                "mail" => if Mailto.parse(std.text.from_utf8_lossy(std.text.from_hex(parts[parts.len() - 1]) ?? [])) is .Some(link) { compose_to(mut s, link, db)? }
                 "settings" => s.update(.Settings { msg: .Open }, mut cmds)
                 "remove" => s.remove_account()
                 "password" => s.take_password(typed_password())
@@ -446,18 +531,51 @@ priv fn open_events(mut s: State, db: poscar.store.Database) needs { poscar.net.
                 "wake" => order_check(s)
                 _ => {}
             }
+        } else if parts.len() == 4 && parts[2] == "keys" {
+            s.record(std.text.from_utf8_lossy(std.text.from_hex(parts[3]) ?? []))
+        } else if event == "poscar://keys-done" {
+            s.finish_recording()
         } else if event == "poscar://crashed" {
             s.pending.open = s.is_open
         } else if parts.len() == 5 && (parts[2] == "attachment" || parts[2] == "save-attachment") {
             let message = std.num.parse_i64(parts[3]) ?? 0
             let index = std.num.parse_u64(parts[4]) ?? 0
-            open_attachment(message, index, parts[2] == "save-attachment", db)?
+            open_attachment(mut s, message, index, parts[2] == "save-attachment", db)?
         }
     }
 }
 
 priv fn order_check(s: State) needs { poscar.net.Queues } {
     for a in s.index.accounts { poscar.net.Queues.push(poscar.sync.FIRST_ACCOUNT_QUEUE + a.slot, poscar.sync.CHECK_MAIL) }
+}
+
+/// Uploads previews of the files in view, a few in each turn.
+priv fn load_previews(mut s: State, db: poscar.store.Database, mut runner: ui.app.Runner<Win, Msg>) needs { poscar.store.SQLite, poscar.store.Thumbnails, ui.WindowHost } fails { poscar.store.StorageError } {
+    let .Some(files) = s.files else { return }
+    let width = (s.card_width() * 2.0).to_u32()
+    let height = (PREVIEW_HEIGHT * 2.0).to_u32()
+    let (first, end) = s.visible_files()
+    let left: u64 = 6
+    // Previews to make: the file and the image it has in another size.
+    let missing: Vec<(i64, ui.ImageId)> = []
+    for i in first..end {
+        let file = files.list[i]
+        let old = files.images.get_cloned(file.id)
+        if !file.has_preview || (old is .Some(image) && image.0 == width) { continue }
+        missing.push((file.id, if old is .Some(known) { known.1 } else { ui.ImageId.none() }))
+    }
+    for (id, old) in missing {
+        if left == 0 { return runner.wake_now() }
+        left -= 1
+        let size = width.to_u64() * height.to_u64() * 4
+        let pixels = std.bytes.Bytes.zeroed(size)
+        // One that cannot be read is remembered as none, so it is not tried again.
+        let is_made = poscar.store.Thumbnails.pixels(poscar.store.load_preview(db, id)?, width, height, mut pixels.slice_mut(0, size)) != 0
+        let image = ui.ImageId.none()
+        if is_made { let _ = runner.with_window(.Main) { mut w => image = w.replace_image(old, pixels.view_range(0, size), width.to_u64(), height.to_u64()) } }
+        s.change_files { mut f => f.images.insert(id, (width, image)) }
+        runner.invalidate_all()
+    }
 }
 
 priv fn typed_password() -> str needs { System } {
@@ -484,20 +602,32 @@ priv fn order_named(name: str) -> Option<DraftOrder> {
     }
 }
 
+/// Opens every file of the focused message of the open conversation.
+priv fn open_all_files(mut s: State, db: poscar.store.Database) needs { poscar.store.SQLite, poscar.mail.Charsets, WebViews, std.sys.Fs, std.sys.Env } fails { poscar.store.StorageError } {
+    let messages = if s.selected < s.threads.len() { s.index.messages(s.threads[s.selected].id, s.viewed_kind()) } else { [] }
+    if s.focused >= messages.len() { return }
+    let id = s.index.entries[messages[s.focused].to_u64()].id
+    let message = poscar.mail.Message.parse(poscar.store.body(db, id)?)
+    if message.visible_count() == 0 { return s.say("No attachments") }
+    for i in 0..message.attachments.len() {
+        if message.shows(message.attachments[i]) { open_attachment(mut s, id, i, false, db)? }
+    }
+}
+
 /// Saves the attachment to Downloads and shows it there, or opens a temporary copy.
-priv fn open_attachment(message: i64, index: u64, is_saved: bool, db: poscar.store.Database) needs { poscar.store.SQLite, poscar.mail.Charsets, WebViews, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { poscar.store.StorageError } {
+priv fn open_attachment(mut s: State, message: i64, index: u64, is_saved: bool, db: poscar.store.Database) needs { poscar.store.SQLite, poscar.mail.Charsets, WebViews, std.sys.Fs, std.sys.Env } fails { poscar.store.StorageError } {
     let raw = poscar.store.body(db, message)?
     let parsed = poscar.mail.Message.parse(raw)
-    if index >= parsed.attachments.len() { return }
+    if index >= parsed.attachments.len() { return s.complain("The message of this attachment is no longer stored") }
     let attachment = parsed.attachments[index]
     let root = if is_saved { std.path.join(std.sys.Env.var("HOME") ?? "/", "Downloads") } else { std.path.join(std.sys.Env.var("TMPDIR") ?? "/tmp", "Poscar/$message-$index") }
     try {
         std.sys.Fs.make_dir_all(root)?
         let path = free_path(root, safe_filename(attachment.filename), is_saved)
         std.sys.Fs.write(path, attachment.data(raw))?
-        if WebViews.open_file(path, if is_saved { 1 } else { 0 }) == 0 { std.sys.Stdio.eprintln("No app opens $path") }
+        if WebViews.open_file(path, if is_saved { 1 } else { 0 }) == 0 { s.complain("No app opens ${attachment.filename}") } else if is_saved { s.say("Saved ${path[(path.rfind("/") ?? 0) + 1..]} to Downloads") }
     } catch {
-        std.sys.IoError { path, .. } => std.sys.Stdio.eprintln("Could not write $path")
+        std.sys.IoError { path, .. } => s.complain("Could not write $path")
     }
 }
 

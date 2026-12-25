@@ -184,16 +184,16 @@ pub fn Index.list(index: Index, mailbox: Mailbox) -> Vec<Thread> {
     index.summarize(is_member, mailbox.kind)
 }
 
-/// Threads of the messages with these row ids, newest first.
-pub fn Index.list_of(index: Index, ids: Vec<i64>) -> Vec<Thread> {
+/// Threads of the messages with these row ids that are in the mailbox, newest first.
+pub fn Index.list_of(index: Index, ids: Vec<i64>, mailbox: Mailbox) -> Vec<Thread> {
     let is_member = Vec.filled<bool>(index.threads.len(), false)
     for id in ids {
         if index.positions.get_cloned(id) is .Some(position) {
-            let thread = index.entries[position.to_u64()].thread.to_u64()
-            is_member[thread] = true
+            let entry = index.entries[position.to_u64()]
+            if index.is_viewed(entry, mailbox) && index.is_in(entry, mailbox.kind) { is_member[entry.thread.to_u64()] = true }
         }
     }
-    index.summarize(is_member, .Everywhere)
+    index.summarize(is_member, mailbox.kind)
 }
 
 /// Unread threads in the inbox of `account`, or of all accounts.

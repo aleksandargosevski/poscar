@@ -34,7 +34,11 @@ pub enum Event {
     /// The message waits in the outbox with the reason.
     NotSent { outbox: i64 }
     OutboxChanged
+    /// What an account's server found, as row ids, or why it did not.
+    Found { number: u64, messages: Vec<i64>, problem: str }
     Setup { outcome: Outcome }
+    /// These messages have their attachments in the library now.
+    FilesListed { messages: Vec<i64> }
     NewMail { account: u32, messages: Vec<News> }
 }
 
@@ -64,6 +68,8 @@ pub const SEND_ACTIONS: i64 = -2
 /// Ends the thread, also the loader's.
 /// The account was changed or removed.
 pub const RELOAD: i64 = -3
+/// The roster has a search for the server.
+pub const SEARCH: i64 = -4
 
 /// The only host reached without TLS and the keychain: a test server on this Mac.
 pub const TEST_HOST: str = "127.0.0.1"
@@ -94,13 +100,14 @@ priv struct Worker {
     is_check_due: bool = true
     wanted: Vec<i64> = []
     is_stopping: bool = false
+    is_searching: bool = false
     checked_at: i64 = 0
     /// Unread messages that came into the inbox and are still to be announced.
     news: Vec<i64> = []
 }
 
 /// Keeps one account up to date until it is told to reload.
-priv fn run_account(login: Login, path: str, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, Secrets, std.sys.Poll, std.sys.Clock } {
+priv fn run_account(login: Login, roster: std.sync.Mutex<Roster>, path: str, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, Secrets, std.sys.Poll, std.sys.Clock } {
     let number = login.slot
     let db = try { poscar.store.open_mail(path)? } catch {
         poscar.store.StorageError { message } => return report(events, .Problem { account: number, text: message })
@@ -111,7 +118,7 @@ priv fn run_account(login: Login, path: str, events: std.sync.Channel<Event>) ne
     loop {
         let from = now_ms()
         let awake_from = std.sys.Clock.now()
-        let problem = w.stay_connected(events)
+        let problem = w.stay_connected(roster, events)
         if w.is_stopping { return }
         // This clock stands still while the Mac sleeps; no connection survives that for long.
         let slept_ms = now_ms() - from - ((std.sys.Clock.now() - awake_from) / 1_000_000).to_i64()
@@ -124,6 +131,10 @@ priv fn run_account(login: Login, path: str, events: std.sync.Channel<Event>) ne
         if now_ms() - from > 60_000 { retry_ms = FIRST_RETRY_MS }
         report(events, .Status { account: number, text: "" })
         report(events, .Problem { account: number, text: problem })
+        if w.is_searching {
+            w.is_searching = false
+            report(events, .Found { number: roster.with { mut r => r.search_number }, messages: [], problem: "" })
+        }
         // Any order, such as ⌘R, tries again right away.
         wait_for_orders(w.queue(), retry_ms)
         w.take_orders()
@@ -141,10 +152,10 @@ priv fn report(events: std.sync.Channel<Event>, move event: Event) needs { posca
 priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 
 /// Works until the connection fails and returns why.
-priv fn Worker.stay_connected(mut w: Worker, events: std.sync.Channel<Event>) -> str needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, Secrets, std.sys.Poll, std.sys.Clock } {
+priv fn Worker.stay_connected(mut w: Worker, roster: std.sync.Mutex<Roster>, events: std.sync.Channel<Event>) -> str needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, Secrets, std.sys.Poll, std.sys.Clock } {
     try {
         let client = connect(w.login, credential_for(w.login, mut w.token)?)?
-        try { w.serve(mut client, events)? } catch {
+        try { w.serve(mut client, roster, events)? } catch {
             e => {
                 client.close()
                 fail e
@@ -162,7 +173,7 @@ priv fn Worker.stay_connected(mut w: Worker, events: std.sync.Channel<Event>) ->
 }
 
 /// The order of work: what the user asked for, new mail, then older mail and bodies.
-priv fn Worker.serve(mut w: Worker, mut client: poscar.imap.Client, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, poscar.imap.ProtocolError, poscar.imap.Refused, poscar.store.StorageError } {
+priv fn Worker.serve(mut w: Worker, mut client: poscar.imap.Client, roster: std.sync.Mutex<Roster>, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, poscar.imap.ProtocolError, poscar.imap.Refused, poscar.store.StorageError } {
     loop {
         w.take_orders()
         if w.is_stopping { return }
@@ -170,6 +181,11 @@ priv fn Worker.serve(mut w: Worker, mut client: poscar.imap.Client, events: std.
             let id = w.wanted[0]
             w.wanted = w.wanted.slice(1, w.wanted.len())
             w.download(mut client, poscar.store.load_targets(w.db, [id])?, events)?
+            continue
+        }
+        if w.is_searching {
+            w.search(mut client, roster, events)?
+            w.is_searching = false
             continue
         }
         if w.send_action(mut client, events)? { continue }
@@ -190,6 +206,60 @@ priv fn Worker.serve(mut w: Worker, mut client: poscar.imap.Client, events: std.
         report(events, .Status { account: w.number, text: "" })
         w.rest(mut client)?
     }
+}
+
+/// Asks the server for what the user searches, and stores what is not here yet.
+priv fn Worker.search(mut w: Worker, mut client: poscar.imap.Client, roster: std.sync.Mutex<Roster>, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, poscar.imap.ProtocolError, poscar.imap.Refused, poscar.store.StorageError } {
+    let (text, number) = roster.with { mut r => (r.search.clone(), r.search_number) }
+    let owner = w.login.owner.clone()
+    let messages: Vec<i64> = []
+    let problem = ""
+    for folder in synced_folders(w.db, owner)? {
+        if folder.uid_validity == 0 || (if owner.is_gmail { folder.role != "all" } else { folder.role == "trash" || folder.role == "junk" }) { continue }
+        try {
+            if client.selected != folder.path { let _ = client.select(folder.path)? }
+            let uids = client.search_for(search_command(owner, text))?
+            uids.sort()
+            if uids.len() > MAX_FOUND { uids = uids.slice(uids.len() - MAX_FOUND, uids.len()) }
+            let missing: Vec<u32> = []
+            for uid in uids {
+                let id = w.db.number("SELECT id FROM message WHERE accountId = ? AND folder = ? AND uid = ?", [.Text(owner.id.clone()), .Text(folder.path.clone()), .Int(uid.to_i64())])?
+                if id == 0 { missing.push(uid) } else { messages.push(id) }
+            }
+            if missing.is_empty() { continue }
+            let fetched = client.fetch(poscar.imap.uid_set(missing), header_items(owner), 0)?
+            for id in insert_messages(w.db, owner, folder.path, fetched, now_ms())? { if id != 0 { messages.push(id) } }
+        } catch {
+            poscar.imap.Refused { message } => problem = "Search failed for ${owner.email}: $message"
+            _ => ?
+        }
+    }
+    report(events, .Found { number, messages, problem })
+}
+
+/// More than this in one folder is not what anyone looks for.
+priv const MAX_FOUND: u64 = 300
+
+pub fn search_command(owner: Owner, text: str) -> poscar.imap.Command {
+    let is_ascii = for i in 0..text.len() { if text.byte(i) >= 128 { break false } } else { true }
+    let command = poscar.imap.Command.new(if is_ascii { "UID SEARCH " } else { "UID SEARCH CHARSET UTF-8 " })
+    if owner.is_gmail {
+        command.text("X-GM-RAW ")
+        command.string(text)
+        return command
+    }
+    let q = poscar.store.SearchQuery.parse(text)
+    let parts: Vec<(str, str)> = []
+    for value in q.from { parts.push(("FROM ", value.clone())) }
+    for value in q.to { parts.push(("TO ", value.clone())) }
+    if !q.words.is_empty() { parts.push(("TEXT ", std.text.join(q.words, " "))) }
+    if parts.is_empty() { command.text("ALL") }
+    for i in 0..parts.len() {
+        if i > 0 { command.text(" ") }
+        command.text(parts[i].0)
+        command.string(parts[i].1)
+    }
+    command
 }
 
 /// Tells the window about new mail, with the start of its text.
@@ -237,6 +307,7 @@ priv fn Worker.take_orders(mut w: Worker) needs { poscar.net.Queues } {
     while poscar.net.Queues.pop(w.queue(), mut order) != 0 {
         if order == CHECK_MAIL { w.is_check_due = true }
         if order == RELOAD { w.is_stopping = true }
+        if order == SEARCH { w.is_searching = true }
         if order > 0 { w.wanted.push(order) }
     }
 }
@@ -410,6 +481,8 @@ priv fn Worker.download(mut w: Worker, mut client: poscar.imap.Client, messages:
     for m in messages {
         if !found.contains(m.id) { let _ = w.skipped.insert(m.id) }
     }
+    // Its thread lists the attachments.
+    poscar.net.Queues.push(SETUP_QUEUE, 0)
     report(events, .Changed)
 }
 

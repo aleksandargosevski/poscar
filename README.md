@@ -180,8 +180,9 @@ opening mail is immediate. Preloading never marks mail as read or loads remote i
 
 ### Blood version
 
-`blood/` is a rewrite in [Blood](https://github.com/anomalyco/blood) that still lacks
-custom shortcuts and the attachment library. It needs macOS 15 and works on its own copy of the mail:
+`blood/` is a rewrite in [Blood](https://github.com/anomalyco/blood) that does
+most of what the Swift app does but does not look the same yet; `blood/PARITY.md` lists what is left.
+It needs macOS 15 and works on its own copy of the mail:
 
 ```sh
 ./scripts/build-blood.sh --seed --run   # copy the Swift app's accounts and mail, build and start

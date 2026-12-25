@@ -10,6 +10,8 @@ pub struct Item {
     pub snippet: str
     pub seen: bool
     pub body: Body
+    /// Where it is, such as "Trash", when that is not what is viewed.
+    pub folder: str = ""
 }
 
 pub enum Body {
@@ -17,7 +19,8 @@ pub enum Body {
     Ready { document: Document, is_plain: bool, files: Vec<File> }
 }
 
-pub struct File { pub id: u64, pub name: str, pub size: u64 }
+/// `preview` is a JPEG, or empty.
+pub struct File { pub id: u64, pub name: str, pub size: u64, pub preview: Vec<u8> = [] }
 
 pub struct Page { pub html: str, pub has_blocked_images: bool }
 
@@ -57,7 +60,9 @@ priv fn push_item(mut out: std.bytes.Bytes, item: Item, index: u64, owner: str) 
     poscar.mail.push_escaped(mut out, name)
     out.push_str("</b> <span class=\"email\">")
     poscar.mail.push_escaped(mut out, item.from.email)
-    out.push_str("</span></div><div class=\"to\">to ")
+    out.push_str("</span>")
+    if !item.folder.is_empty() { out.push_str(" <span class=\"tag\">${item.folder}</span>") }
+    out.push_str("</div><div class=\"to\">to ")
     for i in 0..item.recipients.len() {
         if i > 0 { out.push_str(", ") }
         push_recipient(mut out, item.recipients[i], owner)
@@ -91,9 +96,23 @@ pub fn push_recipient(mut out: std.bytes.Bytes, address: poscar.mail.Address, ow
 }
 
 priv fn push_files(mut out: std.bytes.Bytes, files: Vec<File>, message: i64) {
-    if files.is_empty() { return }
+    let others: u64 = 0
+    for file in files { if file.preview.is_empty() { others += 1 } }
+    if others < files.len() {
+        out.push_str("<div class=\"previews\">")
+        for file in files {
+            if file.preview.is_empty() { continue }
+            let path = "$message/${file.id}"
+            out.push_str("<div class=\"preview\"><a class=\"thumb\" href=\"poscar://attachment/$path\"><img src=\"data:image/jpeg;base64,${std.enc.base64_str(file.preview, .Standard)}\" alt=\"\"></a><span class=\"name\">")
+            poscar.mail.push_escaped(mut out, file.name)
+            out.push_str("<small>${format_size(file.size)}</small></span><span class=\"actions\"><a href=\"poscar://attachment/$path\">Open</a><a href=\"poscar://save-attachment/$path\">Download</a></span></div>")
+        }
+        out.push_str("</div>")
+    }
+    if others == 0 { return }
     out.push_str("<div class=\"attachments\">")
     for file in files {
+        if !file.preview.is_empty() { continue }
         let path = "$message/${file.id}"
         out.push_str("<div class=\"chip\"><a class=\"name\" href=\"poscar://attachment/$path\">📎 ")
         poscar.mail.push_escaped(mut out, file.name)
@@ -140,6 +159,7 @@ kbd{font:500 10.5px -apple-system,sans-serif;border-radius:5px;padding:1px 5px;m
 .from{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:14px;}
 .email,.to,time{color:var(--muted);font-size:12px;}
 .addr{opacity:.65;}
+.tag{font-size:10.5px;font-weight:600;color:var(--muted);border:.5px solid var(--line);border-radius:6px;padding:1px 6px;margin-left:6px;vertical-align:1px;}
 .to{margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .snippet{display:none;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;}
 .msg:not(.open) .snippet{display:block;}
@@ -156,4 +176,11 @@ iframe.body.plain{background:transparent;}
 .actions{display:flex;gap:4px;}
 .actions a{font-size:11px;font-weight:600;color:var(--muted);text-decoration:none;padding:2px 7px;border-radius:6px;border:.5px solid var(--line);}
 .actions a:hover{color:var(--accent);border-color:var(--accent);}
+.previews{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px;padding:8px 24px 16px;}
+.preview{border:.5px solid var(--line);border-radius:10px;overflow:hidden;background:var(--card);color:var(--fg);transition:border-color .12s;}
+.preview:hover{border-color:var(--accent);}
+.preview img{display:block;width:100%;height:118px;object-fit:cover;object-position:top;background:#fff;border-bottom:.5px solid var(--line);}
+.preview .name{display:block;font-size:11.5px;padding:7px 9px 4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.preview small{display:block;color:var(--muted);font-size:10.5px;margin-top:1px;}
+.preview .actions{padding:0 9px 8px;}
 .loading{padding:20px 26px;color:var(--muted);}"#

@@ -19,7 +19,8 @@ pub fn draw_settings(s: State, mut v: ui.View<Msg>) {
             match settings.page {
                 .Account { id } => if s.account_position(id) is .Some(at) { draw_account(s, settings, s.stored[at], p, mut v) }
                 .Add => draw_form(s, settings, p, mut v)
-                .General => draw_general(s, p, mut v)
+                .General => draw_general(s, settings, p, mut v)
+                .Shortcuts => draw_keys(s, settings, p, mut v)
             }
         }
     }
@@ -45,6 +46,11 @@ priv fn draw_pages(s: State, settings: Settings, p: Palette, mut v: ui.View<Msg>
             draw_hint("⌘N", p, mut v)
         }
         v.space()
+        v.row("shortcuts", side_row(p, mut v, settings.page == .Shortcuts)) { mut v =>
+            v.on_click(msg(.Go { page: .Shortcuts }))
+            v.system_symbol("icon", "keyboard", 14.0, 12.0, 0, .Color { color: p.muted })
+            one_line(mut v, "name", "Shortcuts", .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
+        }
         v.row("general", side_row(p, mut v, settings.page == .General)) { mut v =>
             v.on_click(msg(.Go { page: .General }))
             v.system_symbol("icon", "gearshape", 14.0, 12.0, 0, .Color { color: p.muted })
@@ -202,14 +208,99 @@ priv fn draw_main_button(key: str, text: str, move msg: Msg, p: Palette, mut v: 
     }
 }
 
-priv fn draw_general(s: State, p: Palette, mut v: ui.View<Msg>) {
+priv fn draw_general(s: State, settings: Settings, p: Palette, mut v: ui.View<Msg>) {
     draw_title("General", p, mut v)
-    draw_switch("menu-bar", "Show in the menu bar", "", s.preferences.is_in_menu_bar, .ToggleMenuBar, p, mut v)
-    draw_switch("hot-key", "Show or hide Poscar from anywhere", "⌃⌥M", s.preferences.has_hot_key, .ToggleHotKey, p, mut v)
+    draw_switch("dock", "Show in Dock", "", s.preferences.is_in_dock, .ToggleDock, p, mut v)
+    draw_switch("menu-bar", "Show in menu bar with unread count", "", s.preferences.is_in_menu_bar, .ToggleMenuBar, p, mut v)
+    draw_switch("mascot", "Show Žuća in background?", "", s.preferences.shows_mascot, .ToggleMascot, p, mut v)
+    v.row("hot-key", setting_row()) { mut v =>
+        one_line(mut v, "name", "Show or hide Pošćar from anywhere", .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
+        draw_recorder("keys", HOT_KEY, keys_hint(s.preferences.hot_key), settings, p, mut v)
+        if !s.preferences.hot_key.is_empty() { draw_button("clear", "Clear", "", msg(.ClearHotKey), p, mut v) }
+    }
+    if !s.hot_key_error.is_empty() { draw_note("hot-key-error", "exclamationmark.triangle.fill", ui.Color.srgb(217, 119, 6, 1.0), s.hot_key_error, p, mut v) }
+    v.row("notifications", setting_row()) { mut v =>
+        one_line(mut v, "name", "New mail notifications", .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
+        draw_hint(if s.notifications == 1 { "Allowed" } else if s.notifications == 0 { "Not allowed" } else { "Checking…" }, p, mut v)
+        draw_button("open", "Open System Settings", "", msg(.OpenNotifications), p, mut v)
+    }
     draw_switch("images", "Always load remote images", "", s.preferences.loads_images, .ToggleImages, p, mut v)
-    draw_paragraph("images-note", "Remote images can tell senders when you opened a message. When this is off, i loads them for one conversation.", p, mut v)
-    v.row("buttons", setting_row()) { mut v =>
-        draw_button("notifications", "Notification settings…", "", msg(.OpenNotifications), p, mut v)
-        draw_button("files", "Show mail in Finder", "", msg(.ShowFiles), p, mut v)
+    draw_paragraph("images-note", "Remote images can tell senders when you opened a message. When off, press ${s.keymap.hint(.LoadImages)} to load them for one conversation.", p, mut v)
+    v.row("cache", setting_row()) { mut v =>
+        one_line(mut v, "name", "Mail cache", .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
+        draw_button("files", "Show in Finder", "", msg(.ShowFiles), p, mut v)
+    }
+    draw_paragraph("cache-note", "Headers of all mail and bodies of the last 90 days are kept locally for speed.", p, mut v)
+}
+
+/// The keys of a command; a click records others.
+priv fn draw_recorder(key: str, id: str, hint: str, settings: Settings, p: Palette, mut v: ui.View<Msg>) {
+    let is_recording = settings.recording == id
+    let style = v.style(ui.Style { radius: 6.0, border_w: 1.0, border: .Some(if is_recording { p.unread } else { p.line }), hover_bg: .Some(p.ink.with_alpha(0.05)) })
+    let recorded = keys_hint(std.text.join(settings.recorded, " "))
+    let text = if !is_recording && hint.is_empty() { "Record" } else if !is_recording { hint.clone() } else if recorded.is_empty() { "Press keys…" } else { recorded }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, pad: ui.Insets.xy(9.0, 0.0), style }) { mut v =>
+        v.on_click(msg(.Record { id: id.clone() }))
+        v.text("text", text, v.style(text_style(if is_recording { p.unread } else if hint.is_empty() { p.muted } else { p.ink }, 12.5, ui.FACE_MEDIUM)))
+    }
+}
+
+priv const KEY_ROW: f32 = 34.0
+
+priv fn draw_keys(s: State, settings: Settings, p: Palette, mut v: ui.View<Msg>) {
+    draw_title("Shortcuts", p, mut v)
+    v.row("presets", setting_row()) { mut v =>
+        for i in 0..PRESETS.len() {
+            let base = ui.Style { radius: 7.0, hover_bg: .Some(p.ink.with_alpha(0.06)) }
+            let style = v.style(if PRESETS[i].0 == s.keymap.preset { base.with_bg(p.ink.with_alpha(0.1)) } else { base })
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), style }) { mut v =>
+                v.on_click(msg(.Preset { index: i }))
+                v.text("name", PRESETS[i].2, v.style(text_style(p.ink, 13.0, ui.FACE_MEDIUM)))
+            }
+        }
+        v.row("space", ui.Box { w: .Fixed(24.0) }) { mut v => v.space() }
+        let style = v.style(ui.Style { bg: .Some(p.card), radius: 7.0, border_w: 0.5, border: .Some(p.line), color: .Some(p.ink), font: ui.Font.sized(13.0, ui.FACE_REGULAR) })
+        v.field("filter", "Filter", settings.filter, ui.FieldSpec { h: .Fixed(28.0), style }, { move text => msg(.Filter { text }) })
+    }
+    for i in 0..s.keymap.warnings.len() { draw_note("warning$i", "exclamationmark.triangle.fill", ui.Color.srgb(217, 119, 6, 1.0), s.keymap.warnings[i], p, mut v) }
+    let rows = s.listed_keys()
+    let height = v.vp().h - 210.0
+    let offset = std.num.min(settings.offset, std.num.max(rows.len().to_f32() * KEY_ROW - height, 0.0))
+    let first = (offset / KEY_ROW).to_u64()
+    let end = std.num.min(first + (height / KEY_ROW).to_u64() + 2, rows.len())
+    v.col("list", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let at = ui.ListAt { first, end, anchor: first, top: first.to_f32() * KEY_ROW - offset, sticky: .None, count: rows.len() }
+        v.list("rows", ui.Box { h: .Fill }, at) { mut v =>
+            for i in first..end {
+                let (is_heading, position) = rows[i]
+                v.row_ix(i, ui.Box { h: .Fixed(KEY_ROW), gap: 8.0, align: .Center }) { mut v =>
+                    if is_heading { v.text("group", GROUPS[position].1, v.style(text_style(p.muted, 12.0, ui.FACE_SEMIBOLD))) } else { draw_key(s, settings, COMMANDS[position], p, mut v) }
+                }
+            }
+        }
+    }
+    v.on_input { move event =>
+        if event.kind is .Wheel { dy, precise, .. } { .Send(msg(.ScrollKeys { dy: if precise { dy } else { dy * 3.0 } })) } else { .Pass }
+    }
+    v.row("rest", setting_row()) { mut v =>
+        draw_button("reset", "Reset All", "", msg(.ResetAllKeys), p, mut v)
+        draw_button("open", "Open keybindings.json", "", msg(.OpenKeymap), p, mut v)
+        draw_button("reload", "Reload", "", msg(.ReloadKeymap), p, mut v)
+    }
+    draw_paragraph("note", "Click a shortcut, then press keys. Sequences like g then i work too. ⌫ clears it, esc gives up.", p, mut v)
+}
+
+priv fn draw_key(s: State, settings: Settings, info: CommandInfo, p: Palette, mut v: ui.View<Msg>) {
+    let conflicts = s.keymap.conflicts(info)
+    one_line(mut v, "title", info.title, .Fill, text_style(p.ink, 13.0, ui.FACE_REGULAR))
+    if !conflicts.is_empty() { v.text("conflict", "Same keys as ${std.text.join(conflicts, ", ")}", v.style(text_style(ui.Color.srgb(217, 119, 6, 1.0), 11.5, ui.FACE_REGULAR))) }
+    let hints: Vec<str> = []
+    for keys in s.keymap.keys_of(info) { hints.push(keys_hint(keys)) }
+    draw_recorder("keys", info.id, std.text.join(hints, "   "), settings, p, mut v)
+    if s.keymap.changed.contains(info.id) {
+        v.row("reset", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v =>
+            v.on_click(msg(.ResetKeys { id: info.id.clone() }))
+            v.system_symbol("icon", "arrow.uturn.backward", 14.0, 11.0, 0, .Color { color: p.muted })
+        }
     }
 }

@@ -1,0 +1,111 @@
+/// Everything that can be done from the keyboard, the menu or a button. Names are the Swift app's,
+/// since `keybindings.json` holds them.
+namespace poscar
+
+@derive(Copy, Eq)
+pub enum Command {
+    NextThread, PreviousThread, OpenThread, BackToList, NextMessage, PreviousMessage, FirstThread, LastThread, ReadNext, ReadPrevious, ScrollDown, ScrollUp
+    Archive, Trash, Spam, ToggleStar, MarkRead, MarkUnread, ToggleSelection, SelectAll, DeselectAll, Label, MoveTo, RemoveLabel, MoveToInbox, Undo, LoadImages, OpenAttachments
+    Compose, Reply, ReplyAll, Forward
+    GoInbox, GoStarred, GoSent, GoDrafts, GoAllMail, GoSpam, GoTrash, GoLabel, GoScheduled, GoAttachments, GoUnified
+    GoAccount { number: u32 }
+    Search, ShowActions, AllCommands, ShowShortcuts, Refresh, ToggleSidebar, ShowSettings, CloseWindow, Escape
+    Send, SendLater, AttachFile, ToggleCcBcc, TogglePreview, DiscardDraft, CloseComposer
+}
+
+@derive(Copy, Eq)
+pub enum Group { Navigation, Actions, Compose, GoTo, App, Composer }
+
+pub const GROUPS: [(Group, str); 6] = [(.Navigation, "Navigation"), (.Actions, "Actions"), (.Compose, "Compose"), (.GoTo, "Go to"), (.App, "App"), (.Composer, "Composer")]
+
+pub struct CommandInfo {
+    pub command: Command
+    /// In `keybindings.json`.
+    pub id: str
+    pub title: str
+    pub group: Group
+    pub icon: str
+    /// Gmail's keys, which the other presets change a little. Alternatives stand on lines of their own.
+    pub keys: str
+}
+
+pub const COMMANDS: [CommandInfo; 68] = [
+    CommandInfo { command: .NextThread, id: "nextThread", title: "Next conversation", group: .Navigation, icon: "chevron.down", keys: "j" }
+    CommandInfo { command: .PreviousThread, id: "previousThread", title: "Previous conversation", group: .Navigation, icon: "chevron.up", keys: "k" }
+    CommandInfo { command: .OpenThread, id: "openThread", title: "Open conversation", group: .Navigation, icon: "envelope.open", keys: "o\nenter" }
+    CommandInfo { command: .BackToList, id: "backToList", title: "Back to list", group: .Navigation, icon: "chevron.left", keys: "u" }
+    CommandInfo { command: .NextMessage, id: "nextMessage", title: "Next message", group: .Navigation, icon: "chevron.down", keys: "n" }
+    CommandInfo { command: .PreviousMessage, id: "previousMessage", title: "Previous message", group: .Navigation, icon: "chevron.up", keys: "p" }
+    CommandInfo { command: .FirstThread, id: "firstThread", title: "First conversation", group: .Navigation, icon: "arrow.up.to.line", keys: "" }
+    CommandInfo { command: .LastThread, id: "lastThread", title: "Last conversation", group: .Navigation, icon: "arrow.down.to.line", keys: "" }
+    CommandInfo { command: .ReadNext, id: "readNextThread", title: "Read next conversation", group: .Navigation, icon: "arrow.down", keys: "J" }
+    CommandInfo { command: .ReadPrevious, id: "readPreviousThread", title: "Read previous conversation", group: .Navigation, icon: "arrow.up", keys: "K" }
+    CommandInfo { command: .ScrollDown, id: "scrollDown", title: "Scroll down", group: .Navigation, icon: "arrow.down", keys: "space" }
+    CommandInfo { command: .ScrollUp, id: "scrollUp", title: "Scroll up", group: .Navigation, icon: "arrow.up", keys: "shift+space" }
+    CommandInfo { command: .Archive, id: "archive", title: "Archive", group: .Actions, icon: "archivebox", keys: "e" }
+    CommandInfo { command: .Trash, id: "trash", title: "Delete", group: .Actions, icon: "trash", keys: "#" }
+    CommandInfo { command: .Spam, id: "spam", title: "Report spam", group: .Actions, icon: "xmark.octagon", keys: "!" }
+    CommandInfo { command: .ToggleStar, id: "toggleStar", title: "Star", group: .Actions, icon: "star", keys: "s" }
+    CommandInfo { command: .MarkRead, id: "markRead", title: "Mark as read", group: .Actions, icon: "envelope.open", keys: "I" }
+    CommandInfo { command: .MarkUnread, id: "markUnread", title: "Mark as unread", group: .Actions, icon: "envelope.badge", keys: "U" }
+    CommandInfo { command: .ToggleSelection, id: "toggleSelection", title: "Select conversation", group: .Actions, icon: "checkmark.circle", keys: "x" }
+    CommandInfo { command: .SelectAll, id: "selectAll", title: "Select all", group: .Actions, icon: "checkmark.circle", keys: "* a" }
+    CommandInfo { command: .DeselectAll, id: "deselectAll", title: "Deselect all", group: .Actions, icon: "circle", keys: "* n" }
+    CommandInfo { command: .Label, id: "label", title: "Label as…", group: .Actions, icon: "tag", keys: "l" }
+    CommandInfo { command: .MoveTo, id: "moveTo", title: "Move to…", group: .Actions, icon: "folder", keys: "v" }
+    CommandInfo { command: .RemoveLabel, id: "removeLabel", title: "Remove label", group: .Actions, icon: "tag.slash", keys: "y" }
+    CommandInfo { command: .MoveToInbox, id: "moveToInbox", title: "Move to Inbox", group: .Actions, icon: "tray.and.arrow.down", keys: "" }
+    CommandInfo { command: .Undo, id: "undo", title: "Undo", group: .Actions, icon: "arrow.uturn.backward", keys: "z\ncmd+z" }
+    CommandInfo { command: .LoadImages, id: "loadImages", title: "Load images", group: .Actions, icon: "photo", keys: "i" }
+    CommandInfo { command: .OpenAttachments, id: "openAttachments", title: "Open attachments", group: .Actions, icon: "paperclip", keys: "O" }
+    CommandInfo { command: .Compose, id: "compose", title: "Compose", group: .Compose, icon: "square.and.pencil", keys: "c" }
+    CommandInfo { command: .Reply, id: "reply", title: "Reply", group: .Compose, icon: "arrowshape.turn.up.left", keys: "r" }
+    CommandInfo { command: .ReplyAll, id: "replyAll", title: "Reply all", group: .Compose, icon: "arrowshape.turn.up.left.2", keys: "a" }
+    CommandInfo { command: .Forward, id: "forward", title: "Forward", group: .Compose, icon: "arrowshape.turn.up.right", keys: "f" }
+    CommandInfo { command: .GoInbox, id: "goInbox", title: "Go to Inbox", group: .GoTo, icon: "tray", keys: "g i" }
+    CommandInfo { command: .GoStarred, id: "goStarred", title: "Go to Starred", group: .GoTo, icon: "star", keys: "g s" }
+    CommandInfo { command: .GoSent, id: "goSent", title: "Go to Sent", group: .GoTo, icon: "paperplane", keys: "g t" }
+    CommandInfo { command: .GoDrafts, id: "goDrafts", title: "Go to Drafts", group: .GoTo, icon: "doc", keys: "g d" }
+    CommandInfo { command: .GoAllMail, id: "goAllMail", title: "Go to All Mail", group: .GoTo, icon: "archivebox", keys: "g a" }
+    CommandInfo { command: .GoSpam, id: "goSpam", title: "Go to Spam", group: .GoTo, icon: "xmark.octagon", keys: "g !" }
+    CommandInfo { command: .GoTrash, id: "goTrash", title: "Go to Trash", group: .GoTo, icon: "trash", keys: "g #" }
+    CommandInfo { command: .GoLabel, id: "goLabel", title: "Go to label…", group: .GoTo, icon: "tag", keys: "g l" }
+    CommandInfo { command: .GoScheduled, id: "goScheduled", title: "Go to Scheduled", group: .GoTo, icon: "clock", keys: "g o" }
+    CommandInfo { command: .GoAttachments, id: "goAttachments", title: "Go to Attachments", group: .GoTo, icon: "paperclip.circle", keys: "g f" }
+    CommandInfo { command: .GoUnified, id: "goUnified", title: "All accounts", group: .GoTo, icon: "person.crop.circle", keys: "cmd+0" }
+    CommandInfo { command: .GoAccount { number: 1 }, id: "goAccount1", title: "Account 1", group: .GoTo, icon: "person.crop.circle", keys: "cmd+1" }
+    CommandInfo { command: .GoAccount { number: 2 }, id: "goAccount2", title: "Account 2", group: .GoTo, icon: "person.crop.circle", keys: "cmd+2" }
+    CommandInfo { command: .GoAccount { number: 3 }, id: "goAccount3", title: "Account 3", group: .GoTo, icon: "person.crop.circle", keys: "cmd+3" }
+    CommandInfo { command: .GoAccount { number: 4 }, id: "goAccount4", title: "Account 4", group: .GoTo, icon: "person.crop.circle", keys: "cmd+4" }
+    CommandInfo { command: .GoAccount { number: 5 }, id: "goAccount5", title: "Account 5", group: .GoTo, icon: "person.crop.circle", keys: "cmd+5" }
+    CommandInfo { command: .GoAccount { number: 6 }, id: "goAccount6", title: "Account 6", group: .GoTo, icon: "person.crop.circle", keys: "cmd+6" }
+    CommandInfo { command: .GoAccount { number: 7 }, id: "goAccount7", title: "Account 7", group: .GoTo, icon: "person.crop.circle", keys: "cmd+7" }
+    CommandInfo { command: .GoAccount { number: 8 }, id: "goAccount8", title: "Account 8", group: .GoTo, icon: "person.crop.circle", keys: "cmd+8" }
+    CommandInfo { command: .GoAccount { number: 9 }, id: "goAccount9", title: "Account 9", group: .GoTo, icon: "person.crop.circle", keys: "cmd+9" }
+    CommandInfo { command: .Search, id: "search", title: "Search", group: .App, icon: "magnifyingglass", keys: "/\ncmd+f" }
+    CommandInfo { command: .ShowActions, id: "showActions", title: "Actions", group: .App, icon: "command", keys: "cmd+k" }
+    CommandInfo { command: .AllCommands, id: "commandPalette", title: "All commands", group: .App, icon: "command", keys: "cmd+p" }
+    CommandInfo { command: .ShowShortcuts, id: "showShortcuts", title: "Keyboard shortcuts", group: .App, icon: "keyboard", keys: "?" }
+    CommandInfo { command: .Refresh, id: "refresh", title: "Check for mail", group: .App, icon: "arrow.clockwise", keys: "cmd+r" }
+    CommandInfo { command: .ToggleSidebar, id: "toggleSidebar", title: "Toggle sidebar", group: .App, icon: "sidebar.left", keys: "cmd+s" }
+    CommandInfo { command: .ShowSettings, id: "showSettings", title: "Settings", group: .App, icon: "gearshape", keys: "cmd+," }
+    CommandInfo { command: .CloseWindow, id: "closeWindow", title: "Close window", group: .App, icon: "macwindow", keys: "cmd+w" }
+    CommandInfo { command: .Escape, id: "escape", title: "Close / clear", group: .App, icon: "escape", keys: "esc" }
+    CommandInfo { command: .Send, id: "send", title: "Send", group: .Composer, icon: "paperplane", keys: "cmd+enter" }
+    CommandInfo { command: .SendLater, id: "sendLater", title: "Send later…", group: .Composer, icon: "clock", keys: "cmd+shift+enter" }
+    CommandInfo { command: .AttachFile, id: "attachFile", title: "Attach file", group: .Composer, icon: "paperclip", keys: "cmd+shift+a" }
+    CommandInfo { command: .ToggleCcBcc, id: "toggleCcBcc", title: "Show Cc and Bcc", group: .Composer, icon: "person.2", keys: "cmd+shift+c" }
+    CommandInfo { command: .TogglePreview, id: "togglePreview", title: "Preview", group: .Composer, icon: "eye", keys: "cmd+shift+p" }
+    CommandInfo { command: .DiscardDraft, id: "discardDraft", title: "Discard draft", group: .Composer, icon: "trash", keys: "cmd+shift+backspace" }
+    CommandInfo { command: .CloseComposer, id: "closeComposer", title: "Close", group: .Composer, icon: "xmark", keys: "esc\ncmd+w" }
+]
+
+/// Not offered in the menu, because they make no sense without a key.
+pub fn Command.is_only_key(c: Command) -> bool { c is .Escape | .AllCommands | .ShowActions | .ScrollDown | .ScrollUp }
+
+pub fn command_info(command: Command) -> CommandInfo {
+    for info in COMMANDS {
+        if info.command == command { return info.clone() }
+    }
+    COMMANDS[0].clone()
+}

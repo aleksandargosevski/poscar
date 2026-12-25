@@ -27,9 +27,20 @@ pub enum DraftMsg {
 @derive(Copy, Eq)
 pub enum DraftOrder {
     Send, SendAnyway, Later, SendAt { option: u64 }, Attach, TakeFiles, RemoveFile { index: u64 }, Copies, Preview, Close, Discard, RemoveSignature, RemoveQuote, NextAccount, FocusSubject
+    /// A time of the user's own, asked for and then given.
+    ChooseTime
+    SendWhen { time: i64 }
+    /// Hide the error.
+    Dismiss
     /// The question was answered with "Keep Editing".
     Keep
 }
+
+/// The composer commands, with the names the native editor has for them.
+pub const DRAFT_COMMANDS: [(Command, DraftOrder, str); 7] = [
+    (.Send, .Send, "send"), (.SendLater, .Later, "later"), (.AttachFile, .Attach, "attach"), (.ToggleCcBcc, .Copies, "copies")
+    (.TogglePreview, .Preview, "preview"), (.DiscardDraft, .Discard, "discard"), (.CloseComposer, .Close, "close")
+]
 
 pub struct Draft {
     pub number: u32
@@ -67,6 +78,50 @@ pub struct Draft {
 }
 
 priv const MAX_SUGGESTIONS: u64 = 6
+
+pub struct Mailto { pub to: str = "", pub cc: str = "", pub subject: str = "", pub body: str = "" }
+
+pub fn Mailto.parse(url: str) -> Option<Mailto> {
+    if !std.text.lower(url).starts_with("mailto:") { return .None }
+    let rest = url[7..].clone()
+    let out = Mailto {}
+    let question: Option<u64> = try rest.find("?")
+    let end = question ?? rest.len()
+    out.to = percent_decoded(rest[0..end])
+    if question is .None { return .Some(out) }
+    let query = rest[end + 1..].clone()
+    for pair in query.split("&") {
+        let equals: Option<u64> = try pair.find("=")
+        let .Some(at) = equals else { continue }
+        let value = percent_decoded(pair[at + 1..])
+        match std.text.lower(pair[0..at].clone()) {
+            "to" => out.to = if out.to.is_empty() { value } else { "${out.to}, $value" }
+            "cc" => out.cc = value
+            "subject" => out.subject = value
+            "body" => out.body = value.replace("\r\n", "\n")
+            _ => {}
+        }
+    }
+    .Some(out)
+}
+
+priv fn percent_decoded(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '%' && i + 2 < text.len() && text.is_char_boundary(i + 3) {
+            let byte: Option<Vec<u8>> = try std.text.from_hex(text[i + 1..i + 3].clone())
+            if byte is .Some(value) && value.len() == 1 {
+                out.push_byte(value[0])
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
 
 pub fn Draft.new(number: u32, account: u32, from: poscar.store.Account) -> Draft {
     Draft { number, account, signature: from.composed_signature() }

@@ -1,5 +1,5 @@
 /// The menu for commands (⌘P), for what can be done now (⌘K) and for labels, and the list of
-/// shortcuts. Commands are the keys they stand for, so the menu cannot differ from the keyboard.
+/// shortcuts.
 namespace poscar
 
 pub const MENU_ROWS: u64 = 10
@@ -12,9 +12,7 @@ pub struct MenuItem {
     pub detail: str = ""
     pub icon: str
     pub hint: str = ""
-    /// Pressed when the item is chosen, unless it has a message of its own.
-    pub keys: str = ""
-    pub msg: Option<Msg> = .None
+    pub msg: Msg
 }
 
 pub struct Menu {
@@ -28,55 +26,11 @@ pub struct Menu {
     pub top: u64 = 0
 }
 
-/// Keys that only make sense pressed, so the menu does not offer them.
-priv const MOVES: [(str, str); 5] = [("Down, or next message", "j"), ("Up, or previous message", "k"), ("Top", "g g"), ("Bottom", "G"), ("Back", "esc")]
-
-/// Title, group, icon and keys.
-priv const COMMANDS: [(str, str, str, str); 33] = [
-    ("Open", "Conversation", "envelope.open", "o")
-    ("Back to the list", "Conversation", "chevron.left", "u")
-    ("Next conversation", "Conversation", "chevron.down", "J")
-    ("Previous conversation", "Conversation", "chevron.up", "K")
-    ("Load images", "Conversation", "photo", "i")
-    ("New message", "Write", "square.and.pencil", "c")
-    ("Reply", "Write", "arrowshape.turn.up.left", "r")
-    ("Reply all", "Write", "arrowshape.turn.up.left.2", "a")
-    ("Forward", "Write", "arrowshape.turn.up.right", "f")
-    ("Archive", "Organize", "archivebox", "e")
-    ("Move to Trash", "Organize", "trash", "dd")
-    ("Spam", "Organize", "xmark.octagon", "!")
-    ("Star", "Organize", "star", "s")
-    ("Mark as read", "Organize", "envelope.open", "I")
-    ("Mark as unread", "Organize", "envelope.badge", "U")
-    ("Label as…", "Organize", "tag", "L")
-    ("Move to…", "Organize", "folder", "v")
-    ("Remove label", "Organize", "tag.slash", "y")
-    ("Undo", "Organize", "arrow.uturn.backward", "z")
-    ("Select", "Select", "checkmark.circle", "x")
-    ("Select all", "Select", "checkmark.circle", "*a")
-    ("Clear selection", "Select", "circle", "*n")
-    ("Inbox", "Go to", "tray", "gi")
-    ("Starred", "Go to", "star", "gs")
-    ("Sent", "Go to", "paperplane", "gt")
-    ("Drafts", "Go to", "doc", "gd")
-    ("All Mail", "Go to", "archivebox", "ga")
-    ("Spam", "Go to", "xmark.octagon", "g!")
-    ("Trash", "Go to", "trash", "g#")
-    ("Label…", "Go to", "tag", "gl")
-    ("Scheduled", "Go to", "clock", "go")
-    ("Search", "Mail", "magnifyingglass", "/")
-    ("Keyboard shortcuts", "Mail", "keyboard", "?")
-]
-
 pub fn State.open_menu(mut s: State, mode: MenuMode, mut cmds: ui.Cmds<Msg>) {
     let all = match mode {
         .Commands => s.command_items()
         .Actions => s.action_items()
-        .Shortcuts => {
-            let items = s.command_items()
-            for (title, hint) in MOVES { items.push(MenuItem { title: title.clone(), detail: "Move", icon: "", hint: hint.clone() }) }
-            items
-        }
+        .Shortcuts => []
         .GoToLabel => s.label_items(mode, s.mailbox.account)
         .AddLabel | .MoveTo => {
             let account: Option<u32> = .None
@@ -152,61 +106,82 @@ pub fn match_score(needle: str, text: str) -> i64 {
 /// Lower case and without the marks people leave out when they type fast.
 priv fn fold(text: str) -> str { std.text.lower(text).replace("š", "s").replace("č", "c").replace("ć", "c").replace("ž", "z").replace("đ", "dj") }
 
-/// The keys as they are shown: `g i`.
-pub fn key_hint(keys: str) -> str {
-    let out = ""
-    for i in 0..keys.len() {
-        if i > 0 { out.push(" ") }
-        out.push(keys[i..i + 1])
-    }
-    out
+priv fn State.command_item(s: State, info: CommandInfo, title: str, detail: str) -> MenuItem {
+    MenuItem { title: title.clone(), detail: detail.clone(), icon: info.icon.clone(), hint: s.keymap.hint(info.command), msg: .Do { command: info.command } }
 }
 
 priv fn State.command_items(s: State) -> Vec<MenuItem> {
     let out: Vec<MenuItem> = []
-    for (title, group, icon, keys) in COMMANDS { out.push(MenuItem { title: title.clone(), detail: group.clone(), icon: icon.clone(), hint: key_hint(keys), keys: keys.clone() }) }
-    out.push(MenuItem { title: "Move to Inbox", detail: "Organize", icon: "tray.and.arrow.down", msg: .Some(.Act { action: .MoveToInbox }) })
-    out.push(MenuItem { title: "Check for mail", detail: "Mail", icon: "arrow.clockwise", hint: "⌘R", msg: .Some(.CheckMail) })
-    out.push(MenuItem { title: "Settings", detail: "Mail", icon: "gearshape", hint: "⌘,", msg: .Some(.Settings { msg: .Open }) })
-    out.push(MenuItem { title: "Close the window", detail: "Mail", icon: "macwindow", hint: "⌘W", msg: .Some(.Hide) })
-    out.push(MenuItem { title: "What can be done here", detail: "Mail", icon: "command", hint: "⌘K", msg: .Some(.OpenMenu { mode: .Actions }) })
-    out.push(MenuItem { title: "All commands", detail: "Mail", icon: "command", hint: "⌘P", msg: .Some(.OpenMenu { mode: .Commands }) })
-    if s.index.accounts.len() > 1 { out.push(MenuItem { title: "All Accounts", detail: "Go to", icon: "person.crop.circle", hint: "⌘0", keys: "0" }) }
-    for i in 0..s.index.accounts.len() {
-        let account = s.index.accounts[i]
-        out.push(MenuItem { title: account.email.clone(), detail: "Go to", icon: "person.crop.circle", hint: if i < 9 { "⌘${i + 1}" } else { "" }, msg: .Some(.ShowAccount { account: .Some(i.to_u32()) }) })
+    let many = s.index.accounts.len() > 1
+    for info in COMMANDS {
+        if info.command.is_only_key() || info.group == .Composer { continue }
+        let title = info.title.clone()
+        if info.command is .GoAccount { number } {
+            if number.to_u64() > s.index.accounts.len() { continue }
+            title = "Go to ${s.index.accounts[number.to_u64() - 1].email}"
+        }
+        if info.command == .GoUnified && !many { continue }
+        out.push(s.command_item(info, title, group_name(info.group)))
     }
+    for item in s.label_items(.GoToLabel, .None) { out.push(MenuItem { title: "Go to ${item.title}", ..item.clone() }) }
     out
 }
 
-/// Only what makes sense for the conversations chosen now.
+pub fn group_name(group: Group) -> str {
+    for (known, name) in GROUPS {
+        if known == group { return name.clone() }
+    }
+    ""
+}
+
+/// Only what makes sense for the conversations chosen now, the most likely first.
 priv fn State.action_items(s: State) -> Vec<MenuItem> {
     let targets = s.targets()
-    if targets.is_empty() { return s.command_items() }
-    let first = s.threads[targets[0]]
     let out: Vec<MenuItem> = []
-    for item in s.command_items() {
-        let is_useful = match item.title {
-            "Open" => !s.is_open
-            "New message" | "Next conversation" | "Previous conversation" => false
-            "Back to the list" | "Load images" => s.is_open
-            "Mark as read" => first.unread > 0 || targets.len() > 1
-            "Mark as unread" => first.unread == 0 || targets.len() > 1
-            "Remove label" => s.mailbox.kind is .Label { .. }
-            "Move to Inbox" => s.mailbox.kind != .Inbox
-            "Clear selection" => !s.checked.is_empty()
-            _ => true
+    let sections: Vec<(str, Vec<Command>)> = []
+    if s.is_open {
+        sections.push(("Reply", [.Reply, .ReplyAll, .Forward]))
+    } else if !targets.is_empty() {
+        sections.push(("Conversation", [.OpenThread, .Reply, .ReplyAll, .Forward]))
+    }
+    if !targets.is_empty() { sections.push(("Organize", [.Archive, .Trash, .Spam, .ToggleStar, .MarkRead, .MarkUnread, .Label, .MoveTo, .RemoveLabel, .MoveToInbox])) }
+    if s.is_open {
+        sections.push(("Message", [.LoadImages, .OpenAttachments, .PreviousMessage, .NextMessage, .BackToList]))
+    } else if !s.threads.is_empty() {
+        sections.push(("Select", [.ToggleSelection, .SelectAll, .DeselectAll]))
+    }
+    sections.push(("Mail", [.Compose, .Refresh, .Search, .AllCommands, .ShowShortcuts]))
+    for (section, commands) in sections {
+        for command in commands {
+            let is_unread = !targets.is_empty() && s.threads[targets[0]].unread > 0
+            let is_useful = match command {
+                .RemoveLabel => s.mailbox.kind is .Label { .. }
+                .MoveToInbox => s.mailbox.kind != .Inbox
+                .MarkRead => is_unread || targets.len() > 1
+                .MarkUnread => !is_unread || targets.len() > 1
+                .DeselectAll => !s.checked.is_empty()
+                .LoadImages => !s.shows_images
+                _ => true
+            }
+            if !is_useful { continue }
+            let info = command_info(command)
+            let title = match command {
+                .ToggleStar => if s.are_starred(targets) { "Unstar" } else { "Star" }
+                .Spam => if s.mailbox.kind == .Spam { "Not spam" } else { "Report spam" }
+                .ToggleSelection => if s.checked.contains(s.threads[s.selected].id) { "Deselect" } else { "Select" }
+                .PreviousMessage => "Newer message"
+                .NextMessage => "Older message"
+                _ => info.title.clone()
+            }
+            out.push(s.command_item(info, title, section))
         }
-        if !is_useful || item.detail == "Go to" || item.detail == "Mail" { continue }
-        let title = if item.title == "Star" && s.are_starred(targets) { "Unstar" } else if item.title == "Spam" && s.mailbox.kind == .Spam { "Not spam" } else { item.title.clone() }
-        out.push(MenuItem { title, ..item.clone() })
     }
     out
 }
 
 priv fn State.label_items(s: State, mode: MenuMode, account: Option<u32>) -> Vec<MenuItem> {
     let out: Vec<MenuItem> = []
-    if mode == .MoveTo && s.mailbox.kind != .Inbox { out.push(MenuItem { title: "Inbox", icon: "tray.and.arrow.down", msg: .Some(.Act { action: .MoveToInbox }) }) }
+    if mode == .MoveTo && s.mailbox.kind != .Inbox { out.push(MenuItem { title: "Inbox", icon: "tray.and.arrow.down", hint: s.keymap.hint(.MoveToInbox), msg: .Act { action: .MoveToInbox } }) }
     for folder in s.index.labels(account) {
         let label = s.index.label(folder)
         let owner = s.index.folders[folder.to_u64()].account
@@ -214,11 +189,11 @@ priv fn State.label_items(s: State, mode: MenuMode, account: Option<u32>) -> Vec
             title: label.name.clone()
             detail: if account is .None && s.index.accounts.len() > 1 { s.index.accounts[owner.to_u64()].email.clone() } else { "" }
             icon: if s.index.accounts[owner.to_u64()].is_gmail { "tag" } else { "folder" }
-            msg: .Some(match mode {
+            msg: match mode {
                 .AddLabel => .Act { action: .AddLabel(label) }
                 .MoveTo => .Act { action: .MoveTo(label) }
                 _ => .Show { mailbox: poscar.store.Mailbox { account: .Some(owner), kind: .Label { folder } } }
-            })
+            }
         })
     }
     out

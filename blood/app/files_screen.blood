@@ -1,0 +1,100 @@
+/// Draws the attachment library.
+namespace poscar
+
+pub fn files_field_id() -> ui.Id { ui.key("root").child("window").child("main").child("files-top").child("search") }
+
+pub fn draw_files(s: State, p: Palette, mut v: ui.View<Msg>) {
+    let .Some(files) = s.files else { return }
+    v.col("files-top", ui.Box { h: .Fixed(FILES_TOP), gap: 12.0, pad: ui.Insets { left: FILE_MARGIN, top: 44.0, right: FILE_MARGIN } }) { mut v =>
+        let style = v.style(ui.Style { bg: .Some(p.card), radius: 10.0, border_w: 0.5, border: .Some(p.line), color: .Some(p.ink), font: ui.Font.sized(13.5, ui.FACE_REGULAR) })
+        v.field("search", "Search attachments by name, sender or subject  ${s.keymap.hint(.Search)}", files.filter.text, ui.FieldSpec { h: .Fixed(36.0), style }, { move text => files_msg(.Typed { text }) })
+        v.row("kinds", ui.Box { h: .Fixed(28.0), gap: 8.0 }) { mut v =>
+            let all: u64 = 0
+            for count in files.counts { all += count }
+            draw_kind("all", "", "All", "square.grid.2x2", all, files, p, mut v)
+            for i in 0..files.counts.len() {
+                let (kind, title, icon) = poscar.store.FILE_KINDS[i]
+                if files.counts[i] > 0 { draw_kind(kind, kind, title, icon, files.counts[i], files, p, mut v) }
+            }
+            v.space()
+            if s.index.accounts.len() > 1 {
+                let name = "All accounts"
+                for a in s.index.accounts { if a.id == files.filter.account { name = a.email.clone() } }
+                draw_button("account", "$name  ⇅", "", files_msg(.NextAccount), p, mut v)
+            }
+        }
+    }
+    if files.list.is_empty() {
+        v.col("empty", ui.Box { h: .Fill, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+            v.system_symbol("icon", "paperclip", 44.0, 36.0, 0, .Color { color: p.muted })
+            v.text("title", if all_is_shown(files) { "No attachments yet" } else { "No matching attachments" }, v.style(text_style(p.muted, 17.0, ui.FACE_REGULAR)))
+            v.text("note", "Attachments from mail of the last 90 days and from opened messages appear here.", v.style(text_style(p.muted, 12.5, ui.FACE_REGULAR)))
+        }
+        return
+    }
+    let columns = s.file_columns()
+    let height = CARD_HEIGHT + FILE_GAP
+    let (first, end) = s.visible_files()
+    let rows = (files.list.len() + columns - 1) / columns
+    let last = (end + columns - 1) / columns
+    let at = ui.ListAt { first: first / columns, end: last, anchor: first / columns, top: (first / columns).to_f32() * height - files.offset, sticky: .None, count: rows }
+    v.list("grid", ui.Box { h: .Fill, pad: ui.Insets.xy(FILE_MARGIN, 0.0) }, at) { mut v =>
+        for row in first / columns..last {
+            v.row_ix(row, ui.Box { h: .Fixed(height), gap: FILE_GAP }) { mut v =>
+                for i in row * columns..std.num.min((row + 1) * columns, files.list.len()) { draw_card(s, files, i, p, mut v) }
+            }
+        }
+    }
+}
+
+priv fn files_msg(move msg: FilesMsg) -> Msg { .Files { msg } }
+
+priv fn all_is_shown(files: Files) -> bool { files.filter.text.is_empty() && files.filter.kind.is_empty() && files.filter.account.is_empty() }
+
+priv fn draw_kind(key: str, kind: str, title: str, icon: str, count: u64, files: Files, p: Palette, mut v: ui.View<Msg>) {
+    let is_chosen = files.filter.kind == kind
+    let style = v.style(ui.Style { corners: .Capsule, border_w: 0.5, border: .Some(p.line), bg: .Some(if is_chosen { p.ink.with_alpha(0.1) } else { p.card }) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(11.0, 0.0), style }) { mut v =>
+        v.on_click(files_msg(.Kind { kind: kind.clone() }))
+        v.system_symbol("icon", icon, 14.0, 12.0, 0, .Color { color: p.ink })
+        v.text("title", title, v.style(text_style(p.ink, 12.5, ui.FACE_REGULAR)))
+        v.text("count", "$count", v.style(text_style(p.muted, 12.5, ui.FACE_REGULAR)))
+    }
+}
+
+priv fn draw_card(s: State, files: Files, i: u64, p: Palette, mut v: ui.View<Msg>) {
+    let file = files.list[i]
+    let is_selected = i == files.selected
+    let width = s.card_width()
+    let style = v.style(ui.Style { radius: 12.0, bg: .Some(if is_selected { p.ink.with_alpha(0.08) } else { p.card }), border_w: if is_selected { 2.0 } else { 0.5 }, border: .Some(if is_selected { p.unread } else { p.line }), clip_children: true })
+    v.col_ix(i, ui.Box { w: .Fixed(width), h: .Fixed(CARD_HEIGHT), style }) { mut v =>
+        // A click selects, another one opens.
+        v.on_click(files_msg(if is_selected { .Open { row: i } } else { .Select { row: i } }))
+        let icon = "doc"
+        for (kind, _, name) in poscar.store.FILE_KINDS { if kind == file.kind { icon = name.clone() } }
+        if files.images.get_cloned(file.id) is .Some(image) && !image.1.is_none() {
+            v.image("preview", ui.Size { w: width, h: PREVIEW_HEIGHT }, image.1)
+        } else {
+            v.row("preview", ui.Box { h: .Fixed(PREVIEW_HEIGHT), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(p.canvas) }) }) { mut v => v.system_symbol("icon", icon, 40.0, 34.0, 0, .Color { color: p.muted }) }
+        }
+        v.rect("line", ui.Box { h: .Fixed(0.5), style: v.style(ui.Style { bg: .Some(p.line) }) })
+        v.col("about", ui.Box { gap: 1.0, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+            one_line(mut v, "name", file.filename, .Fill, text_style(p.ink, 12.5, ui.FACE_MEDIUM))
+            one_line(mut v, "from", "${file.sender} · ${short_date(file.date, s.now, s.zone_ms)}", .Fill, text_style(p.muted, 11.5, ui.FACE_REGULAR))
+            v.row("rest", ui.Box { h: .Fixed(16.0), gap: 8.0 }) { mut v =>
+                one_line(mut v, "size", poscar.render.format_size(file.size), .Fill, text_style(p.muted, 11.0, ui.FACE_REGULAR))
+                if is_selected {
+                    draw_link("message", "Message", files_msg(.ShowMessage { row: i }), p, mut v)
+                    draw_link("save", "Download", files_msg(.Save { row: i }), p, mut v)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_link(key: str, text: str, move msg: Msg, p: Palette, mut v: ui.View<Msg>) {
+    v.row(key, ui.Box { w: .Hug }) { mut v =>
+        v.on_click(move msg)
+        v.text("text", text, v.style(text_style(p.unread, 11.0, ui.FACE_SEMIBOLD)))
+    }
+}

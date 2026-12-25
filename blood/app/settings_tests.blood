@@ -31,7 +31,7 @@ test "changes apply to the account on show" {
     s.update_settings(.Step { by: 1 })
     s.update_settings(.ToggleNews)
     assert !s.stored[1].notificationsEnabled && s.stored[1].name == "B"
-    s.update_settings(.Step { by: 2 })
+    s.update_settings(.Step { by: 3 })
     assert s.settings is .Some(settings) && settings.page == .General
 }
 
@@ -91,4 +91,37 @@ test "an index read later moves the mailbox and drafts to the accounts' new plac
     s.drafts = []
     s.take_index(poscar.store.Index.of(s.new_roster().accounts))
     assert s.mailbox.account is .None
+}
+
+test "shortcuts are recorded, cleared and reset" {
+    let s = open()
+    s.update_settings(.Go { page: .Shortcuts })
+    s.update_settings(.Record { id: "archive" })
+    s.record("y")
+    s.record("cmd+e")
+    s.finish_recording()
+    assert s.keymap.hint(.Archive) == "y ⌘E"
+    s.update_settings(.Record { id: "archive" })
+    s.record("esc")
+    s.record("q")
+    assert s.keymap.hint(.Archive) == "y ⌘E"
+    s.update_settings(.Record { id: "archive" })
+    s.record("backspace")
+    assert s.keymap.hint(.Archive) == ""
+    s.update_settings(.ResetKeys { id: "archive" })
+    assert s.keymap.hint(.Archive) == "e"
+    s.update_settings(.Record { id: HOT_KEY })
+    s.record("opt+m")
+    assert s.preferences.hot_key == "opt+m" && s.keymap.hint(.Archive) == "e"
+    s.update_settings(.Filter { text: "label" })
+    assert s.listed_keys().len() == 5
+}
+
+test "the app stays in the Dock or the menu bar" {
+    let s = open()
+    s.update_settings(.ToggleDock)
+    assert !s.preferences.is_in_dock && s.preferences.is_in_menu_bar
+    s.update_settings(.ToggleMenuBar)
+    assert s.preferences.is_in_dock && !s.preferences.is_in_menu_bar
+    assert std.json.decode<Preferences>("{\"loads_images\":true,\"has_hot_key\":true}")?.hot_key == "ctrl+opt+m"
 }
