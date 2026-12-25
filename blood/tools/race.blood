@@ -1,0 +1,105 @@
+/// The Blood side of `bench/run.py`: what the app does between a key press and having something to
+/// draw. Prints a line for each time: what, a tab, microseconds; and `=what`, a tab and a count,
+/// which must match the Swift side.
+namespace poscar
+
+/// The Swift app reads this many conversations at once; here they are all listed.
+priv const PAGE_SIZE: u64 = 300
+
+pub fn race(directory: str, queries: Vec<str>) needs { poscar.store.SQLite, poscar.mail.Charsets, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Random } fails { poscar.store.StorageError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = std.path.join(directory, "mail.sqlite")
+    let started = std.sys.Clock.now()
+    let s = State { index: poscar.store.Index.of([]), stored: read_accounts(directory)? }
+    let accounts = s.new_roster().accounts
+    let db = poscar.store.open_mail(path)?
+    defer db.close()
+    s.index = poscar.store.Index.load(db, accounts.clone(), .Some(FIRST_LOAD))?
+    s.start_list()
+    print_time("start", started)?
+    if queries.is_empty() { return }
+
+    for _ in 0..5 {
+        let from = std.sys.Clock.now()
+        s.index = poscar.store.Index.load(db, accounts.clone(), .None)?
+        print_time("index", from)?
+    }
+    s.preferences.loads_images = true
+    for round in 0..6 {
+        for account in 0..accounts.len() + 1 {
+            for kind in [poscar.store.Kind.Inbox, .Starred, .Sent, .Drafts, .Archive, .Spam, .Trash] {
+                s.mailbox = poscar.store.Mailbox { account: if account == 0 { .None } else { .Some((account - 1).to_u32()) }, kind }
+                let from = std.sys.Clock.now()
+                s.start_list()
+                print_time("list", from)?
+                if round == 0 { std.sys.Stdio.write_out("=list\t${std.num.min(s.threads.len(), PAGE_SIZE)}\n")? }
+            }
+        }
+        let from = std.sys.Clock.now()
+        let counts = s.index.inbox_counts()
+        print_time("counts", from)?
+        let unread: u64 = 0
+        for i in 1..counts.len() { unread += counts[i].unread }
+        if round == 0 { std.sys.Stdio.write_out("=counts\t$unread\n")? }
+    }
+    for round in 0..8 {
+        for query in queries {
+            s.query = query.clone()
+            let from = std.sys.Clock.now()
+            s.found = poscar.store.search(db, poscar.store.SearchQuery.parse(query))?
+            s.start_list()
+            print_time("search", from)?
+            if round == 0 { std.sys.Stdio.write_out("=search\t${std.num.min(s.threads.len(), PAGE_SIZE)}\n")? }
+        }
+    }
+    s.query = ""
+    s.mailbox = poscar.store.Mailbox { kind: .Archive }
+    s.start_list()
+    for _ in 0..3 {
+        for position in 0..std.num.min(s.threads.len(), 200) {
+            let from = std.sys.Clock.now()
+            let _ = conversation_page(s, position, db)?
+            print_time("open", from)?
+        }
+    }
+    for action in [poscar.store.Action.Star, .Unstar] {
+        for position in 0..std.num.min(s.threads.len(), 100) {
+            let from = std.sys.Clock.now()
+            star(mut s, position, action, db)?
+            print_time("star", from)?
+        }
+    }
+}
+
+/// As `act` does it, without telling the threads and the reader.
+priv fn star(mut s: State, position: u64, action: poscar.store.Action, db: poscar.store.Database) needs { poscar.store.SQLite, std.sys.Random, std.sys.Clock } fails { poscar.store.StorageError } {
+    let account = s.index.entries[s.threads[position].latest.to_u64()].account
+    let ids: Vec<i64> = []
+    for message in s.index.messages(s.threads[position].id, s.viewed_kind()) { ids.push(s.index.entries[message.to_u64()].id) }
+    let plan = poscar.store.Plan.of(action, poscar.store.load_targets(db, ids)?, s.index.places(account, s.viewed_kind()), s.viewed_kind())
+    if plan.operations.is_empty() { return }
+    let _ = poscar.store.add_action(db, new_action_id()?, s.index.accounts[account.to_u64()].id, plan, "", std.sys.Clock.wall().ns / 1_000_000 + 1_000_000_000)?
+    for change in plan.changes { s.index.apply(change.message_row_id, change.after) }
+}
+
+priv fn print_time(name: str, from: u64) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let ns = std.sys.Clock.now() - from
+    std.sys.Stdio.write_out("$name\t${ns.to_f64() / 1000.0}\n")?
+}
+
+namespace poscar.racing
+
+/// DIRECTORY and the queries with `|` between them; without queries only the start is timed.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let args = std.os.args()
+    provide { poscar.store.SQLite, poscar.mail.Charsets } {
+        try {
+            poscar.race(args[0], if args.len() > 1 { args[1].split("|") } else { [] })?
+            0
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("The race needs a directory with accounts.json and mail.sqlite")
+                1
+            }
+        }
+    }
+}

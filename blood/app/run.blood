@@ -469,6 +469,11 @@ priv fn is_light(s: State, position: u64, db: poscar.store.Database) -> bool nee
 priv fn prepare(mut s: State, position: u64, db: poscar.store.Database) -> bool needs { poscar.store.SQLite, poscar.mail.Charsets, WebViews } fails { poscar.store.StorageError } {
     let key = page_key(s, position)
     if WebViews.has(key) != 0 { return true }
+    WebViews.prepare(key, conversation_page(s, position, db)?)
+    false
+}
+
+priv fn conversation_page(s: State, position: u64, db: poscar.store.Database) -> str needs { poscar.store.SQLite, poscar.mail.Charsets } fails { poscar.store.StorageError } {
     let items: Vec<poscar.render.Item> = []
     let messages = s.index.messages(s.threads[position].id, s.viewed_kind())
     let owner = ""
@@ -491,8 +496,7 @@ priv fn prepare(mut s: State, position: u64, db: poscar.store.Database) -> bool 
     }
     let subject = s.index.entries[s.threads[position].latest.to_u64()].subject
     let shows_images = (s.preferences.loads_images || (s.shows_images && position == s.selected))
-    WebViews.prepare(key, poscar.render.Page.of(subject, items, owner, shows_images).html)
-    false
+    poscar.render.Page.of(subject, items, owner, shows_images).html
 }
 
 /// Search shows mail from Trash and Spam too, so those messages say where they are.

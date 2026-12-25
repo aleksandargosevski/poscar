@@ -208,6 +208,9 @@ app's is only read.
 Two tools check the app without opening a window: `tools/pictures.blood` draws its screens into files
 and `tools/rehearsal.blood` presses keys against `tools/imap_server.py`.
 
+`bench/run.py` times both versions on copies of the same mail, without windows or network, and checks
+that they give the same answers.
+
 ## Releasing
 
 Pushing a tag like `v1.2.3` runs `.github/workflows/release.yml`, which tests, builds and signs the
