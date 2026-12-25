@@ -36,9 +36,12 @@ static NSString *const RESIZE_SCRIPT =
 static PoscarReader *reader;
 static int event_pipe[2] = {-1, -1};
 
-static NSWindow *main_window(void) {
+// The main window is the first one; compose windows come later.
+NSWindow *poscar_main_window(void) {
+    static __weak NSWindow *found;
+    if (found) return found;
     for (NSWindow *window in NSApp.windows) {
-        if ((window.styleMask & NSWindowStyleMaskTitled) && window.contentView) return window;
+        if ((window.styleMask & NSWindowStyleMaskTitled) && window.contentView) return found = window;
     }
     return nil;
 }
@@ -59,7 +62,7 @@ static uint64_t microseconds(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_R
     [page.view setValue:@NO forKey:@"drawsBackground"];
     [page.view loadHTMLString:@"" baseURL:nil];
     [self.pages addObject:page];
-    [main_window().contentView addSubview:page.view positioned:NSWindowBelow relativeTo:nil];
+    [poscar_main_window().contentView addSubview:page.view positioned:NSWindowBelow relativeTo:nil];
 }
 
 - (PoscarPage *)pageFor:(uint64_t)key {
@@ -101,7 +104,7 @@ static uint64_t microseconds(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_R
 
 - (void)bringForward {
     WKWebView *view = self.shown.view;
-    NSView *root = main_window().contentView;
+    NSView *root = poscar_main_window().contentView;
     view.frame = self.frame;
     [root addSubview:view positioned:NSWindowAbove relativeTo:nil];
     if (self.logsTiming && self.shownAt) {
@@ -113,7 +116,7 @@ static uint64_t microseconds(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_R
 
 - (void)putBack {
     if (!self.shown) return;
-    [main_window().contentView addSubview:self.shown.view positioned:NSWindowBelow relativeTo:nil];
+    [poscar_main_window().contentView addSubview:self.shown.view positioned:NSWindowBelow relativeTo:nil];
     self.shown = nil;
 }
 
@@ -200,10 +203,16 @@ static uint64_t microseconds(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_R
 
 @end
 
+void poscar_post_event(NSString *event) { [reader send:event]; }
+
+// In poscar_compose.m.
+BOOL poscar_compose_key(NSEvent *event);
+
 // Keys always go to the app, whose shortcuts work the same with a conversation open. ⌘ combinations
 // stay with the page, so selected text can be copied.
 static void route_keys(void) {
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *event) {
+        if (poscar_compose_key(event)) return nil;
         NSResponder *first = event.window.firstResponder;
         if ((event.modifierFlags & NSEventModifierFlagCommand) || ![first isKindOfClass:NSView.class]) return event;
         for (NSView *view = (NSView *)first; view; view = view.superview) {
@@ -270,7 +279,7 @@ void poscar_web_hide(void) { [reader putBack]; }
 
 // `x` and `y` are window points from the top left; the content view counts from the bottom.
 void poscar_web_place(float x, float y, float w, float h) {
-    NSView *root = main_window().contentView;
+    NSView *root = poscar_main_window().contentView;
     if (!root) return;
     CGFloat top = root.isFlipped ? y : root.bounds.size.height - y - h;
     NSRect frame = NSMakeRect(x, top, w, h);

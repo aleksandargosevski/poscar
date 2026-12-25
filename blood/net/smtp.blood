@@ -1,0 +1,149 @@
+/// Hands a message to an SMTP server.
+namespace poscar.smtp
+
+pub shareable extern service Streams {
+    fn open(host: [u8], port: u16, tls: i32) -> u64 = "poscar_stream_open"
+    fn start_tls(handle: u64) = "poscar_stream_start_tls"
+    fn read(handle: u64, mut out: [u8], timeout_ms: u32) -> i64 = "poscar_stream_read"
+    fn write(handle: u64, data: [u8], timeout_ms: u32) -> i32 = "poscar_stream_write"
+    fn failure(handle: u64, mut out: [u8]) -> u64 = "poscar_stream_failure"
+    fn close(handle: u64) = "poscar_stream_close"
+}
+
+@derive(Copy, Eq)
+pub enum Security { Tls, StartTls, None }
+
+pub struct Server { pub host: str, pub port: u16, pub security: Security, pub username: str }
+
+/// Why the message was not sent, for the user.
+pub struct NotSent { pub message: str }
+
+priv struct Session { handle: u64, host: str, pending: std.bytes.Bytes }
+
+priv const TIMEOUT: i64 = -2
+priv const ANSWER_MS: u32 = 60_000
+priv const BUFFER_BYTES: u64 = 4096
+
+pub fn send(server: Server, credential: poscar.imap.Credential, from: str, recipients: Vec<poscar.mail.Address>, raw: Vec<u8>) needs { Streams } fails { NotSent } {
+    // An address is put into a command, so it must not be able to end it.
+    for address in recipients {
+        for i in 0..address.email.len() {
+            let c = address.email.byte(i)
+            if c <= 32 || c == '<' || c == '>' || c == 127 { fail NotSent { message: "${address.email.trim()} is not a valid address" } }
+        }
+    }
+    let s = Session { handle: Streams.open(server.host, server.port, if server.security == .Tls { 1 } else { 0 }), host: server.host.clone(), pending: std.bytes.Bytes.new() }
+    let handle = s.handle
+    defer Streams.close(handle)
+    let _ = s.answer(220)?
+    let offers = s.command("EHLO poscar.local", 250)?
+    if server.security == .StartTls {
+        let _ = s.command("STARTTLS", 220)?
+        // Anything received before the encryption could have been slipped in by someone else.
+        s.pending.clear()
+        Streams.start_tls(handle)
+        offers = s.command("EHLO poscar.local", 250)?
+    }
+    s.login(server.username, credential, std.text.ascii_upper_str(offers))?
+    let _ = s.command("MAIL FROM:<$from>", 250)?
+    for address in recipients { let _ = s.command("RCPT TO:<${address.email}>", 250)? }
+    let _ = s.command("DATA", 354)?
+    s.write(stuffed(raw))?
+    let _ = s.answer(250)?
+    // It is sent; how the goodbye goes changes nothing.
+    let _: Option<str> = try s.command("QUIT", 221)
+}
+
+/// The message as DATA wants it: leading dots doubled, and a line with a dot at the end.
+pub fn stuffed(raw: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + raw.len() / 50 + 8)
+    let at: u64 = 0
+    while at < raw.len() {
+        let start = at
+        let end = std.bytes.next_line(raw, mut at)
+        if end > start && raw[start] == '.' { out.push_byte('.') }
+        out.push_bytes(raw[start..end])
+        out.push_str("\r\n")
+    }
+    out.push_str(".\r\n")
+    out.into_vec()
+}
+
+priv fn Session.login(mut s: Session, username: str, credential: poscar.imap.Credential, offers: str) needs { Streams } fails { NotSent } {
+    match credential {
+        .Token(token) => {
+            let payload = std.enc.base64_str("user=$username\u{1}auth=Bearer $token\u{1}\u{1}", .Standard)
+            s.write("AUTH XOAUTH2 $payload\r\n")?
+            let (code, text) = s.read_answer()?
+            if code != 235 { fail NotSent { message: "Google rejected the sign-in: $text" } }
+        }
+        .Password(password) => {
+            if offers.contains("PLAIN") || !offers.contains("LOGIN") {
+                let _ = s.command("AUTH PLAIN ${std.enc.base64_str("\0$username\0$password", .Standard)}", 235)?
+            } else {
+                let _ = s.command("AUTH LOGIN", 334)?
+                let _ = s.command(std.enc.base64_str(username, .Standard), 334)?
+                let _ = s.command(std.enc.base64_str(password, .Standard), 235)?
+            }
+        }
+    }
+}
+
+priv fn Session.command(mut s: Session, line: str, expected: u64) -> str needs { Streams } fails { NotSent } {
+    s.write("$line\r\n")?
+    s.answer(expected)?
+}
+
+priv fn Session.answer(mut s: Session, expected: u64) -> str needs { Streams } fails { NotSent } {
+    let (code, text) = s.read_answer()?
+    // 251 is "accepted, and forwarded elsewhere".
+    if code != expected && !(expected == 250 && code == 251) { fail NotSent { message: "${s.host} replied $code: $text" } }
+    text
+}
+
+/// Reads `250-…` lines up to the `250 …` that ends the reply.
+priv fn Session.read_answer(mut s: Session) -> (u64, str) needs { Streams } fails { NotSent } {
+    let text = ""
+    loop {
+        let line = s.read_line()?
+        if line.len() < 3 { fail NotSent { message: "${s.host} did not answer like a mail server" } }
+        if !text.is_empty() { text.push("\n") }
+        if line.len() > 4 && line.is_char_boundary(4) { text.push(line[4..]) }
+        if line.len() > 3 && line.byte(3) == '-' { continue }
+        let code: u64 = if line.is_char_boundary(3) { std.num.parse_u64(line[0..3].clone()) ?? 0 } else { 0 }
+        return (code, text)
+    }
+}
+
+priv fn Session.read_line(mut s: Session) -> str needs { Streams } fails { NotSent } {
+    loop {
+        let newline = std.bytes.find_byte(s.pending, 0, s.pending.len(), '\n')
+        if newline < s.pending.len() {
+            let line = std.text.from_utf8_lossy(s.pending.view_range(0, newline)).trim_end()
+            s.pending.consume(newline + 1)
+            return line
+        }
+        let from = s.pending.len()
+        s.pending.resize(from + BUFFER_BYTES, 0)
+        let count = Streams.read(s.handle, mut s.pending.slice_mut(from, from + BUFFER_BYTES), ANSWER_MS)
+        s.pending.truncate(from + if count > 0 { count.to_u64() } else { 0 })
+        if count <= 0 { fail s.lost(count) }
+    }
+}
+
+priv fn Session.write(s: Session, data: [u8]) needs { Streams } fails { NotSent } {
+    let status = Streams.write(s.handle, data, ANSWER_MS)
+    if status != 0 { fail s.lost(status.to_i64()) }
+}
+
+priv fn Session.lost(s: Session, status: i64) -> NotSent needs { Streams } {
+    if status == TIMEOUT { return NotSent { message: "${s.host} did not answer in time" } }
+    let buffer = std.bytes.Bytes.zeroed(512)
+    let len = Streams.failure(s.handle, mut buffer.slice_mut(0, 512))
+    NotSent { message: "${s.host}: ${std.text.from_utf8_lossy(buffer.view_range(0, len))}" }
+}
+
+test "doubles leading dots and ends with one" {
+    assert std.text.from_utf8_lossy(stuffed("a\r\n.b\n..c")) == "a\r\n..b\r\n...c\r\n.\r\n"
+    assert std.text.from_utf8_lossy(stuffed("")) == ".\r\n"
+}

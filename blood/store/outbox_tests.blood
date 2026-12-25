@@ -1,0 +1,89 @@
+namespace poscar.store
+
+priv const SENT_AT: i64 = 1_793_711_100_000
+
+priv fn account() -> Account { Account { id: "g", email: "me@x.rs", name: "Me", color: 0, is_gmail: true } }
+
+priv fn letter() -> poscar.mail.Outgoing {
+    poscar.mail.Outgoing {
+        from: poscar.mail.Address { name: "Me", email: "me@x.rs" }, to: [poscar.mail.Address { email: "ana@x.rs" }], cc: [], bcc: [], subject: "Re: S", body: "Hvala!"
+        signature: .None, quoted_text: .None, attachments: [], in_reply_to: .Some("a"), references: ["a"]
+    }
+}
+
+/// A database with one conversation, whose message has row id 1.
+priv fn mailbox() -> Database needs { SQLite } fails { StorageError } {
+    let db = open_mail(":memory:")?
+    add_folder(db, "g", "All", "all")?
+    add_message(db, 1, "g", "All", "t1", "a", 1, true, "\u{1F}\\Inbox\u{1F}", "ana@x.rs")?
+    db
+}
+
+priv fn shown(db: Database) -> u32 needs { SQLite } fails { StorageError } {
+    Index.load(db, [account()], .None)?.list(Mailbox {})[0].count
+}
+
+test "a reply shows at once and leaves when it is taken back" {
+    provide { SQLite, poscar.mail.Charsets } {
+        let db = mailbox()?
+        defer db.close()
+        let id = queue_message(db, account(), letter(), "new@x.rs", .Some(1), SENT_AT, SENT_AT, false)?
+        assert shown(db)? == 2
+        assert claim_message(db, SENT_AT - 1)? is .None
+        assert next_message_in(db, SENT_AT - 700)? == .Some(700)
+        let taken = unqueue_message(db, id)?
+        assert taken is .Some(q) && q.message == letter() && q.reply_to == .Some(1)
+        assert shown(db)? == 1
+        assert queued_messages(db)?.is_empty()
+    }
+}
+
+test "a message that is being sent cannot be taken back or sent twice" {
+    provide { SQLite, poscar.mail.Charsets } {
+        let db = mailbox()?
+        defer db.close()
+        let id = queue_message(db, account(), letter(), "new@x.rs", .Some(1), SENT_AT, SENT_AT, false)?
+        assert claim_message(db, SENT_AT)? is .Some(q) && q.raw.len() > 0
+        assert unqueue_message(db, id)? is .None
+        assert claim_message(db, SENT_AT)? is .None
+        hasten_message(db, id, SENT_AT)?
+        assert claim_message(db, SENT_AT)? is .None
+        message_sent(db, id)?
+        assert queued_messages(db)?.is_empty() && shown(db)? == 2
+    }
+}
+
+test "a refused message leaves its conversation and can be opened again" {
+    provide { SQLite, poscar.mail.Charsets } {
+        let db = mailbox()?
+        defer db.close()
+        let id = queue_message(db, account(), letter(), "new@x.rs", .Some(1), SENT_AT, SENT_AT, false)?
+        if claim_message(db, SENT_AT)? is .Some(q) { message_failed(db, q, "554 spam")? }
+        assert shown(db)? == 1
+        assert claim_message(db, SENT_AT)? is .None
+        assert unqueue_message(db, id)? is .Some(q) && q.error == "554 spam"
+    }
+}
+
+test "sending cut off by a quit is reported, not repeated" {
+    provide { SQLite, poscar.mail.Charsets } {
+        let db = mailbox()?
+        defer db.close()
+        let _ = queue_message(db, account(), letter(), "new@x.rs", .None, SENT_AT, SENT_AT, false)?
+        let _ = claim_message(db, SENT_AT)?
+        mark_interrupted(db)?
+        assert queued_messages(db)?[0].error == INTERRUPTED
+        assert claim_message(db, SENT_AT)? is .None
+    }
+}
+
+test "scheduled mail waits, joins no conversation yet, and can be sent now" {
+    provide { SQLite, poscar.mail.Charsets } {
+        let db = mailbox()?
+        defer db.close()
+        let id = queue_message(db, account(), letter(), "new@x.rs", .Some(1), SENT_AT + 3_600_000, SENT_AT, true)?
+        assert shown(db)? == 1 && claim_message(db, SENT_AT)? is .None
+        hasten_message(db, id, SENT_AT)?
+        assert claim_message(db, SENT_AT)? is .Some(_)
+    }
+}

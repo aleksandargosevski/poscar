@@ -1,0 +1,192 @@
+/// Messages waiting to be sent, and what a reply needs to know about the message it answers.
+namespace poscar.store
+
+pub struct Queued {
+    pub id: i64
+    pub account: str
+    pub send_at: i64
+    pub message_id: str
+    pub reply_to: Option<i64>
+    pub message: poscar.mail.Outgoing
+    pub raw: Vec<u8>
+    /// Why it was not sent, empty when it still will be.
+    pub error: str
+}
+
+/// The parts of a stored message a reply is made from.
+pub struct Original {
+    pub id: i64
+    pub from: poscar.mail.Address
+    pub to: str
+    pub cc: str
+    pub reply_to: str
+    pub subject: str
+    pub message_id: str
+    pub references: Vec<str>
+    pub thread_key: str
+    pub folder: str
+    pub uid: i64
+    pub date: i64
+    pub snippet: str
+}
+
+/// A message that is being sent carries this, so that one cut off by a crash or a quit is shown
+/// to the user instead of being lost or sent twice.
+pub const INTERRUPTED: str = "Sending was interrupted, so it may or may not have arrived"
+
+priv const COLUMNS: str = "id, accountId, sendAt, messageId, replyToMessageRowId, message, raw, COALESCE(lastError, '')"
+
+/// Queues a message. Unless it is scheduled for later, a reply shows in its conversation at once.
+pub fn queue_message(db: Database, account: Account, message: poscar.mail.Outgoing, message_id: str, reply_to: Option<i64>, send_at: i64, now: i64, is_scheduled: bool) -> i64 needs { SQLite, poscar.mail.Charsets } fails { StorageError } {
+    let raw = message.build(message_id, send_at)
+    let id: i64 = 0
+    db.write { =>
+        let _ = db.execute("INSERT INTO outbox (accountId, sendAt, message, raw, messageId, replyToMessageRowId) VALUES (?, ?, ?, ?, ?, ?)", [
+            .Text(account.id.clone()), .Text(poscar.mail.stored_date(send_at)), .Blob(std.bytes.of_str(std.json.encode(message))), .Blob(raw.clone()), .Text(message_id.clone())
+            if reply_to is .Some(original) { .Int(original) } else { .Null }
+        ])?
+        id = db.last_id()
+        if !is_scheduled { show_reply(db, account, id, message, message_id, raw, reply_to, now)? }
+    }?
+    id
+}
+
+/// Takes a message back before it is sent; `.None` when it is too late.
+pub fn unqueue_message(db: Database, id: i64) -> Option<Queued> needs { SQLite } fails { StorageError } {
+    let taken: Option<Queued> = .None
+    db.write { =>
+        if load_queued(db, "id = ? AND (lastError IS NULL OR lastError <> '$SENDING')", [.Int(id)])? is .Some(queued) {
+            forget_message(db, queued)?
+            taken = .Some(queued)
+        }
+    }?
+    taken
+}
+
+/// Marks the message as being sent, in the database only: `INTERRUPTED` is what it means later.
+priv const SENDING: str = "sending"
+
+/// Takes the next message that is due, which can no longer be taken back.
+pub fn claim_message(db: Database, now: i64) -> Option<Queued> needs { SQLite } fails { StorageError } {
+    let claimed: Option<Queued> = .None
+    db.write { =>
+        if load_queued(db, "sendAt <= ? AND lastError IS NULL ORDER BY sendAt", [.Text(poscar.mail.stored_date(now))])? is .Some(queued) {
+            let _ = db.execute("UPDATE outbox SET lastError = ? WHERE id = ?", [.Text(SENDING), .Int(queued.id)])?
+            claimed = .Some(queued)
+        }
+    }?
+    claimed
+}
+
+/// Explains messages the last run was still sending. Must run before anything is sent.
+pub fn mark_interrupted(db: Database) needs { SQLite } fails { StorageError } {
+    let _ = db.execute("UPDATE outbox SET lastError = ? WHERE lastError = ?", [.Text(INTERRUPTED), .Text(SENDING)])?
+}
+
+/// Milliseconds until the next message is due.
+pub fn next_message_in(db: Database, now: i64) -> Option<i64> needs { SQLite } fails { StorageError } {
+    let query = db.query("SELECT sendAt FROM outbox WHERE lastError IS NULL ORDER BY sendAt LIMIT 1", [])?
+    defer query.finish()
+    if !query.next()? { return .None }
+    .Some(std.num.max(parse_date(query.text(0)) - now, 0))
+}
+
+pub fn message_sent(db: Database, id: i64) needs { SQLite } fails { StorageError } {
+    let _ = db.execute("DELETE FROM outbox WHERE id = ?", [.Int(id)])?
+}
+
+/// The message was not sent: it leaves its conversation and waits for the user.
+pub fn message_failed(db: Database, queued: Queued, error: str) needs { SQLite } fails { StorageError } {
+    db.write { =>
+        let _ = db.execute("UPDATE outbox SET lastError = ? WHERE id = ?", [.Text(error.clone()), .Int(queued.id)])?
+        hide_reply(db, queued)?
+    }?
+}
+
+/// Everything waiting, soonest first. `raw` is left empty.
+pub fn queued_messages(db: Database) -> Vec<Queued> needs { SQLite } fails { StorageError } {
+    let out: Vec<Queued> = []
+    let query = db.query("SELECT ${COLUMNS.replace(" raw,", " x'',")} FROM outbox ORDER BY sendAt", [])?
+    defer query.finish()
+    while query.next()? { out.push(read_queued(query)?) }
+    out
+}
+
+/// Sends a scheduled message now.
+pub fn hasten_message(db: Database, id: i64, now: i64) needs { SQLite } fails { StorageError } {
+    let _ = db.execute("UPDATE outbox SET sendAt = ?, lastError = NULL WHERE id = ? AND lastError IS NOT '$SENDING'", [.Text(poscar.mail.stored_date(now)), .Int(id)])?
+}
+
+pub fn load_original(db: Database, id: i64) -> Option<Original> needs { SQLite } fails { StorageError } {
+    let query = db.query("SELECT fromName, fromEmail, toAddresses, ccAddresses, replyTo, subject, COALESCE(messageId, ''), \"references\", threadKey, folder, uid, date, snippet FROM message WHERE id = ?", [.Int(id)])?
+    defer query.finish()
+    if !query.next()? { return .None }
+    let references = query.text(7).split(" ")
+    references.retain { reference => !reference.is_empty() }
+    .Some(Original {
+        id
+        from: poscar.mail.Address { name: query.text(0), email: query.text(1) }
+        to: query.text(2)
+        cc: query.text(3)
+        reply_to: query.text(4)
+        subject: query.text(5)
+        message_id: query.text(6)
+        references
+        thread_key: query.text(8)
+        folder: query.text(9)
+        uid: query.int(10)
+        date: parse_date(query.text(11))
+        snippet: query.text(12)
+    })
+}
+
+/// Known people, those written to most first.
+pub fn load_contacts(db: Database) -> Vec<poscar.mail.Address> needs { SQLite } fails { StorageError } {
+    let out: Vec<poscar.mail.Address> = []
+    let query = db.query("SELECT email, name FROM contact ORDER BY score DESC, lastSeen DESC LIMIT 20000", [])?
+    defer query.finish()
+    while query.next()? { out.push(poscar.mail.Address { email: query.text(0), name: query.text(1) }) }
+    out
+}
+
+/// Stores the reply in a folder no server has, with a negative UID, so that sync and actions
+/// leave it alone until the server's copy takes its place.
+priv fn show_reply(db: Database, account: Account, outbox_id: i64, message: poscar.mail.Outgoing, message_id: str, raw: Vec<u8>, reply_to: Option<i64>, now: i64) needs { SQLite, poscar.mail.Charsets } fails { StorageError } {
+    let .Some(original_id) = reply_to else { return }
+    let .Some(original) = load_original(db, original_id)? else { return }
+    let parsed = poscar.mail.Message.parse(raw)
+    let _ = db.execute(
+        "INSERT INTO message (accountId, folder, uid, threadKey, messageId, inReplyTo, \"references\", subject, fromName, fromEmail, toAddresses, ccAddresses, replyTo, date, size, seen, flagged, answered, draft, labels, hasAttachments, snippet, hasBody) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, 1, 0, 0, 0, ?, ?, ?, 1)"
+        [
+            .Text(account.id.clone()), .Text(PENDING_FOLDER), .Int(-outbox_id), .Text(original.thread_key.clone()), .Text(message_id.clone()), Value.optional(message.in_reply_to ?? ""), .Text(std.text.join(message.references, " "))
+            .Text(message.subject.clone()), .Text(message.from.name.clone()), .Text(message.from.email.clone()), .Text(poscar.mail.format_addresses(message.to)), .Text(poscar.mail.format_addresses(message.cc))
+            .Text(poscar.mail.stored_date(now)), .Int(raw.len().to_i64()), .Text(if account.is_gmail { encode_labels(["\\Sent"]) } else { "" }), Value.bool(parsed.visible_count() > 0), .Text(poscar.mail.snippet(parsed.plain_text()))
+        ]
+    )?
+    let _ = db.execute("INSERT INTO body (messageRowId, raw) VALUES (?, ?)", [.Int(db.last_id()), .Blob(raw.clone())])?
+    bump_revision(db)?
+}
+
+priv fn hide_reply(db: Database, queued: Queued) needs { SQLite } fails { StorageError } {
+    let _ = db.execute("DELETE FROM message WHERE accountId = ? AND folder = ? AND messageId = ?", [.Text(queued.account.clone()), .Text(PENDING_FOLDER), .Text(queued.message_id.clone())])?
+    bump_revision(db)?
+}
+
+priv fn forget_message(db: Database, queued: Queued) needs { SQLite } fails { StorageError } {
+    message_sent(db, queued.id)?
+    hide_reply(db, queued)?
+}
+
+priv fn load_queued(db: Database, condition: str, values: Vec<Value>) -> Option<Queued> needs { SQLite } fails { StorageError } {
+    let query = db.query("SELECT $COLUMNS FROM outbox WHERE $condition LIMIT 1", values)?
+    defer query.finish()
+    if query.next()? { .Some(read_queued(query)?) } else { .None }
+}
+
+priv fn read_queued(query: Query) -> Queued needs { SQLite } fails { StorageError } {
+    let reply_to = query.int(4)
+    let message = try { std.json.decode<poscar.mail.Outgoing>(query.text(5))? } catch {
+        std.json.Bad => fail StorageError { message: "A message waiting to be sent could not be read" }
+    }
+    Queued { id: query.int(0), account: query.text(1), send_at: parse_date(query.text(2)), message_id: query.text(3), reply_to: if reply_to == 0 { .None } else { .Some(reply_to) }, message, raw: query.bytes(6), error: query.text(7) }
+}

@@ -1,0 +1,89 @@
+namespace poscar.mail
+
+priv fn sample() -> Outgoing {
+    Outgoing {
+        from: Address { name: "Aleksandar Gošević", email: "a@example.com" }
+        to: [Address { name: "Doe, John", email: "john@example.com" }, Address { email: "ana@example.com" }]
+        cc: []
+        bcc: [Address { email: "tajna@example.com" }]
+        subject: "Ponuda — čćšđž i još dosta reči da naslov pređe u drugi red"
+        body: "Zdravo,\n\n**Hvala** na poruci.\n${std.text.repeat("dugačka linija ", 20)}\n.tačka na početku"
+        signature: .Some(Signature { source: "*Aca*", format: "markdown" })
+        quoted_text: .Some("On Monday, Ana wrote:\n\n> Zdravo")
+        attachments: [OutgoingFile { filename: "ugovor č.pdf", mime_type: "application/pdf", data: std.enc.base64_str("%PDF-1.4 ${std.text.repeat("x", 200)}", .Standard) }]
+        in_reply_to: .Some("orig@example.com")
+        references: ["root@example.com", "orig@example.com"]
+    }
+}
+
+test "builds a message that parses back" {
+    provide { Charsets } {
+        let m = sample()
+        let raw = m.build("new-id@example.com", 1_793_711_100_000)
+        let parsed = Message.parse(raw)
+        assert parsed.headers.decoded("Subject") == m.subject
+        assert parsed.headers.addresses("From") == [m.from.clone()]
+        assert parsed.headers.addresses("To") == m.to
+        assert parsed.headers.message_ids("References") == m.references
+        assert parsed.headers.message_ids("Message-ID") == ["new-id@example.com"]
+        assert parse_mail_date(parsed.headers.get("Date") ?? "") == .Some(1_793_711_100_000)
+        assert (parsed.text ?? "").replace("\r\n", "\n") == m.plain_text()
+        assert (parsed.html ?? "").replace("\r\n", "\n") == m.html()
+        assert parsed.attachments.len() == 1 && parsed.attachments[0].filename == "ugovor č.pdf"
+        assert parsed.attachments[0].data(raw).len() == 209
+        let text = std.text.from_utf8_lossy(raw)
+        assert !text.contains("tajna@example.com")
+        for line in text.split("\r\n") {
+            assert line.len() <= 998
+            assert !line.contains("\n")
+        }
+    }
+}
+
+test "puts body, signature and quote in order" {
+    let m = sample()
+    assert m.plain_text().ends_with("-- \n*Aca*\n\nOn Monday, Ana wrote:\n\n> Zdravo")
+    let html = m.html()
+    let strong = html.find("<strong>Hvala</strong>")?
+    let signature = html.find("<em>Aca</em>")?
+    let quote = html.find("<blockquote style=")?
+    assert strong < signature && signature < quote
+}
+
+test "keeps line breaks and escapes HTML in Markdown" {
+    assert markdown_to_html("Pozdrav,\nAca").contains("Pozdrav,<br />")
+    let html = markdown_to_html("> <img src=x onerror=alert(1)>\n\n<script>1</script>")
+    assert !html.contains("<img") && !html.contains("<script")
+    assert !markdown_to_html("```\na\nb\n```").contains("<br")
+}
+
+test "a header cannot be broken out of" {
+    provide { Charsets } {
+        let m = Outgoing { subject: "Hi\r\nBcc: x@y.rs", attachments: [], ..sample() }
+        let headers = Message.parse(m.build("i@x", 0)).headers
+        assert headers.get("Bcc") is .None
+    }
+}
+
+test "queued messages are written the way the Swift app reads them" {
+    let text = std.json.encode(sample())
+    assert text.starts_with("{\"from\":{\"name\":\"Aleksandar Gošević\",\"email\":\"a@example.com\"},\"to\":[")
+    assert text.contains("\"quotedText\":\"On Monday") && text.contains("\"mimeType\":\"application/pdf\"") && text.contains("\"inReplyTo\":\"orig@example.com\"")
+    let old = std.json.decode<Outgoing>("{\"from\":{\"name\":\"\",\"email\":\"a@example.com\"},\"to\":[],\"cc\":[],\"bcc\":[],\"subject\":\"Hi\",\"body\":\"Text\",\"attachments\":[],\"references\":[]}")?
+    assert old.signature is .None && old.plain_text() == "Text"
+}
+
+test "separators turn typed addresses into tokens" {
+    let r = Recipients {}
+    r.type_text("Ana Pet")
+    assert r.addresses.is_empty() && r.draft == "Ana Pet"
+    r.type_text("ana@x.com; mar")
+    assert r.addresses.len() == 1 && r.draft == "mar"
+    r.type_text("\"Doe, John\" <john@x.com>, nije adresa, ANA@x.com,")
+    assert r.addresses.len() == 2 && r.addresses[1].name == "Doe, John"
+    assert r.draft == "nije adresa"
+    assert !r.commit()
+    r.draft = "b@y.com"
+    r.type_text("b@y.com ")
+    assert r.addresses.len() == 3 && r.draft.is_empty()
+}

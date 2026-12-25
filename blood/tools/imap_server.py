@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""A small IMAP server with made-up mail, to try syncing and actions without a real account.
+"""A small mail server with made-up mail, to try things without a real account.
 
     imap_server.py PORT [MESSAGES] [--gmail]
 
-It listens on 127.0.0.1 only, takes any password and forgets everything when it stops. Lines on
+IMAP is on PORT and SMTP on PORT + 1. It listens on 127.0.0.1 only, takes any password and forgets everything when it stops. Lines on
 standard input change the mailbox: `new SUBJECT` delivers a message, `refuse` makes the next
 STORE or MOVE fail, `drop` closes every connection, `slow SECONDS` delays each FETCH and
+`reject` makes the next message sent be refused, `sent` prints the messages sent as JSON and
 `state` prints the folders as JSON.
 """
 import base64
@@ -32,7 +33,7 @@ if GMAIL:
     FOLDERS |= {"[Gmail]": Folder(r"\Noselect"), ALL: Folder(r"\All"), TRASH: Folder(r"\Trash"), SPAM: Folder(r"\Junk"), "&AWE-kola": Folder(r"\HasNoChildren")}
 else:
     FOLDERS |= {"Sent": Folder(r"\Sent"), TRASH: Folder(r"\Trash"), SPAM: Folder(r"\Junk"), "Archive": Folder("")}
-CLIENTS, STATE = set(), {"refuse": False, "slow": 0.0, "count": 0}
+CLIENTS, SENT, STATE = set(), [], {"reject": False, "refuse": False, "slow": 0.0, "count": 0}
 
 
 def deliver(subject, folder=ALL, age_s=0):
@@ -87,6 +88,10 @@ class Client(socketserver.StreamRequestHandler):
                 while (m := re.search(r"\{(\d+)\}$", text)):
                     self.say("+ go on")
                     literal = self.rfile.read(int(m[1])).decode()
+                    if " APPEND " in text:
+                        with LOCK:
+                            self.store(re.search(r'"([^"]*)"', text)[1], literal.encode())
+                        literal = ""
                     text = text[:m.start()] + '"' + literal + '"' + self.rfile.readline().decode().rstrip("\r\n")
                 tag, _, rest = text.partition(" ")
                 if rest.upper() == "IDLE":
@@ -103,8 +108,19 @@ class Client(socketserver.StreamRequestHandler):
         finally:
             CLIENTS.discard(self)
 
+    def store(self, path, raw):
+        STATE["count"] += 1
+        f = FOLDERS[path]
+        f.modseq += 1
+        header, _, body = raw.partition(b"\r\n\r\n")
+        f.messages.append({"uid": f.next, "flags": {"\\Seen"}, "labels": {"\\Sent"}, "date": time.strftime("%d-%b-%Y %H:%M:%S +0000", time.gmtime()),
+                           "thread": STATE["count"], "modseq": f.modseq, "header": header + b"\r\n", "body": body})
+        f.next += 1
+
     def answer(self, command):
         upper = command.upper()
+        if upper.startswith("APPEND"):
+            return "OK stored"
         args = re.findall(r'"([^"]*)"', command)
         if upper.startswith("LOGIN"):
             return "OK in"
@@ -185,6 +201,37 @@ class Client(socketserver.StreamRequestHandler):
             self.say(out + ")")
 
 
+class Mailer(socketserver.StreamRequestHandler):
+    def handle(self):
+        say = lambda line: self.wfile.write(line.encode() + b"\r\n")
+        say("220 Test mailer")
+        to = []
+        while line := self.rfile.readline().decode().strip():
+            word = line.split(" ")[0].upper()
+            if word == "EHLO":
+                say("250-localhost")
+                say("250 AUTH PLAIN LOGIN")
+            elif word == "AUTH":
+                say("235 in")
+            elif word == "RCPT":
+                to.append(line[line.index("<") + 1:-1])
+                say("250 ok")
+            elif word == "DATA":
+                say("354 go on")
+                lines = []
+                while (part := self.rfile.readline()) != b".\r\n":
+                    lines.append(part[1:] if part.startswith(b".") else part)
+                if STATE["reject"]:
+                    STATE["reject"] = False
+                    say("554 This looks like spam")
+                    to = []
+                    continue
+                SENT.append({"to": to, "raw": b"".join(lines).decode()})
+                say("250 taken")
+            else:
+                say("221 bye" if word == "QUIT" else "250 ok")
+
+
 class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address, daemon_threads = True, True
 
@@ -195,6 +242,8 @@ def main():
         deliver(f"Probna poruka {i + 1}", age_s=(total - i) * 600)
     server = Server(("127.0.0.1", int(WORDS[0])), Client)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    mailer = Server(("127.0.0.1", int(WORDS[0]) + 1), Mailer)
+    threading.Thread(target=mailer.serve_forever, daemon=True).start()
     print("ready", flush=True)
     for line in sys.stdin:
         word, _, rest = line.strip().partition(" ")
@@ -202,6 +251,10 @@ def main():
             deliver(rest)
         elif word == "refuse":
             STATE["refuse"] = True
+        elif word == "reject":
+            STATE["reject"] = True
+        elif word == "sent":
+            print(json.dumps(SENT), flush=True)
         elif word == "slow":
             STATE["slow"] = float(rest)
         elif word == "drop":

@@ -6,8 +6,16 @@ pub const ROW_HEIGHT: f32 = 54.0
 pub const LIST_TOP: f32 = 96.0
 priv const DAY_MS: i64 = 86_400_000
 
+/// The windows: the mail, and one per message being written.
+@derive(Copy, Eq)
+pub enum Win { Main, Draft { number: u32 } }
+
 @derive(Eq)
 pub enum Msg {
+    Draft { number: u32, msg: DraftMsg }
+    /// Opens a queued message for changes, or sends it now.
+    Requeue { row: u64, is_now: bool }
+    ShowQueue
     Key { ch: u32 }
     Enter
     Escape
@@ -31,6 +39,10 @@ pub enum Msg {
 /// A row of the list: a date heading or a conversation.
 pub enum Row { Heading(str), Conversation(u64) }
 
+/// What `z` takes back.
+@derive(Eq)
+pub enum Undo { Action(str), Send(i64) }
+
 /// Work for the main loop, which may use the database and the web views.
 @derive(Copy)
 pub struct Pending {
@@ -40,6 +52,12 @@ pub struct Pending {
     pub sync_event: bool = false
     pub check_mail: bool = false
     pub undo: bool = false
+    pub compose: bool = false
+    pub queue_changed: bool = false
+    pub reply: Option<ReplyMode> = .None
+    /// A queued message to open again, or to send now.
+    pub reopen: Option<i64> = .None
+    pub hasten: Option<i64> = .None
     pub action: Option<poscar.store.Action> = .None
     /// Mark the open conversation as read, without a word about it.
     pub is_read: bool = false
@@ -72,8 +90,19 @@ pub struct State {
     pub pending: Pending = Pending {}
     /// Revision of the last local change; an index read before it is out of date.
     pub revision: i64 = 0
-    /// Ids of the actions `z` can take back, latest last.
-    pub undoable: Vec<str> = []
+    /// Latest last.
+    pub undoable: Vec<Undo> = []
+    pub drafts: Vec<Draft> = []
+    pub draft_orders: Vec<(u32, DraftOrder)> = []
+    /// People to suggest, read when the first message is written.
+    pub contacts: Vec<poscar.mail.Address> = []
+    /// Messages waiting to be sent, and whether they are shown instead of the list.
+    pub queued: Vec<poscar.store.Queued> = []
+    pub shows_queue: bool = false
+    pub queue_row: u64 = 0
+    priv last_draft: u32 = 0
+    /// Compose windows whose keyboard focus moves into the native editor, or out of it.
+    pub editor_focus: Vec<(u32, bool)> = []
     pub toast: str = ""
     pub toast_number: u64 = 0
     /// Whether `z` would take back what the toast tells about.
@@ -117,6 +146,9 @@ pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Read(selection) => if selection == s.selection && s.is_open { s.pending.is_read = true }
         .ToastDone(number) => if number == s.toast_number { s.toast = "" }
         .Tick => {}
+        .Draft { number, msg } => s.update_draft(number, move msg, mut cmds)
+        .ShowQueue => s.show_queue()
+        .Requeue { row, is_now } => s.requeue(row, is_now)
     }
     // Running through the list with `j` prepares nothing until it rests for a moment.
     if s.selection != before {
@@ -155,7 +187,9 @@ pub fn State.viewed_kind(s: State) -> poscar.store.Kind {
 priv fn State.press(mut s: State, ch: u32, mut cmds: ui.Cmds<Msg>) {
     let prefix = s.prefix
     s.prefix = 0
+    if s.shows_queue && prefix != 'g' && ch != 'g' && ch != 'c' && ch != 'z' && ch != '/' { return s.press_in_queue(ch) }
     if prefix == 'g' {
+        if ch == 'o' { return s.show_queue() }
         if ch == 'g' { return s.select(0) }
         if kind_of_key(ch) is .Some(kind) { s.show(poscar.store.Mailbox { account: s.mailbox.account, kind }) }
         return
@@ -178,6 +212,10 @@ priv fn State.press(mut s: State, ch: u32, mut cmds: ui.Cmds<Msg>) {
         'I' => s.pending.action = .Some(.MarkRead)
         'U' => s.pending.action = .Some(.MarkUnread)
         'z' => s.pending.undo = true
+        'c' => s.pending.compose = true
+        'r' => s.pending.reply = .Some(.Reply)
+        'a' => s.pending.reply = .Some(.ReplyAll)
+        'f' => s.pending.reply = .Some(.Forward)
         'G' => if !s.threads.is_empty() { s.select(s.threads.len() - 1) }
         'o' | 'l' => s.open()
         'u' | 'h' => s.close()
@@ -188,6 +226,7 @@ priv fn State.press(mut s: State, ch: u32, mut cmds: ui.Cmds<Msg>) {
         }
         '/' => {
             s.close()
+            s.shows_queue = false
             s.is_typing = true
             cmds.focus(search_field_id())
         }
@@ -215,12 +254,79 @@ priv fn kind_of_key(ch: u32) -> Option<poscar.store.Kind> {
 }
 
 priv fn State.enter(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.shows_queue { return s.requeue(s.queue_row, false) }
     if s.is_typing {
         s.is_typing = false
         cmds.focus(ui.NO_KEY)
     } else {
         s.open()
     }
+}
+
+/// A number no draft has had yet.
+pub fn State.next_draft(mut s: State) -> u32 {
+    s.last_draft += 1
+    s.last_draft
+}
+
+pub fn State.draft_position(s: State, number: u32) -> Option<u64> {
+    for i in 0..s.drafts.len() {
+        if s.drafts[i].number == number { return .Some(i) }
+    }
+    .None
+}
+
+priv fn State.update_draft(mut s: State, number: u32, move msg: DraftMsg, mut cmds: ui.Cmds<Msg>) {
+    let .Some(at) = s.draft_position(number) else { return }
+    match move msg {
+        .Typed { line, text } => s.drafts[at].type_text(line, text, s.contacts)
+        .Commit { line, moves_on } => {
+            let _ = s.drafts[at].commit(line)
+            if moves_on { s.move_to_line(at, s.drafts[at].next_line(line, 1), mut cmds) }
+        }
+        .GoBack { line } => s.move_to_line(at, s.drafts[at].next_line(line, -1), mut cmds)
+        .Backspace { line } => s.drafts[at].backspace(line)
+        .RemoveToken { line, index } => s.drafts[at].remove_token(line, index)
+        .Suggest { step } => {
+            let count = s.drafts[at].suggestions.len().to_i64()
+            if count > 0 { s.drafts[at].suggestion = ((s.drafts[at].suggestion.to_i64() + step + count) % count).to_u64() }
+        }
+        .Accept { index } => s.drafts[at].accept(index)
+        .CloseSuggestions => s.drafts[at].suggestions = []
+        .Start => s.move_to_line(at, s.drafts[at].starts_in, mut cmds)
+        .Do { order } => {
+            if order == .FocusSubject { cmds.focus(line_id(.Subject)) }
+            s.draft_orders.push((number, order))
+        }
+    }
+}
+
+priv fn State.move_to_line(mut s: State, at: u64, line: Line, mut cmds: ui.Cmds<Msg>) {
+    let number = s.drafts[at].number
+    s.editor_focus.push((number, line == .Body))
+    cmds.focus(if line == .Body { ui.NO_KEY } else { line_id(line) })
+}
+
+priv fn State.show_queue(mut s: State) {
+    s.close()
+    s.shows_queue = true
+    s.queue_row = 0
+}
+
+priv fn State.press_in_queue(mut s: State, ch: u32) {
+    match ch {
+        'j' => if s.queue_row + 1 < s.queued.len() { s.queue_row += 1 }
+        'k' => if s.queue_row > 0 { s.queue_row -= 1 }
+        'o' | 'l' => s.requeue(s.queue_row, false)
+        'u' | 'h' => s.shows_queue = false
+        _ => {}
+    }
+}
+
+priv fn State.requeue(mut s: State, row: u64, is_now: bool) {
+    if row >= s.queued.len() { return }
+    let id = s.queued[row].id
+    if is_now { s.pending.hasten = .Some(id) } else { s.pending.reopen = .Some(id) }
 }
 
 priv fn State.focus_message(mut s: State, step: i64) {
@@ -260,6 +366,10 @@ pub fn State.selected_message(s: State) -> Option<i64> {
 
 priv fn State.escape(mut s: State, mut cmds: ui.Cmds<Msg>) {
     if s.is_open { return s.close() }
+    if s.shows_queue {
+        s.shows_queue = false
+        return
+    }
     s.is_typing = false
     cmds.focus(ui.NO_KEY)
     if !s.query.is_empty() {
@@ -270,6 +380,7 @@ priv fn State.escape(mut s: State, mut cmds: ui.Cmds<Msg>) {
 
 priv fn State.show(mut s: State, mailbox: poscar.store.Mailbox) {
     s.close()
+    s.shows_queue = false
     s.mailbox = mailbox
     s.query = ""
     s.is_typing = false

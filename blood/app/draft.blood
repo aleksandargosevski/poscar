@@ -1,0 +1,279 @@
+/// A message being written. The body lives in the native editor and is only read when needed.
+namespace poscar
+
+@derive(Copy, Eq)
+pub enum Line { To, Cc, Bcc, Subject, Body }
+
+@derive(Copy, Eq)
+pub enum ReplyMode { Reply, ReplyAll, Forward }
+
+@derive(Eq)
+pub enum DraftMsg {
+    Typed { line: Line, text: str }
+    /// Tab, Return or `,`: what was typed becomes a token.
+    Commit { line: Line, moves_on: bool }
+    GoBack { line: Line }
+    /// ⌫ in an empty address field: selects the last token, then removes it.
+    Backspace { line: Line }
+    RemoveToken { line: Line, index: u64 }
+    Suggest { step: i64 }
+    Accept { index: u64 }
+    CloseSuggestions
+    /// The window is up: put the caret where writing starts.
+    Start
+    Do { order: DraftOrder }
+}
+
+@derive(Copy, Eq)
+pub enum DraftOrder { Send, SendAnyway, Later, SendAt { option: u64 }, Attach, TakeFiles, RemoveFile { index: u64 }, Copies, Preview, Close, Discard, RemoveSignature, RemoveQuote, NextAccount, FocusSubject }
+
+pub struct Draft {
+    pub number: u32
+    pub account: u32
+    pub to: poscar.mail.Recipients = poscar.mail.Recipients {}
+    pub cc: poscar.mail.Recipients = poscar.mail.Recipients {}
+    pub bcc: poscar.mail.Recipients = poscar.mail.Recipients {}
+    pub subject: str = ""
+    /// What the editor starts with.
+    pub body: str = ""
+    pub signature: Option<poscar.mail.Signature> = .None
+    pub quoted_text: Option<str> = .None
+    pub files: Vec<poscar.mail.OutgoingFile> = []
+    pub in_reply_to: Option<str> = .None
+    pub references: Vec<str> = []
+    pub reply_to: Option<i64> = .None
+    pub error: str = ""
+    pub shows_copies: bool = false
+    pub shows_preview: bool = false
+    pub shows_later: bool = false
+    /// Whether its window has the native editor yet.
+    pub is_attached: bool = false
+    pub starts_in: Line = .To
+    pub suggestions: Vec<poscar.mail.Address> = []
+    pub suggested_for: Line = .To
+    pub suggestion: u64 = 0
+    /// The last token of this line is selected by ⌫.
+    pub selected_token: Option<Line> = .None
+    /// The account's own signature was taken out, so switching accounts brings none.
+    pub has_no_signature: bool = false
+    /// `summary` of the draft as it opened.
+    pub opened_as: str = ""
+    /// The time chosen before the question about the missing subject.
+    pub asked_time: Option<i64> = .None
+}
+
+priv const MAX_SUGGESTIONS: u64 = 6
+
+pub fn Draft.new(number: u32, account: u32, from: poscar.store.Account) -> Draft {
+    Draft { number, account, signature: from.composed_signature() }
+}
+
+pub fn Draft.reply(number: u32, account: u32, me: poscar.store.Account, mode: ReplyMode, original: poscar.store.Original, text: str, files: Vec<poscar.mail.OutgoingFile>, date: str) -> Draft {
+    let d = Draft.new(number, account, me)
+    let quoted = text[0..text.floor_char_boundary(std.num.min(text.len(), poscar.mail.QUOTED_BYTES))].clone()
+    d.references = original.references.clone()
+    if !original.message_id.is_empty() { d.references.push(original.message_id.clone()) }
+    if mode == .Forward {
+        d.subject = prefixed(original.subject, "Fwd:")
+        d.quoted_text = .Some("---------- Forwarded message ----------\nFrom: ${original.from.formatted()}\nDate: $date\nSubject: ${original.subject}\nTo: ${original.to}\n\n$quoted")
+        d.files = files.clone()
+        return d
+    }
+    let to = poscar.mail.parse_addresses(original.to)
+    let is_mine = original.from.email.eq_ignore_ascii_case(me.email)
+    let answers = poscar.mail.parse_addresses(original.reply_to)
+    if answers.is_empty() { answers.push(original.from.clone()) }
+    // Answering one's own message writes to the same people again.
+    for address in if is_mine { to } else { answers } {
+        if is_mine || !address.email.eq_ignore_ascii_case(me.email) { d.to.add(address) }
+    }
+    if mode == .ReplyAll {
+        to.append_move(poscar.mail.parse_addresses(original.cc))
+        for address in to {
+            if !address.email.eq_ignore_ascii_case(me.email) && !d.to.contains(address.email) { d.cc.add(address) }
+        }
+        d.shows_copies = !d.cc.addresses.is_empty()
+    }
+    d.subject = prefixed(original.subject, "Re:")
+    let lines: Vec<str> = []
+    for line in quoted.lines() { lines.push(if line.is_empty() { ">" } else { "> $line" }) }
+    d.quoted_text = .Some("On $date, ${original.from.formatted()} wrote:\n\n${std.text.join(lines, "\n")}")
+    if !original.message_id.is_empty() { d.in_reply_to = .Some(original.message_id.clone()) }
+    d.reply_to = .Some(original.id)
+    d.starts_in = .Body
+    d
+}
+
+/// Opens a queued message again, to be changed.
+pub fn Draft.reopened(number: u32, account: u32, queued: poscar.store.Queued) -> Draft {
+    let m = queued.message
+    Draft {
+        number
+        account
+        to: poscar.mail.Recipients.of(m.to)
+        cc: poscar.mail.Recipients.of(m.cc)
+        bcc: poscar.mail.Recipients.of(m.bcc)
+        subject: m.subject.clone()
+        body: m.body.clone()
+        signature: m.signature.clone()
+        has_no_signature: m.signature is .None
+        quoted_text: m.quoted_text.clone()
+        files: m.attachments.clone()
+        in_reply_to: m.in_reply_to.clone()
+        references: m.references.clone()
+        reply_to: queued.reply_to
+        error: if queued.error.is_empty() { "" } else { "Not sent: ${queued.error}" }
+        shows_copies: !m.cc.is_empty() || !m.bcc.is_empty()
+        starts_in: .Body
+        // Never the same as what is there, so closing it always asks.
+        opened_as: "queued"
+    }
+}
+
+/// What the window opens with as its title, which is how the native side finds it.
+pub fn Draft.window_title(d: Draft) -> str {
+    if !d.is_attached { return "Poscar draft ${d.number}" }
+    if d.subject.trim_view().is_empty() { "New Message" } else { d.subject.trim() }
+}
+
+/// Everything the user could lose, to tell whether anything changed.
+pub fn Draft.summary(d: Draft, body: str) -> str {
+    let out = "${d.subject}\u{1}$body\u{1}${d.signature is .Some(_)}${d.quoted_text is .Some(_)}${d.files.len()}"
+    for list in [d.to.clone(), d.cc.clone(), d.bcc.clone()] { out.push("\u{1}${poscar.mail.format_addresses(list.addresses)}|${list.draft}") }
+    out
+}
+
+/// The finished message, or why it cannot be sent.
+pub fn Draft.finish(mut d: Draft, me: poscar.store.Account, body: str) -> Option<poscar.mail.Outgoing> {
+    for (name, line) in [("To", Line.To), ("Cc", Line.Cc), ("Bcc", Line.Bcc)] {
+        if !d.commit(line) {
+            d.error = "$name: \"${d.list(line).draft.trim()}\" is not a valid address"
+            return .None
+        }
+    }
+    let m = poscar.mail.Outgoing {
+        from: poscar.mail.Address { name: me.name.clone(), email: me.email.clone() }
+        to: d.to.addresses.clone()
+        cc: d.cc.addresses.clone()
+        bcc: d.bcc.addresses.clone()
+        subject: d.subject.trim()
+        body: body.clone()
+        signature: d.signature.clone()
+        quoted_text: d.quoted_text.clone()
+        attachments: d.files.clone()
+        in_reply_to: d.in_reply_to.clone()
+        references: d.references.clone()
+    }
+    if m.recipients().is_empty() {
+        d.error = "Add at least one recipient"
+        return .None
+    }
+    d.error = ""
+    .Some(m)
+}
+
+/// Lines from top to bottom, without the hidden ones.
+pub fn Draft.next_line(d: Draft, line: Line, step: i64) -> Line {
+    let lines: Vec<Line> = if d.shows_copies { [.To, .Cc, .Bcc, .Subject, .Body] } else { [.To, .Subject, .Body] }
+    for i in 0..lines.len() {
+        let target = i.to_i64() + step
+        if lines[i] == line && target >= 0 && target < lines.len().to_i64() { return lines[target.to_u64()] }
+    }
+    line
+}
+
+pub fn Draft.list(d: Draft, line: Line) -> view poscar.mail.Recipients from { d } {
+    match line {
+        .Cc => d.cc
+        .Bcc => d.bcc
+        _ => d.to
+    }
+}
+
+pub fn Draft.type_text(mut d: Draft, line: Line, text: str, contacts: Vec<poscar.mail.Address>) {
+    d.selected_token = .None
+    match line {
+        .Subject | .Body => d.subject = text.clone()
+        .To => d.to.type_text(text)
+        .Cc => d.cc.type_text(text)
+        .Bcc => d.bcc.type_text(text)
+    }
+    if line != .Subject { d.suggest(line, contacts) }
+}
+
+pub fn Draft.commit(mut d: Draft, line: Line) -> bool {
+    d.suggestions = []
+    match line {
+        .To => d.to.commit()
+        .Cc => d.cc.commit()
+        .Bcc => d.bcc.commit()
+        _ => true
+    }
+}
+
+pub fn Draft.remove_token(mut d: Draft, line: Line, index: u64) {
+    d.selected_token = .None
+    match line {
+        .Cc => d.cc.remove(index)
+        .Bcc => d.bcc.remove(index)
+        _ => d.to.remove(index)
+    }
+}
+
+pub fn Draft.backspace(mut d: Draft, line: Line) {
+    let count = d.list(line).addresses.len()
+    if count == 0 { return }
+    if d.selected_token == .Some(line) { d.remove_token(line, count - 1) } else { d.selected_token = .Some(line) }
+}
+
+pub fn Draft.accept(mut d: Draft, index: u64) {
+    if index >= d.suggestions.len() { return }
+    let address = d.suggestions[index].clone()
+    d.suggestions = []
+    match d.suggested_for {
+        .Cc => {
+            d.cc.add(address)
+            d.cc.draft = ""
+        }
+        .Bcc => {
+            d.bcc.add(address)
+            d.bcc.draft = ""
+        }
+        _ => {
+            d.to.add(address)
+            d.to.draft = ""
+        }
+    }
+}
+
+/// Contacts whose name or address contains what was typed, best known first.
+priv fn Draft.suggest(mut d: Draft, line: Line, contacts: Vec<poscar.mail.Address>) {
+    let wanted = std.text.lower(d.list(line).draft.trim())
+    d.suggestions = []
+    d.suggestion = 0
+    d.suggested_for = line
+    if wanted.is_empty() { return }
+    for contact in contacts {
+        if d.suggestions.len() == MAX_SUGGESTIONS { return }
+        if !contact.email.contains(wanted) && !std.text.lower(contact.name).contains(wanted) { continue }
+        if d.to.contains(contact.email) || d.cc.contains(contact.email) || d.bcc.contains(contact.email) { continue }
+        d.suggestions.push(contact.clone())
+    }
+}
+
+priv fn prefixed(subject: str, prefix: str) -> str {
+    let trimmed = subject.trim()
+    if std.text.ascii_lower_str(trimmed).starts_with(std.text.ascii_lower_str(prefix)) { trimmed } else { "$prefix $trimmed" }
+}
+
+pub const LATER_OPTIONS: [str; 4] = ["In 1 hour", "Tomorrow morning, 8:00", "Tomorrow afternoon, 13:00", "Monday morning, 8:00"]
+
+/// When a "send later" option is, in milliseconds since 1970.
+pub fn later_time(option: u64, now: i64, zone_ms: i64) -> i64 {
+    if option == 0 { return now + 3_600_000 }
+    let today = local_day(now, zone_ms)
+    // Day 0 was a Thursday.
+    let days = if option == 3 { 7 - (today + 3) % 7 } else { 1 }
+    let hour: i64 = if option == 2 { 13 } else { 8 }
+    (today + days) * 86_400_000 + hour * 3_600_000 - zone_ms
+}

@@ -2,7 +2,7 @@
 namespace poscar
 
 @derive(std.Json)
-priv struct StoredEndpoint { host: str, port: u16 }
+priv struct StoredEndpoint { host: str, port: u16, security: str = "tls" }
 
 @derive(std.Json)
 priv struct StoredAccount {
@@ -12,6 +12,9 @@ priv struct StoredAccount {
     email: str
     username: str
     imap: StoredEndpoint
+    smtp: StoredEndpoint
+    signature: str = ""
+    signatureFormat: Option<str>
     authMethod: Option<str>
     colorIndex: u64 = 0
     customColor: Option<str>
@@ -27,7 +30,7 @@ priv const FIRST_LOAD: u64 = 2_000
 /// Bigger conversations are not prepared ahead; they would make the list stutter.
 priv const PRELOAD_MAX_BYTES: i64 = 3_000_000
 
-priv fn run(directory: str, logs_timing: bool, is_offline: bool) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, poscar.sync.Secrets, WebViews, ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { poscar.store.StorageError, std.sys.IoError, std.Malformed, std.json.Bad } {
+priv fn run(directory: str, logs_timing: bool, is_offline: bool) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, poscar.sync.Secrets, poscar.smtp.Streams, Editors, WebViews, ui.WindowHost, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock, std.sys.Poll } fails { poscar.store.StorageError, std.sys.IoError, std.Malformed, std.json.Bad } {
     let started = std.sys.Clock.now()
     let (accounts, logins) = load_accounts(std.path.join(directory, "accounts.json"))?
     let path = std.path.join(directory, "mail.sqlite")
@@ -45,6 +48,9 @@ priv fn run(directory: str, logs_timing: bool, is_offline: bool) needs { poscar.
     defer std.sync.Channel.release(move events)
     scope {
         let loader = fork { poscar.sync.run_loader(path, accounts, events) }
+        let sender = fork {
+            if !is_offline { poscar.sync.run_sender(logins, path, events) }
+        }
         let count = if is_offline { 0 } else { logins.len() }
         let workers = fork {
             std.tasks.for_n_unordered(count, std.num.max(count, 1)) { i => poscar.sync.run_account(i.to_u32(), logins[i], path, events) }
@@ -61,19 +67,20 @@ priv fn run(directory: str, logs_timing: bool, is_offline: bool) needs { poscar.
         // Whatever the threads wait for, the window is gone and everything is on disk.
         poscar.sync.Secrets.quit(code)
         std.tasks.Task.cancel(move workers)
+        std.tasks.Task.cancel(move sender)
         std.tasks.Task.cancel(move loader)
     }
 }
 
-priv fn run_window(mut state: State, db: poscar.store.Database, events: std.sync.Channel<poscar.sync.Event>, logs_timing: bool, started: u64) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Queues, WebViews, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { poscar.store.StorageError } {
-    let runner = ui.app.Runner.open<ui.app.Main, Msg>()
+priv fn run_window(mut state: State, db: poscar.store.Database, events: std.sync.Channel<poscar.sync.Event>, logs_timing: bool, started: u64) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Queues, Editors, WebViews, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Stdio, std.sys.Clock } fails { poscar.store.StorageError } {
+    let runner = ui.app.Runner.open<Win, Msg>()
     defer runner.close()
     let web_events = WebViews.start(if logs_timing { 1 } else { 0 })
     let sync_events = poscar.net.Queues.fd(poscar.sync.WINDOW_QUEUE)
     state.is_dark = WebViews.is_dark() != 0
     runner.wake_now()
     let is_warming = true
-    while runner.next(mut state, { s, mut shell => declare_window(s, mut shell, web_events, sync_events) }, { _, s, mut v => draw(s, mut v) }, { mut s, move msg, mut cmds => s.update(move msg, mut cmds) }) {
+    while runner.next(mut state, { s, mut shell => declare_windows(s, mut shell, web_events, sync_events) }, { window, s, mut v => draw(window, s, mut v) }, { mut s, move msg, mut cmds => s.update(move msg, mut cmds) }) {
         place_reader(mut runner)
         if is_warming {
             is_warming = WebViews.warm() != 0
@@ -83,6 +90,17 @@ priv fn run_window(mut state: State, db: poscar.store.Database, events: std.sync
         if state.pending.sync_event && take_events(mut state, events, logs_timing, started) { runner.invalidate_all() }
         if work(mut state, db, logs_timing)? { runner.invalidate_all() }
         open_events(mut state, db)?
+        if !state.draft_orders.is_empty() {
+            run_draft_orders(mut state, db)?
+            runner.invalidate_all()
+        }
+        for number in place_editors(mut state, mut runner) {
+            let _ = runner.send(mut state, .Draft(number), .Draft { number, msg: .Start }, { mut s, move msg, mut cmds => s.update(move msg, mut cmds) })
+            // The title it was found by gives way to the subject.
+            runner.wake_now()
+        }
+        for (number, is_in_text) in std.mem.take(mut state.editor_focus) { Editors.focus(number, if is_in_text { 1 } else { 0 }) }
+        if !state.drafts.is_empty() && !state.drafts[state.drafts.len() - 1].is_attached { runner.wake_now() }
         if state.pending.preload > 0 || state.pending.open { runner.wake_now() }
     }
 }
@@ -103,6 +121,19 @@ priv fn take_events(mut s: State, events: std.sync.Channel<poscar.sync.Event>, l
                     is_changed = true
                 }
                 .Checked { .. } => {}
+                .OutboxChanged => s.pending.queue_changed = true
+                .Sent { outbox } => {
+                    s.undoable.retain { entry => entry != .Send(outbox) }
+                    if s.toast == SENDING_TOAST { s.say("Message sent") }
+                    s.pending.queue_changed = true
+                    is_changed = true
+                }
+                .NotSent { outbox } => {
+                    s.undoable.retain { entry => entry != .Send(outbox) }
+                    s.say("A message was not sent")
+                    s.pending.reopen = .Some(outbox)
+                    is_changed = true
+                }
                 .Problem { text, .. } => if !text.is_empty() {
                     s.status = text.clone()
                     s.say(move text)
@@ -150,6 +181,26 @@ priv fn work(mut s: State, db: poscar.store.Database, logs_timing: bool) -> bool
     }
     if todo.undo {
         undo(mut s, db)?
+        return true
+    }
+    if todo.queue_changed { s.queued = poscar.store.queued_messages(db)? }
+    if todo.compose {
+        compose_new(mut s, db)?
+        return true
+    }
+    if todo.reply is .Some(mode) {
+        compose_reply(mut s, mode, db)?
+        return true
+    }
+    if todo.reopen is .Some(id) {
+        if !reopen_message(mut s, id, db)? { s.say("Already sent") }
+        return true
+    }
+    if todo.hasten is .Some(id) {
+        poscar.store.hasten_message(db, id, s.now)?
+        s.queued = poscar.store.queued_messages(db)?
+        poscar.net.Queues.push(poscar.sync.SENDER_QUEUE, 0)
+        s.say(SENDING_TOAST.clone())
         return true
     }
     if todo.close { WebViews.hide() }
@@ -206,7 +257,7 @@ priv fn act(mut s: State, action: poscar.store.Action, db: poscar.store.Database
     poscar.net.Queues.push(poscar.sync.FIRST_ACCOUNT_QUEUE + latest.account, poscar.sync.SEND_ACTIONS)
     s.relist_after(.Some(latest.id))
     if is_silent { return }
-    s.undoable.push(id)
+    s.undoable.push(.Action(id))
     s.say(action.past_tense())
     s.can_undo_toast = true
     // A conversation that left the list closes; what is behind it is the list, not the next one.
@@ -219,10 +270,17 @@ priv fn act(mut s: State, action: poscar.store.Action, db: poscar.store.Database
 }
 
 priv fn undo(mut s: State, db: poscar.store.Database) needs { poscar.store.SQLite, poscar.net.Queues } fails { poscar.store.StorageError } {
-    let last: Option<str> = try s.undoable.pop()
-    let .Some(id) = last else {
+    let last: Option<Undo> = try s.undoable.pop()
+    let .Some(entry) = last else {
         s.say("Nothing to undo")
         return
+    }
+    let id = match entry {
+        .Action(action) => action.clone()
+        .Send(outbox) => {
+            s.say(if reopen_message(mut s, outbox, db)? { "Sending undone" } else { "Already sent" })
+            return
+        }
     }
     let .Some(changes) = poscar.store.undo_action(db, id)? else {
         s.say("Too late to undo")
@@ -312,6 +370,9 @@ priv fn open_events(mut s: State, db: poscar.store.Database) needs { poscar.stor
         if event == "poscar://load-images" {
             s.shows_images = true
             s.pending.open = true
+        } else if parts.len() == 5 && parts[2] == "compose" {
+            let number = (std.num.parse_u64(parts[3]) ?? 0).to_u32()
+            if order_named(parts[4]) is .Some(order) { s.draft_orders.push((number, order)) }
         } else if event == "poscar://crashed" {
             s.pending.open = s.is_open
         } else if parts.len() == 5 && (parts[2] == "attachment" || parts[2] == "save-attachment") {
@@ -319,6 +380,23 @@ priv fn open_events(mut s: State, db: poscar.store.Database) needs { poscar.stor
             let index = std.num.parse_u64(parts[4]) ?? 0
             open_attachment(message, index, parts[2] == "save-attachment", db)?
         }
+    }
+}
+
+/// What the native editor and its panels ask for.
+priv fn order_named(name: str) -> Option<DraftOrder> {
+    match name {
+        "send" => .Some(.Send)
+        "send-anyway" => .Some(.SendAnyway)
+        "later" => .Some(.Later)
+        "attach" => .Some(.Attach)
+        "chosen" => .Some(.TakeFiles)
+        "copies" => .Some(.Copies)
+        "preview" => .Some(.Preview)
+        "close" => .Some(.Close)
+        "discard" => .Some(.Discard)
+        "back" => .Some(.FocusSubject)
+        _ => .None
     }
 }
 
@@ -364,8 +442,8 @@ priv fn free_path(root: str, name: str, keeps_existing: bool) -> str needs { std
 }
 
 /// Moves the reading pane onto the slot the last frame laid out for it.
-priv fn place_reader(mut runner: ui.app.Runner<ui.app.Main, Msg>) needs { WebViews } {
-    let .Some(index) = runner.find_slot(ui.app.MAIN) else { return }
+priv fn place_reader(mut runner: ui.app.Runner<Win, Msg>) needs { WebViews } {
+    let .Some(index) = runner.find_slot(.Main) else { return }
     let leased = runner.take_slot(index)
     if move leased is .Some(slot) {
         for surface in slot.session.scene.slab.shown.surfaces {
@@ -396,6 +474,8 @@ priv fn load_accounts(path: str) -> (Vec<poscar.store.Account>, Vec<poscar.sync.
             color
             is_gmail
             is_unified: !(stored.hiddenFromUnified ?? false)
+            signature: stored.signature.clone()
+            is_signature_html: (stored.signatureFormat ?? "") == "html"
         })
         logins.push(poscar.sync.Login {
             owner: poscar.sync.Owner { id: stored.id.clone(), email: stored.email.clone(), is_gmail }
@@ -404,6 +484,12 @@ priv fn load_accounts(path: str) -> (Vec<poscar.store.Account>, Vec<poscar.sync.
             port: stored.imap.port
             username: stored.username.clone()
             uses_google: (stored.authMethod ?? "") == "googleOAuth"
+            smtp: poscar.smtp.Server {
+                host: stored.smtp.host.clone()
+                port: stored.smtp.port
+                security: if stored.smtp.host == poscar.sync.TEST_HOST { .None } else if stored.smtp.security == "startTLS" { .StartTls } else { .Tls }
+                username: stored.username.clone()
+            }
         })
     }
     (accounts, logins)

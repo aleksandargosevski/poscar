@@ -1,0 +1,91 @@
+/// Types into a compose window that exists only in memory.
+namespace poscar
+
+priv struct Desk { state: State, scene: ui.Scene<Msg>, shell: ui.FakeShell }
+
+priv fn desk() -> Desk {
+    let state = State { index: poscar.store.Index.sample(1) }
+    state.contacts = [poscar.mail.Address { name: "Nova Osoba", email: "nova@example.com" }, poscar.mail.Address { email: "nada@example.com" }]
+    state.drafts.push(Draft.new(1, 0, state.index.accounts[0]))
+    let d = Desk { state, scene: ui.Scene.open<Msg>(256, 720.0, 600.0), shell: ui.FakeShell {} }
+    d.frame()
+    d
+}
+
+priv fn Desk.frame(mut d: Desk) {
+    let _ = d.scene.step_with(d.state, mut d.shell, ui.OutlineText {}, { s, mut v => draw_draft(s, 1, mut v) })
+}
+
+priv fn Desk.input(mut d: Desk, input: ui.Input) {
+    d.scene.input_with(mut d.state, input, { s, mut v => draw_draft(s, 1, mut v) }, { mut s, move msg, move cmds =>
+        s.update(move msg, mut cmds)
+        cmds
+    })
+}
+
+/// One event per character, with a frame after every `per_frame` of them.
+priv fn Desk.type_text(mut d: Desk, text: str, per_frame: u64) {
+    let count: u64 = 0
+    for c in text.chars() {
+        d.input(.Commit { text: std.text.from_scalar(c) })
+        count += 1
+        if count % per_frame == 0 { d.frame() }
+    }
+    d.frame()
+}
+
+priv fn Desk.press(mut d: Desk, key: ui.KeyIn) {
+    d.input(.Key { key })
+    d.frame()
+}
+
+test "typed text keeps its order at any speed" {
+    for per_frame in [1u64, 2, 3, 7, 100] {
+        let d = desk()
+        d.input(.Focus { id: line_id(.To) })
+        d.frame()
+        d.type_text("osoba@primer-domena.rs", per_frame)
+        assert d.state.drafts[0].to.draft == "osoba@primer-domena.rs"
+        d.press(ui.KeyIn.Tab)
+        assert d.state.drafts[0].to.addresses[0].email == "osoba@primer-domena.rs"
+        d.type_text("Naslov malo duži, šđčćž", per_frame)
+        assert d.state.drafts[0].subject == "Naslov malo duži, šđčćž"
+    }
+}
+
+test "typing goes on in order while suggestions and tokens come and go" {
+    for per_frame in [1u64, 2, 5] {
+        let d = desk()
+        d.input(.Focus { id: line_id(.To) })
+        d.frame()
+        d.type_text("nova@example.org, nada@example.org, x", per_frame)
+        assert d.state.drafts[0].to.addresses.len() == 2
+        assert d.state.drafts[0].to.addresses[0].email == "nova@example.org"
+        assert d.state.drafts[0].to.addresses[1].email == "nada@example.org"
+        assert d.state.drafts[0].to.draft == "x"
+        d.type_text("yz@example.org", per_frame)
+        assert d.state.drafts[0].to.draft == "xyz@example.org"
+    }
+}
+
+test "Tab takes the suggestion, Backspace selects and removes it" {
+    let d = desk()
+    d.input(.Focus { id: line_id(.To) })
+    d.frame()
+    d.type_text("nov", 1)
+    assert d.state.drafts[0].suggestions.len() == 1
+    d.press(ui.KeyIn.Tab)
+    assert d.state.drafts[0].to.addresses[0].email == "nova@example.com" && d.state.drafts[0].to.draft.is_empty()
+    d.press(ui.KeyIn.Backspace)
+    assert d.state.drafts[0].selected_token == .Some(.To)
+    d.press(ui.KeyIn.Backspace)
+    assert d.state.drafts[0].to.addresses.is_empty()
+}
+
+test "Tab from the subject goes on into the text" {
+    let d = desk()
+    d.input(.Focus { id: line_id(.Subject) })
+    d.frame()
+    d.press(ui.KeyIn.Tab)
+    assert d.state.editor_focus == [(1u32, true)]
+}

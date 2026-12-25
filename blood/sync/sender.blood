@@ -1,0 +1,97 @@
+/// Sends queued messages, one at a time, on a thread of its own: a big attachment must not hold up
+/// new mail or actions.
+namespace poscar.sync
+
+pub fn run_sender(logins: Vec<Login>, path: str, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, poscar.smtp.Streams, Secrets, std.sys.Poll, std.sys.Clock } {
+    try {
+        let db = poscar.store.open_mail(path)?
+        defer db.close()
+        poscar.store.mark_interrupted(db)?
+        report(events, .OutboxChanged)
+        let tokens: Vec<Token> = []
+        for _ in logins { tokens.push(Token {}) }
+        loop {
+            let order: i64 = 0
+            while poscar.net.Queues.pop(SENDER_QUEUE, mut order) != 0 {
+                if order == STOP { return }
+            }
+            if poscar.store.claim_message(db, now_ms())? is .Some(queued) {
+                deliver(db, logins, mut tokens, queued, events)?
+                continue
+            }
+            let wait_ms = std.num.min(poscar.store.next_message_in(db, now_ms())? ?? LONGEST_WAIT_MS, LONGEST_WAIT_MS)
+            let deadline = std.sys.Clock.now() + (wait_ms + 1).to_u64() * 1_000_000
+            let _ = poscar.net.wait_any([poscar.net.Queues.fd(SENDER_QUEUE)], deadline) ?? .None
+        }
+    } catch {
+        poscar.store.StorageError { message } => report(events, .Problem { account: 0, text: message })
+    }
+}
+
+/// The Mac may sleep through a scheduled time, which the monotonic clock does not count, so the
+/// real time is looked at this often.
+priv const LONGEST_WAIT_MS: i64 = 30_000
+
+priv fn deliver(db: poscar.store.Database, logins: Vec<Login>, mut tokens: Vec<Token>, queued: poscar.store.Queued, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.net.Sockets, poscar.net.Queues, poscar.smtp.Streams, Secrets, std.sys.Poll, std.sys.Clock } fails { poscar.store.StorageError } {
+    let found: Option<u64> = .None
+    for i in 0..logins.len() {
+        if logins[i].owner.id == queued.account { found = .Some(i) }
+    }
+    let error = if found is .Some(i) { send_error(logins[i], mut tokens[i], queued) } else { "Its account is no longer in Poscar" }
+    if !error.is_empty() {
+        poscar.store.message_failed(db, queued, error)?
+        report(events, .NotSent { outbox: queued.id })
+        report(events, .Changed)
+        return
+    }
+    poscar.store.message_sent(db, queued.id)?
+    report(events, .Sent { outbox: queued.id })
+    let .Some(i) = found else { return }
+    let login = logins[i]
+    if !login.owner.is_gmail { file_copy(db, login, mut tokens[i], queued, events)? }
+    if queued.reply_to is .Some(id) && poscar.store.load_original(db, id)? is .Some(original) && original.uid > 0 {
+        let plan = poscar.store.Plan { operations: [.Store { folder: original.folder.clone(), uids: [original.uid.to_u32()], operation: "+FLAGS.SILENT (\\Answered)" }] }
+        let _ = poscar.store.add_action(db, "answered-${queued.id}", login.owner.id, plan, "The original was not marked as answered", now_ms())?
+    }
+    // Brings the sent copy, which takes the place of the one shown while sending.
+    poscar.net.Queues.push(FIRST_ACCOUNT_QUEUE + i.to_u32(), CHECK_MAIL)
+}
+
+/// Empty when the server took the message.
+priv fn send_error(login: Login, mut token: Token, queued: poscar.store.Queued) -> str needs { poscar.smtp.Streams, Secrets, std.sys.Clock } {
+    try {
+        let credential = credential_for(login, mut token)?
+        poscar.smtp.send(login.smtp, credential, login.owner.email, queued.message.recipients(), queued.raw)?
+        ""
+    } catch {
+        poscar.smtp.NotSent { message } => message
+        poscar.net.ConnectionError { message } => message
+        poscar.imap.LoginFailed { message } => message
+    }
+}
+
+/// Gmail files sent mail itself; other servers need a copy in Sent.
+priv fn file_copy(db: poscar.store.Database, login: Login, mut token: Token, queued: poscar.store.Queued, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.net.Sockets, poscar.net.Queues, Secrets, std.sys.Poll, std.sys.Clock } fails { poscar.store.StorageError } {
+    let sent = ""
+    for folder in synced_folders(db, login.owner)? {
+        if folder.role == "sent" { sent = folder.path.clone() }
+    }
+    if sent.is_empty() { return }
+    let problem = try {
+        let client = connect(login, credential_for(login, mut token)?)?
+        try { client.append(sent, "\\Seen", queued.raw)? } catch {
+            e => {
+                client.close()
+                fail e
+            }
+        }
+        client.close()
+        ""
+    } catch {
+        poscar.net.ConnectionError { message } => message
+        poscar.imap.LoginFailed { message } => message
+        poscar.imap.Refused { message } => message
+        poscar.imap.ProtocolError { message } => message
+    }
+    if !problem.is_empty() { report(events, .Problem { account: 0, text: "Sent, but no copy was saved in Sent: $problem" }) }
+}

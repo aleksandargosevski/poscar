@@ -9,7 +9,11 @@ pub struct Login {
     pub port: u16
     pub username: str
     pub uses_google: bool
+    pub smtp: poscar.smtp.Server
 }
+
+/// A Google access token and when it stops working.
+pub struct Token { priv text: str = "", priv until: i64 = 0 }
 
 pub enum Event {
     /// The database has something new to show.
@@ -21,6 +25,10 @@ pub enum Event {
     /// The account was checked without problems.
     Checked { account: u32 }
     Loaded { index: poscar.store.Index, revision: i64 }
+    Sent { outbox: i64 }
+    /// The message waits in the outbox with the reason.
+    NotSent { outbox: i64 }
+    OutboxChanged
 }
 
 pub shareable extern service Secrets {
@@ -29,10 +37,11 @@ pub shareable extern service Secrets {
     fn quit(code: i32) = "poscar_quit"
 }
 
-/// Queues: the window's, the index loader's, then one per account.
+/// Queues: the window's, the index loader's, the sender's, then one per account.
 pub const WINDOW_QUEUE: u32 = 0
 pub const LOADER_QUEUE: u32 = 1
-pub const FIRST_ACCOUNT_QUEUE: u32 = 2
+pub const SENDER_QUEUE: u32 = 2
+pub const FIRST_ACCOUNT_QUEUE: u32 = 3
 
 /// Orders for an account. Any other number is the row id of a message whose body is wanted.
 pub const CHECK_MAIL: i64 = -1
@@ -41,7 +50,7 @@ pub const SEND_ACTIONS: i64 = -2
 pub const STOP: i64 = -3
 
 /// The only host reached without TLS and the keychain: a test server on this Mac.
-priv const TEST_HOST: str = "127.0.0.1"
+pub const TEST_HOST: str = "127.0.0.1"
 
 priv const HEADER_ITEMS: str = "UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC REPLY-TO SUBJECT DATE MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)]"
 priv const GMAIL_HEADER_ITEMS: str = " X-GM-MSGID X-GM-THRID X-GM-LABELS"
@@ -57,8 +66,7 @@ priv struct Worker {
     number: u32
     login: Login
     db: poscar.store.Database
-    token: str = ""
-    token_until: i64 = 0
+    token: Token = Token {}
     /// UIDs still to be downloaded per folder, oldest first.
     backfill: Map<str, Vec<u32>> = Map.new()
     /// Messages the server has no body for.
@@ -103,9 +111,7 @@ priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_00
 /// Works until the connection fails and returns why.
 priv fn Worker.stay_connected(mut w: Worker, events: std.sync.Channel<Event>) -> str needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, Secrets, std.sys.Poll, std.sys.Clock } {
     try {
-        let credential = w.credential()?
-        let is_local = w.login.host == TEST_HOST
-        let client = poscar.imap.Client.connect(w.login.host, poscar.net.Endpoint { port: w.login.port, is_encrypted: !is_local }, w.login.username, credential)?
+        let client = connect(w.login, credential_for(w.login, mut w.token)?)?
         try { w.serve(mut client, events)? } catch {
             e => {
                 client.close()
@@ -185,22 +191,26 @@ priv fn Worker.wait_for_orders(w: Worker, ms: i64) needs { poscar.net.Queues, st
     let _ = poscar.net.wait_any([poscar.net.Queues.fd(w.queue())], deadline) ?? .None
 }
 
-priv fn Worker.credential(mut w: Worker) -> poscar.imap.Credential needs { Secrets, std.sys.Clock } fails { poscar.net.ConnectionError, poscar.imap.LoginFailed } {
-    if w.login.host == TEST_HOST { return .Password("test") }
+pub fn connect(login: Login, credential: poscar.imap.Credential) -> poscar.imap.Client needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, poscar.imap.ProtocolError, poscar.imap.Refused, poscar.imap.LoginFailed } {
+    poscar.imap.Client.connect(login.host, poscar.net.Endpoint { port: login.port, is_encrypted: login.host != TEST_HOST }, login.username, credential)?
+}
+
+/// The saved password, or an access token that works for at least two more minutes.
+pub fn credential_for(login: Login, mut token: Token) -> poscar.imap.Credential needs { Secrets, std.sys.Clock } fails { poscar.net.ConnectionError, poscar.imap.LoginFailed } {
+    if login.host == TEST_HOST { return .Password("test") }
+    if login.uses_google && token.until > now_ms() { return .Token(token.text.clone()) }
     let buffer = std.bytes.Bytes.zeroed(16_384)
     let len: u64 = 0
-    if w.login.uses_google && w.token_until > now_ms() { return .Token(w.token.clone()) }
-    let is_found = Secrets.read(w.login.owner.id, mut buffer.slice_mut(0, 16_384), mut len) != 0
+    let is_found = Secrets.read(login.owner.id, mut buffer.slice_mut(0, 16_384), mut len) != 0
     let secret = std.text.from_utf8_lossy(buffer.view_range(0, len))
     if !is_found { fail poscar.imap.LoginFailed { message: "The saved password could not be read from the keychain ($secret)" } }
-    if !w.login.uses_google { return .Password(move secret) }
+    if !login.uses_google { return .Password(move secret) }
     let lifetime: i64 = 0
     let status = Secrets.google_token(secret, mut buffer.slice_mut(0, 16_384), mut len, mut lifetime)
     let answer = std.text.from_utf8_lossy(buffer.view_range(0, len))
     if status == 0 { fail poscar.net.ConnectionError { message: answer } }
     if status < 0 { fail poscar.imap.LoginFailed { message: answer } }
-    w.token = answer.clone()
-    w.token_until = now_ms() + (lifetime - 120) * 1000
+    token = Token { text: answer.clone(), until: now_ms() + (lifetime - 120) * 1000 }
     .Token(move answer)
 }
 

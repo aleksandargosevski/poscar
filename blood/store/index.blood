@@ -12,7 +12,13 @@ pub enum Kind { Inbox, Starred, Sent, Drafts, Archive, Spam, Trash, Everywhere }
 @derive(Copy, Eq)
 pub struct Mailbox { pub account: Option<u32> = .None, pub kind: Kind = .Inbox }
 
-pub struct Account { pub id: str, pub email: str, pub name: str, pub color: u32, pub is_gmail: bool, pub is_unified: bool = true }
+pub struct Account { pub id: str, pub email: str, pub name: str, pub color: u32, pub is_gmail: bool, pub is_unified: bool = true, pub signature: str = "", pub is_signature_html: bool = false }
+
+/// What new mail from this account ends with.
+pub fn Account.composed_signature(a: Account) -> Option<poscar.mail.Signature> {
+    if a.signature.trim_view().is_empty() { return .None }
+    .Some(poscar.mail.Signature { source: a.signature.clone(), format: if a.is_signature_html { "html" } else { "markdown" } })
+}
 
 pub struct Folder { pub account: u32, pub path: str, pub role: Role }
 

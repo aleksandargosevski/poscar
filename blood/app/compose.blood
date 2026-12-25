@@ -1,0 +1,219 @@
+/// What compose windows need from the database, the disk and the native editor.
+namespace poscar
+
+pub extern service Editors {
+    fn attach(draft: u32, title: [u8], body: [u8]) -> i32 = "poscar_compose_attach"
+    fn detach(draft: u32) = "poscar_compose_detach"
+    fn place(draft: u32, x: f32, y: f32, w: f32, h: f32, shows_preview: i32) = "poscar_compose_place"
+    fn hide(draft: u32) = "poscar_compose_hide"
+    fn focus(draft: u32, in_text: i32) = "poscar_compose_focus"
+    fn size(draft: u32) -> u64 = "poscar_compose_size"
+    fn copy(draft: u32, mut out: [u8]) -> u64 = "poscar_compose_copy"
+    fn preview(draft: u32, html: [u8]) = "poscar_compose_preview"
+    fn choose_files(draft: u32) = "poscar_compose_choose_files"
+    fn chosen(draft: u32, mut out: [u8]) -> u64 = "poscar_compose_chosen"
+    fn ask(draft: u32, question: [u8], button: [u8], answer: [u8]) = "poscar_compose_ask"
+    fn mime_type(extension: [u8], mut out: [u8]) -> u64 = "poscar_mime_type"
+}
+
+/// `z` can stop a message for this long after ⌘↩.
+priv const UNDO_SEND_MS: i64 = 5_000
+/// Most servers refuse more than this.
+priv const MAX_FILE_BYTES: u64 = 25_000_000
+priv const MAX_CHOSEN_BYTES: u64 = 262_144
+
+/// Opens an empty message from the account in view.
+priv fn compose_new(mut s: State, db: poscar.store.Database) needs { poscar.store.SQLite } fails { poscar.store.StorageError } {
+    if s.index.accounts.is_empty() { return }
+    let account = s.mailbox.account ?? 0
+    let d = Draft.new(s.next_draft(), account, s.index.accounts[account.to_u64()])
+    open_draft(mut s, move d, db)?
+}
+
+/// Answers or forwards the focused message of the selected conversation.
+priv fn compose_reply(mut s: State, mode: ReplyMode, db: poscar.store.Database) needs { poscar.store.SQLite, poscar.mail.Charsets } fails { poscar.store.StorageError } {
+    if s.selected >= s.threads.len() { return }
+    let messages = s.index.messages(s.threads[s.selected].id, s.viewed_kind())
+    if messages.is_empty() { return }
+    let focused = if s.is_open && s.focused < messages.len() { s.focused } else { 0 }
+    let entry = s.index.entries[messages[focused].to_u64()].clone()
+    let .Some(original) = poscar.store.load_original(db, entry.id)? else { return }
+    let raw = poscar.store.body(db, entry.id)?
+    let parsed = poscar.mail.Message.parse(raw)
+    let files: Vec<poscar.mail.OutgoingFile> = []
+    if mode == .Forward {
+        for file in parsed.attachments {
+            if !parsed.shows(file) { continue }
+            files.push(poscar.mail.OutgoingFile { filename: file.filename.clone(), mime_type: file.mime_type.clone(), data: std.enc.base64_str(file.data(raw), .Standard) })
+        }
+    }
+    let text = if raw.is_empty() { original.snippet.clone() } else { parsed.plain_text() }
+    let me = s.index.accounts[entry.account.to_u64()].clone()
+    let d = Draft.reply(s.next_draft(), entry.account, me, mode, original, text, files, long_date(entry.date, s.zone_ms))
+    open_draft(mut s, move d, db)?
+}
+
+/// Takes a queued message out of the queue and opens it again. Returns whether it was still there.
+priv fn reopen_message(mut s: State, id: i64, db: poscar.store.Database) -> bool needs { poscar.store.SQLite, poscar.net.Queues } fails { poscar.store.StorageError } {
+    let .Some(queued) = poscar.store.unqueue_message(db, id)? else { return false }
+    let account: u32 = 0
+    for i in 0..s.index.accounts.len() {
+        if s.index.accounts[i].id == queued.account { account = i.to_u32() }
+    }
+    s.revision = poscar.store.revision(db)?
+    let d = Draft.reopened(s.next_draft(), account, queued)
+    open_draft(mut s, move d, db)?
+    s.queued = poscar.store.queued_messages(db)?
+    poscar.net.Queues.push(poscar.sync.LOADER_QUEUE, 0)
+    true
+}
+
+priv fn open_draft(mut s: State, move d: Draft, db: poscar.store.Database) needs { poscar.store.SQLite } fails { poscar.store.StorageError } {
+    if s.contacts.is_empty() { s.contacts = poscar.store.load_contacts(db)? }
+    if d.opened_as.is_empty() { d.opened_as = d.summary(d.body) }
+    s.drafts.push(move d)
+}
+
+/// Gives new compose windows their editor and lays every editor onto its slot. Returns the drafts
+/// whose window just came up.
+priv fn place_editors(mut s: State, mut runner: ui.app.Runner<Win, Msg>) -> Vec<u32> needs { Editors } {
+    let started: Vec<u32> = []
+    for i in 0..s.drafts.len() {
+        let number = s.drafts[i].number
+        if !s.drafts[i].is_attached {
+            if Editors.attach(number, s.drafts[i].window_title(), s.drafts[i].body) == 0 { continue }
+            s.drafts[i].is_attached = true
+            started.push(number)
+        }
+        let .Some(index) = runner.find_slot(.Draft(number)) else { continue }
+        let leased = runner.take_slot(index)
+        if move leased is .Some(slot) {
+            let is_shown = false
+            for surface in slot.session.scene.slab.shown.surfaces {
+                let r = surface.rect
+                if surface.slot_id == EDITOR_SLOT && surface.visible {
+                    Editors.place(number, r.x, r.y, r.w, r.h, if s.drafts[i].shows_preview { 1 } else { 0 })
+                    is_shown = true
+                }
+            }
+            if !is_shown { Editors.hide(number) }
+            runner.restore_slot(index, move slot)
+        }
+    }
+    started
+}
+
+/// Carries out what the keys and buttons of compose windows asked for.
+priv fn run_draft_orders(mut s: State, db: poscar.store.Database) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Queues, Editors, std.sys.Fs, std.sys.Random } fails { poscar.store.StorageError } {
+    let orders = std.mem.take(mut s.draft_orders)
+    for (number, order) in orders {
+        let .Some(at) = s.draft_position(number) else { continue }
+        match order {
+            .Send => send_draft(mut s, at, .None, false, db)?
+            .SendAnyway => {
+                let time = s.drafts[at].asked_time
+                send_draft(mut s, at, time, true, db)?
+            }
+            .SendAt { option } => {
+                let time = later_time(option, s.now, s.zone_ms)
+                send_draft(mut s, at, .Some(time), false, db)?
+            }
+            .Later => {
+                s.drafts[at].shows_later = !s.drafts[at].shows_later
+                Editors.focus(number, if s.drafts[at].shows_later { 0 } else { 1 })
+            }
+            .Attach => Editors.choose_files(number)
+            .TakeFiles => take_files(mut s.drafts[at])
+            .RemoveFile { index } => {
+                let kept: Vec<poscar.mail.OutgoingFile> = []
+                for i in 0..s.drafts[at].files.len() {
+                    if i != index { kept.push(s.drafts[at].files[i].clone()) }
+                }
+                s.drafts[at].files = move kept
+            }
+            .Copies => s.drafts[at].shows_copies = !s.drafts[at].shows_copies
+            .Preview => {
+                s.drafts[at].shows_preview = !s.drafts[at].shows_preview
+                if s.drafts[at].shows_preview { Editors.preview(number, preview_page(s.drafts[at], editor_text(number))) } else { Editors.focus(number, 1) }
+            }
+            .Close => {
+                if s.drafts[at].summary(editor_text(number)) == s.drafts[at].opened_as { close_draft(mut s, number) } else { Editors.ask(number, "Discard this message? Poscar does not save drafts yet.", "Discard", "discard") }
+            }
+            .Discard => close_draft(mut s, number)
+            .RemoveSignature => {
+                s.drafts[at].signature = .None
+                s.drafts[at].has_no_signature = true
+            }
+            .RemoveQuote => s.drafts[at].quoted_text = .None
+            .NextAccount => {
+                let next = (s.drafts[at].account + 1) % s.index.accounts.len().to_u32()
+                s.drafts[at].account = next
+                if !s.drafts[at].has_no_signature { s.drafts[at].signature = s.index.accounts[next.to_u64()].composed_signature() }
+            }
+            .FocusSubject => Editors.focus(number, 0)
+        }
+    }
+}
+
+priv fn send_draft(mut s: State, at: u64, time: Option<i64>, is_confirmed: bool, db: poscar.store.Database) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Queues, Editors, std.sys.Random } fails { poscar.store.StorageError } {
+    let number = s.drafts[at].number
+    let account = s.index.accounts[s.drafts[at].account.to_u64()].clone()
+    let .Some(message) = s.drafts[at].finish(account, editor_text(number)) else { return }
+    if message.subject.is_empty() && !is_confirmed {
+        s.drafts[at].asked_time = time
+        return Editors.ask(number, "Send without a subject?", "Send", "send-anyway")
+    }
+    let domain = if (try account.email.find("@")) is .Ok(sign) { account.email[sign + 1..].clone() } else { "poscar.local" }
+    let message_id = "${std.text.ascii_lower_str(new_action_id()?)}@$domain"
+    let id = poscar.store.queue_message(db, account, message, message_id, s.drafts[at].reply_to, time ?? s.now + UNDO_SEND_MS, s.now, time is .Some(_))?
+    close_draft(mut s, number)
+    s.revision = poscar.store.revision(db)?
+    s.queued = poscar.store.queued_messages(db)?
+    s.undoable.push(.Send(id))
+    s.say(if time is .Some(at_time) { "Scheduled for ${long_date(at_time, s.zone_ms)}" } else { SENDING_TOAST.clone() })
+    s.can_undo_toast = true
+    poscar.net.Queues.push(poscar.sync.SENDER_QUEUE, 0)
+    poscar.net.Queues.push(poscar.sync.LOADER_QUEUE, 0)
+}
+
+pub const SENDING_TOAST: str = "Sending…"
+
+priv fn close_draft(mut s: State, number: u32) needs { Editors } {
+    Editors.detach(number)
+    s.drafts.retain { d => d.number != number }
+}
+
+priv fn editor_text(number: u32) -> str needs { Editors } {
+    let size = Editors.size(number)
+    let buffer = std.bytes.Bytes.zeroed(size)
+    let len = Editors.copy(number, mut buffer.slice_mut(0, size))
+    buffer.truncate(len)
+    buffer.into_str_lossy()
+}
+
+/// The message as its recipients will see it, on white like in most mail apps.
+priv fn preview_page(d: Draft, body: str) -> str {
+    let empty = poscar.mail.Address { email: "" }
+    let m = poscar.mail.Outgoing { from: empty, to: [], cc: [], bcc: [], subject: "", body: body.clone(), signature: d.signature.clone(), quoted_text: d.quoted_text.clone(), attachments: [], in_reply_to: .None, references: [] }
+    m.html().replace("<body>", "<body style=\"margin:0;padding:14px 18px;background:#fff;color:#222\">")
+}
+
+priv fn take_files(mut d: Draft) needs { Editors, std.sys.Fs } {
+    let buffer = std.bytes.Bytes.zeroed(MAX_CHOSEN_BYTES)
+    let len = Editors.chosen(d.number, mut buffer.slice_mut(0, MAX_CHOSEN_BYTES))
+    for path in std.text.from_utf8_lossy(buffer.view_range(0, len)).split("\0") {
+        if path.is_empty() { continue }
+        let slash = path.rfind("/") ?? 0
+        let name = path[slash..].clone().trim_matches("/")
+        try {
+            let data = std.sys.Fs.read(path)?
+            if data.len() > MAX_FILE_BYTES { d.error = "$name is larger than 25 MB, which most servers reject" }
+            let dot = name.rfind(".") ?? name.len()
+            let kind = std.bytes.Bytes.zeroed(256)
+            let kind_len = Editors.mime_type(name[dot..].clone().trim_matches("."), mut kind.slice_mut(0, 256))
+            d.files.push(poscar.mail.OutgoingFile { filename: name, mime_type: std.text.from_utf8_lossy(kind.view_range(0, kind_len)), data: std.enc.base64_str(data, .Standard) })
+        } catch {
+            std.sys.IoError { .. } => d.error = "Could not read $name"
+        }
+    }
+}

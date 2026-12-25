@@ -6,14 +6,15 @@ Package {
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "md", source: .Blood }
     ]
     ffi: Ffi {
         symbols: ["poscar_*"]
         macos: Link {
-            c_sources: ["native/poscar_db.c", "native/poscar_text.c", "native/poscar_net.m", "native/poscar_secrets.m", "native/poscar_web.m"]
+            c_sources: ["native/poscar_db.c", "native/poscar_text.c", "native/poscar_net.m", "native/poscar_secrets.m", "native/poscar_smtp.m", "native/poscar_compose.m", "native/poscar_web.m"]
             c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Wno-unused-parameter"]
             libs: ["sqlite3"]
-            frameworks: ["AppKit", "CoreFoundation", "Foundation", "Network", "Security", "WebKit"]
+            frameworks: ["AppKit", "CoreFoundation", "Foundation", "Network", "Security", "UniformTypeIdentifiers", "WebKit"]
         }
     }
 }

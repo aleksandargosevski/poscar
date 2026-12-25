@@ -1,0 +1,236 @@
+/// Messages the user writes: plain text plus HTML made from Markdown, with attachments.
+/// The stored form is the Swift app's, so a queued message can be sent by either.
+namespace poscar.mail
+
+@derive(std.Json, Eq)
+pub struct Signature {
+    pub source: str
+    /// `markdown` or `html`.
+    pub format: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct OutgoingFile {
+    pub filename: str
+    pub mime_type: str
+    /// Base64, the way it is stored and sent.
+    pub data: str
+}
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Outgoing {
+    pub from: Address
+    pub to: Vec<Address>
+    pub cc: Vec<Address>
+    pub bcc: Vec<Address>
+    pub subject: str
+    /// Markdown the user wrote, without the signature and quoted text.
+    pub body: str
+    pub signature: Option<Signature>
+    pub quoted_text: Option<str>
+    pub attachments: Vec<OutgoingFile>
+    pub in_reply_to: Option<str>
+    pub references: Vec<str>
+}
+
+priv const LINE_LIMIT: u64 = 75
+priv const BASE64_LINE: u64 = 76
+/// A quoted original can be very long; replies carry this much of it.
+pub const QUOTED_BYTES: u64 = 20_000
+
+/// Text for mail apps that show no HTML.
+pub fn Outgoing.plain_text(m: Outgoing) -> str {
+    let parts: Vec<str> = []
+    let body = m.body.trim_end()
+    if !body.is_empty() { parts.push(body.clone()) }
+    if m.signature is .Some(signature) && !signature.source.trim_view().is_empty() {
+        let source = signature.source.trim()
+        parts.push("-- \n${if signature.format == "html" { html_to_text(source) } else { source.clone() }}")
+    }
+    if m.quoted_text is .Some(text) { parts.push(text.clone()) }
+    std.text.join(parts, "\n\n")
+}
+
+pub fn Outgoing.html(m: Outgoing) -> str {
+    let out = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body><div style=\"font-family:-apple-system,Helvetica,Arial,sans-serif;font-size:14px;line-height:1.45\">"
+    out.push(markdown_to_html(m.body))
+    if m.signature is .Some(signature) && !signature.source.trim_view().is_empty() {
+        let source = signature.source.trim()
+        out.push("<div class=\"poscar-signature\" style=\"margin-top:1.2em\">")
+        out.push(if signature.format == "html" { source.clone() } else { markdown_to_html(source) })
+        out.push("</div>")
+    }
+    if m.quoted_text is .Some(text) {
+        out.push("<div class=\"poscar-quote\" style=\"margin-top:1.2em\">")
+        out.push(markdown_to_html(text))
+        out.push("</div>")
+    }
+    out.push("</div></body></html>")
+    out
+}
+
+/// In mail a single line break is a line break, not a space as in plain Markdown.
+pub fn markdown_to_html(markdown: str) -> str {
+    let source = std.bytes.Bytes.with_capacity(markdown.len() + 64)
+    let is_code = false
+    for line in markdown.lines() {
+        let trimmed = line.trim_view()
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") { is_code = !is_code }
+        source.push_str(line)
+        if !is_code && !trimmed.is_empty() { source.push_str("  ") }
+        source.push_byte('\n')
+    }
+    // HTML in the text is shown as typed: quoted mail must not smuggle in markup.
+    md.to_html_with(source.into_str_lossy(), md.Options.gfm())
+        .replace("<blockquote>", "<blockquote style=\"margin:0 0 0 .8ex;border-left:2px solid #ccc;padding-left:1ex;color:#555\">")
+}
+
+/// Everyone the message goes to.
+pub fn Outgoing.recipients(m: Outgoing) -> Vec<Address> {
+    let out = m.to.clone()
+    out.append_cloned(m.cc)
+    out.append_cloned(m.bcc)
+    out
+}
+
+/// Builds the RFC 5322 message. `id` is unique and becomes its Message-ID; Bcc is left out.
+pub fn Outgoing.build(m: Outgoing, id: str, date: i64) -> Vec<u8> {
+    let size: u64 = 4096 + m.body.len() * 4
+    for file in m.attachments { size += file.data.len() + file.data.len() / 30 + 512 }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_str("From: ${encode_address(m.from)}\r\nDate: ${header_date(date)}\r\nMessage-ID: <$id>\r\nSubject: ${encode_words(m.subject)}\r\nMIME-Version: 1.0\r\n")
+    push_addresses(mut out, "To", m.to)
+    push_addresses(mut out, "Cc", m.cc)
+    if m.in_reply_to is .Some(original) { out.push_str("In-Reply-To: <$original>\r\n") }
+    if !m.references.is_empty() {
+        out.push_str("References:")
+        for reference in m.references { out.push_str(" <$reference>\r\n") }
+    }
+    out.push_str("X-Mailer: Poscar\r\n")
+    let boundary = "poscar-${std.text.to_hex(std.bytes.of_str(id[0..std.num.min(id.len(), 20)].clone()))}"
+    if m.attachments.is_empty() {
+        m.push_alternative(mut out, "$boundary-a")
+        return out.into_vec()
+    }
+    out.push_str("Content-Type: multipart/mixed; boundary=\"$boundary-m\"\r\n\r\n--$boundary-m\r\n")
+    m.push_alternative(mut out, "$boundary-a")
+    for file in m.attachments {
+        out.push_str("\r\n--$boundary-m\r\n")
+        push_file(mut out, file)
+    }
+    out.push_str("\r\n--$boundary-m--\r\n")
+    out.into_vec()
+}
+
+priv fn Outgoing.push_alternative(m: Outgoing, mut out: std.bytes.Bytes, boundary: str) {
+    out.push_str("Content-Type: multipart/alternative; boundary=\"$boundary\"\r\n")
+    for (kind, text) in [("plain", m.plain_text()), ("html", m.html())] {
+        out.push_str("\r\n--$boundary\r\nContent-Type: text/$kind; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n")
+        push_quoted_printable(mut out, text)
+    }
+    out.push_str("\r\n--$boundary--\r\n")
+}
+
+priv fn push_file(mut out: std.bytes.Bytes, file: OutgoingFile) {
+    let ascii = std.bytes.Bytes.new()
+    let encoded = std.bytes.Bytes.new()
+    for i in 0..file.filename.len() {
+        let c = file.filename.byte(i)
+        ascii.push_byte(if c < 32 || c > 126 || c == '"' || c == '\\' { '_' } else { c })
+        if std.text.is_ascii_alnum(c) || c == '.' || c == '-' || c == '_' { encoded.push_byte(c) } else {
+            encoded.push_byte('%')
+            encoded.push_hex(c.to_u64(), 2, .Upper)
+        }
+    }
+    let name = ascii.into_str_lossy()
+    out.push_str("Content-Type: ${file.mime_type}; name=\"$name\"\r\nContent-Disposition: attachment; filename=\"$name\"; filename*=UTF-8''${encoded.into_str_lossy()}\r\nContent-Transfer-Encoding: base64\r\n\r\n")
+    let data = std.bytes.of_str(file.data)
+    let at: u64 = 0
+    while at < data.len() {
+        let end = std.num.min(at + BASE64_LINE, data.len())
+        out.push_bytes(data.view_of()[at..end])
+        if end < data.len() { out.push_str("\r\n") }
+        at = end
+    }
+}
+
+/// CRLF line endings, and soft breaks that never split an `=XX`.
+pub fn push_quoted_printable(mut out: std.bytes.Bytes, text: str) {
+    let width: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '\r' { continue }
+        if c == '\n' {
+            out.push_str("\r\n")
+            width = 0
+            continue
+        }
+        let is_last = i + 1 == text.len() || text.byte(i + 1) == '\n' || text.byte(i + 1) == '\r'
+        let is_encoded = c == '=' || c > 126 || (c < 32 && c != '\t') || ((c == ' ' || c == '\t') && is_last)
+        let needed: u64 = if is_encoded { 3 } else { 1 }
+        if width + needed > LINE_LIMIT {
+            out.push_str("=\r\n")
+            width = 0
+        }
+        width += needed
+        if is_encoded {
+            out.push_byte('=')
+            out.push_hex(c.to_u64(), 2, .Upper)
+        } else {
+            out.push_byte(c)
+        }
+    }
+}
+
+/// RFC 2047 encoded words, only when the text is not plain ASCII.
+pub fn encode_words(text: str) -> str {
+    let is_plain = true
+    for i in 0..text.len() {
+        if text.byte(i) < 32 || text.byte(i) > 126 { is_plain = false }
+    }
+    if is_plain { return text.clone() }
+    let out = ""
+    let chunk = ""
+    for c in text.chars() {
+        let next = std.text.from_scalar(c)
+        // 33 bytes make 44 of base64, which keeps every word under the limit of 75.
+        if chunk.len() + next.len() > 33 {
+            push_word(mut out, chunk)
+            chunk = ""
+        }
+        chunk.push(next)
+    }
+    push_word(mut out, chunk)
+    out
+}
+
+priv fn push_word(mut out: str, chunk: str) {
+    if chunk.is_empty() { return }
+    // A header longer than 998 bytes is not allowed, so words go on lines of their own.
+    if !out.is_empty() { out.push("\r\n ") }
+    out.push("=?UTF-8?B?${std.enc.base64_str(chunk, .Standard)}?=")
+}
+
+priv fn push_addresses(mut out: std.bytes.Bytes, name: str, addresses: Vec<Address>) {
+    if addresses.is_empty() { return }
+    out.push_str("$name: ")
+    for i in 0..addresses.len() {
+        if i > 0 { out.push_str(",\r\n ") }
+        out.push_str(encode_address(addresses[i]))
+    }
+    out.push_str("\r\n")
+}
+
+priv fn encode_address(address: Address) -> str {
+    if address.name.is_empty() { return address.email.clone() }
+    let encoded = encode_words(address.name)
+    if encoded != address.name { return "$encoded <${address.email}>" }
+    "\"${address.name.replace("\\", "\\\\").replace("\"", "\\\"")}\" <${address.email}>"
+}
+
+priv fn header_date(date: i64) -> str {
+    let civil = std.time.at_offset(std.time.Timestamp { ns: date * 1_000_000 }, 0)
+    std.time.format_civil(civil, "%a, %d %b %Y %H:%M:%S +0000")
+}

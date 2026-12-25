@@ -109,6 +109,15 @@ pub fn Client.move_messages(mut c: Client, uids: str, destination: str) needs { 
     if !has_move { c.expunge(uids)? }
 }
 
+/// Adds a message to a folder.
+pub fn Client.append(mut c: Client, path: str, flags: str, raw: Vec<u8>) needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, ProtocolError, Refused } {
+    let command = Command.new("APPEND ")
+    command.string(path)
+    command.text(" ($flags) {${raw.len()}}\r\n")
+    command.pieces.push(std.bytes.Bytes.from_vec(raw.clone()))
+    let _ = c.run_for(command, LONG_ANSWER_MS)?
+}
+
 /// Deletes the messages for good.
 pub fn Client.expunge(mut c: Client, uids: str) needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, ProtocolError, Refused } {
     let _ = c.run(Command.new("UID STORE $uids +FLAGS.SILENT (\\Deleted)"))?

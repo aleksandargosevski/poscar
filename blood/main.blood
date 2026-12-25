@@ -25,7 +25,7 @@ priv const PROBE_TIMEOUT_MS: u64 = 20_000
 /// when left out. No two copies of Poscar may use one at the same time.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Random } {
     let args = std.os.args()
-    provide { poscar.store.SQLite, poscar.net.Sockets, poscar.net.Queues, poscar.sync.Secrets, poscar.mail.Charsets, WebViews, ui.WindowHost, std.tasks.PoolTasks } {
+    provide { poscar.store.SQLite, poscar.net.Sockets, poscar.net.Queues, poscar.sync.Secrets, poscar.smtp.Streams, Editors, poscar.mail.Charsets, WebViews, ui.WindowHost, std.tasks.PoolTasks } {
         try {
             if args.len() == 3 && args[0] == "--probe" {
                 probe(args[1], std.num.parse_u64(args[2])?.to_u16())?

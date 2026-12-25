@@ -1,0 +1,87 @@
+namespace poscar
+
+priv fn me() -> poscar.store.Account { poscar.store.Account { id: "a", email: "me@x.rs", name: "Me", color: 0, is_gmail: true, signature: "Aca" } }
+
+priv fn original() -> poscar.store.Original {
+    poscar.store.Original {
+        id: 5, from: poscar.mail.Address { name: "Ana", email: "ana@x.rs" }, to: "Me <me@x.rs>, iva@x.rs", cc: "IVA@x.rs, marko@x.rs", reply_to: ""
+        subject: "Ponuda", message_id: "m@x", references: ["r@x"], thread_key: "t", folder: "All", uid: 9, date: 0, snippet: ""
+    }
+}
+
+priv fn emails(r: poscar.mail.Recipients) -> str {
+    let out: Vec<str> = []
+    for a in r.addresses { out.push(a.email.clone()) }
+    std.text.join(out, " ")
+}
+
+test "a reply goes to the sender, reply all to everyone once and never to me" {
+    let one = Draft.reply(1, 0, me(), .Reply, original(), "Zdravo\n\nAna", [], "3 Nov")
+    assert emails(one.to) == "ana@x.rs" && one.cc.addresses.is_empty()
+    assert one.subject == "Re: Ponuda" && one.starts_in == .Body
+    assert one.quoted_text == .Some("On 3 Nov, Ana <ana@x.rs> wrote:\n\n> Zdravo\n>\n> Ana")
+    assert one.in_reply_to == .Some("m@x") && one.references == ["r@x", "m@x"]
+    let all = Draft.reply(1, 0, me(), .ReplyAll, original(), "", [], "")
+    assert emails(all.to) == "ana@x.rs" && emails(all.cc) == "iva@x.rs marko@x.rs" && all.shows_copies
+}
+
+test "a reply uses Reply-To, and one to my own message goes to its recipients" {
+    let list = Draft.reply(1, 0, me(), .Reply, poscar.store.Original { reply_to: "lista@x.rs", subject: "RE: Ponuda", ..original() }, "", [], "")
+    assert emails(list.to) == "lista@x.rs" && list.subject == "RE: Ponuda"
+    let mine = Draft.reply(1, 0, me(), .Reply, poscar.store.Original { from: poscar.mail.Address { email: "ME@x.rs" }, to: "ana@x.rs", ..original() }, "", [], "")
+    assert emails(mine.to) == "ana@x.rs"
+}
+
+test "a forwarded message keeps its files and starts with an empty To" {
+    let file = poscar.mail.OutgoingFile { filename: "a.pdf", mime_type: "application/pdf", data: "QQ==" }
+    let d = Draft.reply(1, 0, me(), .Forward, original(), "tekst", [file], "3 Nov")
+    assert d.to.addresses.is_empty() && d.files.len() == 1 && d.starts_in == .To
+    assert d.subject == "Fwd: Ponuda" && d.reply_to is .None
+}
+
+test "suggests people as an address is typed and takes the chosen one" {
+    let contacts: Vec<poscar.mail.Address> = [poscar.mail.Address { name: "Ana Petrović", email: "ana@x.rs" }, poscar.mail.Address { name: "", email: "banana@x.rs" }, poscar.mail.Address { name: "Marko", email: "m@x.rs" }]
+    let d = Draft.new(1, 0, me())
+    d.type_text(.To, "ANA", contacts)
+    assert d.suggestions.len() == 2
+    d.accept(0)
+    assert emails(d.to) == "ana@x.rs" && d.to.draft.is_empty() && d.suggestions.is_empty()
+    d.type_text(.Cc, "ana", contacts)
+    assert d.suggestions.len() == 1 && d.suggestions[0].email == "banana@x.rs"
+}
+
+test "backspace selects the last address before it removes it" {
+    let d = Draft.reply(1, 0, me(), .ReplyAll, original(), "", [], "")
+    d.backspace(.Cc)
+    assert d.cc.addresses.len() == 2
+    d.backspace(.Cc)
+    assert emails(d.cc) == "iva@x.rs"
+}
+
+test "does not send without valid recipients" {
+    let d = Draft.new(1, 0, me())
+    assert d.finish(me(), "x") is .None && d.error == "Add at least one recipient"
+    d.type_text(.To, "nije adresa", [])
+    assert d.finish(me(), "x") is .None && d.error.starts_with("To: \"nije adresa\"")
+    d.type_text(.To, "ana@x.rs", [])
+    let sent = d.finish(me(), "Zdravo")
+    assert sent is .Some(m) && m.to[0].email == "ana@x.rs" && m.signature is .Some(_) && m.body == "Zdravo"
+}
+
+test "tab goes through the visible lines" {
+    let d = Draft.new(1, 0, me())
+    assert d.next_line(.To, 1) == .Subject && d.next_line(.Subject, 1) == .Body && d.next_line(.To, -1) == .To
+    d.shows_copies = true
+    assert d.next_line(.To, 1) == .Cc && d.next_line(.Subject, -1) == .Bcc
+}
+
+test "send later knows tomorrow and Monday" {
+    // Tuesday, 3 Nov 2026, 14:05 in Belgrade.
+    let now: i64 = 1_793_711_100_000
+    let zone: i64 = 3_600_000
+    assert poscar.mail.stored_date(later_time(1, now, zone)) == "2026-11-04 07:00:00.000"
+    assert poscar.mail.stored_date(later_time(2, now, zone)) == "2026-11-04 12:00:00.000"
+    assert poscar.mail.stored_date(later_time(3, now, zone)) == "2026-11-09 07:00:00.000"
+    // On a Monday it means the next one.
+    assert poscar.mail.stored_date(later_time(3, now - 86_400_000, zone)) == "2026-11-09 07:00:00.000"
+}

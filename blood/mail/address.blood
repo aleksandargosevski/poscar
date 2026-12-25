@@ -1,7 +1,7 @@
 /// Address lists such as `"Doe, John" <j@d.com>, a@b.com, Team: x@y.com;`.
 namespace poscar.mail
 
-@derive(Eq)
+@derive(std.Json, Eq)
 pub struct Address { pub name: str = "", pub email: str }
 
 pub fn Address.display_name(a: Address) -> str { if a.name.is_empty() { a.email.clone() } else { a.name.clone() } }

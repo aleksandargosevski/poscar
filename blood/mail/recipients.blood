@@ -1,0 +1,79 @@
+/// One address field: finished addresses shown as tokens, plus the text still being typed.
+namespace poscar.mail
+
+pub struct Recipients { pub addresses: Vec<Address> = [], pub draft: str = "" }
+
+pub fn Recipients.of(addresses: Vec<Address>) -> Recipients {
+    let out = Recipients {}
+    for address in addresses { out.add(address) }
+    out
+}
+
+pub fn Recipients.contains(r: Recipients, email: str) -> bool {
+    for address in r.addresses {
+        if address.email.eq_ignore_ascii_case(email) { return true }
+    }
+    false
+}
+
+/// Adds an address unless it is already in the list.
+pub fn Recipients.add(mut r: Recipients, address: Address) {
+    if !r.contains(address.email) { r.addresses.push(address.clone()) }
+}
+
+pub fn Recipients.remove(mut r: Recipients, index: u64) {
+    if index >= r.addresses.len() { return }
+    let kept: Vec<Address> = []
+    for i in 0..r.addresses.len() {
+        if i != index { kept.push(r.addresses[i].clone()) }
+    }
+    r.addresses = move kept
+}
+
+/// Takes new text of the field. Complete addresses before a separator become tokens; the rest
+/// stays as typed.
+pub fn Recipients.type_text(mut r: Recipients, text: str) {
+    // A space after a bare address finishes it.
+    if text == "${r.draft} " && is_bare_address(r.draft) {
+        r.draft = text.trim()
+        let _ = r.commit()
+        return
+    }
+    let normalized = text.replace("\r", "").replace("\n", ",")
+    let parts = split_addresses(normalized)
+    let trimmed = normalized.trim()
+    let is_finished = trimmed.ends_with(",") || trimmed.ends_with(";")
+    if parts.len() < 2 && !(is_finished && !parts.is_empty()) {
+        r.draft = text.trim_start()
+        return
+    }
+    let left = ""
+    for i in 0..parts.len() {
+        let is_typed = !is_finished && i + 1 == parts.len()
+        let found = if is_typed { Option<Address>.None } else { parse_address(parts[i]) }
+        if found is .Some(address) && address.is_valid() {
+            r.add(address)
+        } else {
+            if !left.is_empty() { left.push(", ") }
+            left.push(parts[i].trim())
+        }
+    }
+    r.draft = move left
+}
+
+/// Turns the typed text into a token. Returns whether nothing is left of it.
+pub fn Recipients.commit(mut r: Recipients) -> bool {
+    let text = r.draft.trim()
+    if text.is_empty() {
+        r.draft = ""
+        return true
+    }
+    let finished = "$text,"
+    r.type_text(finished)
+    r.draft.is_empty()
+}
+
+priv fn is_bare_address(text: str) -> bool {
+    let trimmed = text.trim()
+    !trimmed.contains("<") && Address { email: trimmed.clone() }.is_valid()
+}
