@@ -1,0 +1,348 @@
+/// Mail actions: what they change locally, what they ask of the server, and the queue between the
+/// two. The stored form is the Swift app's, so either can finish what the other started.
+namespace poscar.store
+
+@derive(Copy, Eq)
+pub enum Action { Archive, Trash, Spam, NotSpam, MarkRead, MarkUnread, Star, Unstar, MoveToInbox }
+
+/// One step on the server. Encoded as Swift encodes it: `{"move":{"folder":…}}`.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub enum Operation {
+    Store { folder: str, uids: Vec<u32>, operation: str }
+    GmailLabels { folder: str, uids: Vec<u32>, add: bool, labels: Vec<str> }
+    Move { folder: str, uids: Vec<u32>, destination: str }
+    Expunge { folder: str, uids: Vec<u32> }
+    CreateFolder { _0: str }
+}
+
+/// The parts of a message actions change.
+@derive(std.Json, Eq)
+pub struct Flags { pub seen: bool, pub flagged: bool, pub hidden: bool, pub labels: str }
+
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Change { pub message_row_id: i64, pub before: Flags, pub after: Flags }
+
+pub struct Target { pub id: i64, pub uid: u32, pub folder: str, pub flags: Flags }
+
+pub struct Plan { pub changes: Vec<Change> = [], pub operations: Vec<Operation> = [] }
+
+pub struct PendingAction { pub id: i64, pub failure_text: str, pub changes: Vec<Change>, pub operations: Vec<Operation>, pub uid_validities: Map<str, i64> }
+
+/// Folders of one account that actions move mail between.
+pub struct Places { pub is_gmail: bool, pub all: str = "", pub inbox: str = "INBOX", pub archive: str = "", pub trash: str = "", pub junk: str = "", pub sent: str = "", pub drafts: str = "" }
+
+pub const LABEL_SEPARATOR: str = "\u{1F}"
+
+pub fn Action.past_tense(a: Action) -> str {
+    match a {
+        .Archive => "Archived"
+        .Trash => "Moved to Trash"
+        .Spam => "Marked as spam"
+        .NotSpam | .MoveToInbox => "Moved to Inbox"
+        .MarkRead => "Marked as read"
+        .MarkUnread => "Marked as unread"
+        .Star => "Starred"
+        .Unstar => "Unstarred"
+    }
+}
+
+/// "“Invoice” was not archived", for when the server refuses.
+pub fn Action.failure_text(a: Action, subject: str) -> str {
+    let outcome = a.past_tense()
+    let first = std.text.ascii_lower_str(outcome[0..1].clone())
+    "“${if subject.is_empty() { "(no subject)" } else { subject.clone() }}” was not $first${outcome[1..]}"
+}
+
+/// Plans an action on the messages of one conversation, newest first.
+pub fn Plan.of(action: Action, messages: Vec<Target>, places: Places, viewed: Kind) -> Plan {
+    let plan = Plan {}
+    if places.is_gmail { plan.add_gmail(action, messages, places, viewed) } else { plan.add_imap(action, messages, places, viewed) }
+    plan
+}
+
+priv fn Plan.add_gmail(mut p: Plan, action: Action, messages: Vec<Target>, places: Places, viewed: Kind) {
+    let kept: Vec<Target> = []
+    let removed: Vec<Target> = []
+    for m in messages {
+        if m.folder == places.all { kept.push(m.clone()) } else { removed.push(m.clone()) }
+    }
+    match action {
+        .Archive => p.change_inbox_label(kept, places.all, false)
+        .Trash => if viewed == .Trash { p.expunge(removed) } else { p.move_to(messages, places.trash) }
+        .Spam => p.move_to(kept, places.junk)
+        .NotSpam => p.move_to(removed, "INBOX")
+        .MoveToInbox => {
+            p.change_inbox_label(kept, places.all, true)
+            p.move_to(removed, "INBOX")
+        }
+        _ => p.set_flag(action, messages, messages)
+    }
+}
+
+priv fn Plan.add_imap(mut p: Plan, action: Action, messages: Vec<Target>, places: Places, viewed: Kind) {
+    let viewed_folder = match viewed {
+        .Inbox => places.inbox.clone()
+        .Sent => places.sent.clone()
+        .Drafts => places.drafts.clone()
+        .Spam => places.junk.clone()
+        .Trash => places.trash.clone()
+        _ => ""
+    }
+    let in_view: Vec<Target> = []
+    for m in messages {
+        let is_in_view = if viewed_folder.is_empty() { m.folder != places.trash && m.folder != places.junk && m.folder != places.sent } else { m.folder == viewed_folder }
+        if is_in_view { in_view.push(m.clone()) }
+    }
+    match action {
+        .Archive => {
+            if places.archive.is_empty() && !in_view.is_empty() { p.operations.push(.CreateFolder("Archive")) }
+            p.move_to(in_view, if places.archive.is_empty() { "Archive" } else { places.archive })
+        }
+        .Trash => if viewed == .Trash || places.trash.is_empty() { p.expunge(in_view) } else { p.move_to(in_view, places.trash) }
+        .Spam => p.move_to(in_view, places.junk)
+        .NotSpam | .MoveToInbox => p.move_to(in_view, places.inbox)
+        _ => p.set_flag(action, messages, if in_view.is_empty() { messages } else { in_view })
+    }
+}
+
+/// Reading and unstarring cover every message; the other two only the newest that qualifies.
+priv fn Plan.set_flag(mut p: Plan, action: Action, messages: Vec<Target>, in_view: Vec<Target>) {
+    let chosen: Vec<Target> = []
+    for m in if action == .Star { in_view } else { messages } {
+        let is_affected = match action {
+            .MarkRead => !m.flags.seen
+            .MarkUnread => m.flags.seen
+            .Unstar => m.flags.flagged
+            _ => true
+        }
+        let is_single = action == .MarkUnread || action == .Star
+        if is_affected && !(is_single && !chosen.is_empty()) { chosen.push(m.clone()) }
+    }
+    let is_on = action == .MarkRead || action == .Star
+    let name = if action == .MarkRead || action == .MarkUnread { "\\Seen" } else { "\\Flagged" }
+    for folder in folders_of(chosen) {
+        p.operations.push(.Store { uids: uids_in(chosen, folder), operation: "${if is_on { "+" } else { "-" }}FLAGS.SILENT ($name)", folder: folder.clone() })
+    }
+    for m in chosen {
+        let after = m.flags.clone()
+        if name == "\\Seen" { after.seen = is_on } else { after.flagged = is_on }
+        p.changes.push(Change { message_row_id: m.id, before: m.flags.clone(), after })
+    }
+}
+
+priv fn Plan.move_to(mut p: Plan, messages: Vec<Target>, destination: str) {
+    if destination.is_empty() { return }
+    let moved: Vec<Target> = []
+    for m in messages {
+        if m.folder != destination { moved.push(m.clone()) }
+    }
+    for folder in folders_of(moved) { p.operations.push(.Move { uids: uids_in(moved, folder), destination: destination.clone(), folder: folder.clone() }) }
+    p.hide(moved)
+}
+
+priv fn Plan.expunge(mut p: Plan, messages: Vec<Target>) {
+    for folder in folders_of(messages) { p.operations.push(.Expunge { uids: uids_in(messages, folder), folder: folder.clone() }) }
+    p.hide(messages)
+}
+
+priv fn Plan.hide(mut p: Plan, messages: Vec<Target>) {
+    for m in messages {
+        p.changes.push(Change { message_row_id: m.id, before: m.flags.clone(), after: Flags { hidden: true, ..m.flags.clone() } })
+    }
+}
+
+priv fn Plan.change_inbox_label(mut p: Plan, messages: Vec<Target>, folder: str, add: bool) {
+    let changed: Vec<Target> = []
+    for m in messages {
+        if m.flags.labels.contains(LABEL_INBOX) != add { changed.push(m.clone()) }
+    }
+    if changed.is_empty() { return }
+    p.operations.push(.GmailLabels { folder: folder.clone(), uids: uids_in(changed, folder), add, labels: ["\\Inbox"] })
+    for m in changed {
+        let labels = decode_labels(m.flags.labels)
+        if add { labels.push("\\Inbox") } else { labels.retain { label => label != "\\Inbox" } }
+        p.changes.push(Change { message_row_id: m.id, before: m.flags.clone(), after: Flags { labels: encode_labels(labels), ..m.flags.clone() } })
+    }
+}
+
+priv fn folders_of(messages: Vec<Target>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in messages {
+        if !out.contains(m.folder) { out.push(m.folder.clone()) }
+    }
+    out
+}
+
+priv fn uids_in(messages: Vec<Target>, folder: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for m in messages {
+        if m.folder == folder { out.push(m.uid) }
+    }
+    out.sort()
+    out
+}
+
+/// Labels are kept between separators, so that a whole one can be searched for.
+pub fn encode_labels(labels: Vec<str>) -> str {
+    if labels.is_empty() { return "" }
+    "$LABEL_SEPARATOR${std.text.join(labels, LABEL_SEPARATOR)}$LABEL_SEPARATOR"
+}
+
+pub fn decode_labels(labels: str) -> Vec<str> {
+    let out = labels.split(LABEL_SEPARATOR)
+    out.retain { label => !label.is_empty() }
+    out
+}
+
+/// The messages with these row ids as they are now, in the same order.
+pub fn load_targets(db: Database, ids: Vec<i64>) -> Vec<Target> needs { SQLite } fails { StorageError } {
+    let out: Vec<Target> = []
+    for id in ids {
+        let query = db.query("SELECT uid, folder, seen, flagged, hidden, labels FROM message WHERE id = ? AND uid > 0", [.Int(id)])?
+        defer query.finish()
+        if query.next()? {
+            out.push(Target { id, uid: query.int(0).to_u32(), folder: query.text(1), flags: Flags { seen: query.bool(2), flagged: query.bool(3), hidden: query.bool(4), labels: query.text(5) } })
+        }
+    }
+    out
+}
+
+/// Makes the change locally and queues it for the server, as one step. Returns the new revision.
+pub fn add_action(db: Database, action_id: str, account: str, plan: Plan, failure_text: str, send_at: i64) -> i64 needs { SQLite } fails { StorageError } {
+    db.write { =>
+        for change in plan.changes { store_flags(db, change.message_row_id, change.after)? }
+        let _ = db.execute(
+            "INSERT INTO pending_action (actionId, accountId, failureText, sendAt, isSending, changes, operations, uidValidities) VALUES (?, ?, ?, ?, 0, ?, ?, ?)"
+            [.Text(action_id.clone()), .Text(account.clone()), .Text(failure_text.clone()), .Text(poscar.mail.stored_date(send_at)), .Text(std.json.encode(plan.changes)), .Text(std.json.encode(plan.operations)), .Text(std.json.encode(uid_validities(db, account)?))]
+        )?
+        bump_revision(db)?
+    }?
+    revision(db)?
+}
+
+/// Takes back an action that is not on its way to the server yet and returns what it had
+/// changed; `.None` when it is too late.
+pub fn undo_action(db: Database, action_id: str) -> Option<Vec<Change>> needs { SQLite } fails { StorageError } {
+    let reverted: Option<Vec<Change>> = .None
+    db.write { =>
+        let row = db.number("SELECT id FROM pending_action WHERE actionId = ? AND isSending = 0", [.Text(action_id.clone())])?
+        if row != 0 {
+            let action = load_action(db, row)?
+            revert_action(db, action)?
+            reverted = .Some(action.changes.clone())
+        }
+    }?
+    reverted
+}
+
+/// Takes the account's oldest action when it is due. Later ones wait for it, so the server sees
+/// them in order.
+pub fn claim_action(db: Database, account: str, now: i64) -> Option<PendingAction> needs { SQLite } fails { StorageError } {
+    let claimed: Option<PendingAction> = .None
+    db.write { =>
+        let row = db.number("SELECT CASE WHEN sendAt <= ? THEN id ELSE 0 END FROM pending_action WHERE accountId = ? ORDER BY id LIMIT 1", [.Text(poscar.mail.stored_date(now)), .Text(account.clone())])?
+        if row != 0 {
+            let _ = db.execute("UPDATE pending_action SET isSending = 1 WHERE id = ?", [.Int(row)])?
+            claimed = .Some(load_action(db, row)?)
+        }
+    }?
+    claimed
+}
+
+/// Milliseconds until the account's oldest action is due, `.None` when nothing waits.
+pub fn next_action_in(db: Database, account: str, now: i64) -> Option<i64> needs { SQLite } fails { StorageError } {
+    let query = db.query("SELECT sendAt FROM pending_action WHERE accountId = ? ORDER BY id LIMIT 1", [.Text(account.clone())])?
+    defer query.finish()
+    if !query.next()? { return .None }
+    .Some(std.num.max(parse_date(query.text(0)) - now, 0))
+}
+
+/// Puts a claimed action back in line after the connection failed.
+pub fn release_action(db: Database, id: i64) needs { SQLite } fails { StorageError } {
+    let _ = db.execute("UPDATE pending_action SET isSending = 0 WHERE id = ?", [.Int(id)])?
+}
+
+pub fn finish_action(db: Database, id: i64) needs { SQLite } fails { StorageError } {
+    let _ = db.execute("DELETE FROM pending_action WHERE id = ?", [.Int(id)])?
+}
+
+/// The server refused: the messages go back to what they were.
+pub fn refuse_action(db: Database, action: PendingAction) needs { SQLite } fails { StorageError } {
+    db.write { => revert_action(db, action)? }?
+}
+
+/// Messages whose local state is ahead of the server; sync must not overwrite them.
+pub fn protected_messages(db: Database, account: str) -> Set<i64> needs { SQLite } fails { StorageError } {
+    let out: Set<i64> = Set.new()
+    let query = db.query("SELECT changes FROM pending_action WHERE accountId = ?", [.Text(account.clone())])?
+    defer query.finish()
+    while query.next()? {
+        for change in decode<Vec<Change>>(query.text(0))? { let _ = out.insert(change.message_row_id) }
+    }
+    out
+}
+
+/// Grows with every local change, which tells whether an index was read before or after it.
+pub fn revision(db: Database) -> i64 needs { SQLite } fails { StorageError } { db.number("SELECT value FROM action_revision", [])? }
+
+priv fn bump_revision(db: Database) needs { SQLite } fails { StorageError } {
+    let _ = db.execute("UPDATE action_revision SET value = value + 1", [])?
+}
+
+priv fn revert_action(db: Database, action: PendingAction) needs { SQLite } fails { StorageError } {
+    for change in action.changes {
+        // Sync may have removed the message in the meantime.
+        for now in load_targets(db, [change.message_row_id])? { store_flags(db, now.id, change.reverted(now.flags))? }
+    }
+    finish_action(db, action.id)?
+    bump_revision(db)?
+}
+
+/// Takes the change back out of `now`, leaving alone what a later action or a sync changed since.
+pub fn Change.reverted(c: Change, now: Flags) -> Flags {
+    let out = now.clone()
+    if now.seen == c.after.seen { out.seen = c.before.seen }
+    if now.flagged == c.after.flagged { out.flagged = c.before.flagged }
+    if now.hidden == c.after.hidden { out.hidden = c.before.hidden }
+    let old = decode_labels(c.before.labels)
+    let new = decode_labels(c.after.labels)
+    let labels = decode_labels(now.labels)
+    labels.retain { label => old.contains(label) || !new.contains(label) }
+    for label in old {
+        if !new.contains(label) && !labels.contains(label) { labels.push(label.clone()) }
+    }
+    out.labels = encode_labels(labels)
+    out
+}
+
+priv fn store_flags(db: Database, id: i64, flags: Flags) needs { SQLite } fails { StorageError } {
+    let _ = db.execute("UPDATE message SET seen = ?, flagged = ?, hidden = ?, labels = ? WHERE id = ?", [Value.bool(flags.seen), Value.bool(flags.flagged), Value.bool(flags.hidden), .Text(flags.labels.clone()), .Int(id)])?
+}
+
+/// UIDs mean nothing once a folder's UIDVALIDITY changes, so it is kept with them.
+priv fn uid_validities(db: Database, account: str) -> Map<str, i64> needs { SQLite } fails { StorageError } {
+    let out: Map<str, i64> = Map.new()
+    let query = db.query("SELECT path, uidValidity FROM folder WHERE accountId = ?", [.Text(account.clone())])?
+    defer query.finish()
+    while query.next()? { out.insert(query.text(0), query.int(1)) }
+    out
+}
+
+priv fn load_action(db: Database, id: i64) -> PendingAction needs { SQLite } fails { StorageError } {
+    let query = db.query("SELECT failureText, changes, operations, uidValidities FROM pending_action WHERE id = ?", [.Int(id)])?
+    defer query.finish()
+    if !query.next()? { fail StorageError { message: "A queued action is gone" } }
+    PendingAction {
+        id
+        failure_text: query.text(0)
+        changes: decode<Vec<Change>>(query.text(1))?
+        operations: decode<Vec<Operation>>(query.text(2))?
+        uid_validities: decode<Map<str, i64>>(query.text(3))?
+    }
+}
+
+priv fn decode<T: std.Json>(text: str) -> T fails { StorageError } {
+    try { std.json.decode<T>(text)? } catch { std.json.Bad => fail StorageError { message: "A queued action could not be read" } }
+}

@@ -1,0 +1,106 @@
+namespace poscar
+
+priv fn sample(count: i64) -> State {
+    let index = poscar.store.Index.sample(count)
+    let s = State { index, now: 1_793_711_100_000, list_height: ROW_HEIGHT * 5.0 }
+    s.start_list()
+    s
+}
+
+priv fn press(mut s: State, keys: str) {
+    let cmds = ui.Cmds.new<Msg>()
+    for i in 0..keys.len() { s.update(.Key(keys.byte(i).to_u32()), mut cmds) }
+}
+
+test "j, k, gg and G move the selection and keep it in view" {
+    let s = sample(100)
+    assert s.threads.len() == 100
+    press(mut s, "jjjk")
+    assert s.selected == 2
+    press(mut s, "G")
+    assert s.selected == 99
+    assert s.offset > 0.0
+    let last = s.rows.len().to_f32() * ROW_HEIGHT
+    assert s.offset + s.list_height == last
+    press(mut s, "j")
+    assert s.selected == 99
+    press(mut s, "gg")
+    assert s.selected == 0 && s.offset == 0.0
+}
+
+test "o opens, j reads on and u closes" {
+    let s = sample(3)
+    press(mut s, "o")
+    assert s.is_open && s.pending.open
+    s.pending = Pending {}
+    press(mut s, "J")
+    assert s.is_open && s.pending.open && s.selected == 1
+    press(mut s, "u")
+    assert !s.is_open && s.pending.close
+}
+
+test "j and k move between the messages of an open conversation" {
+    let s = sample(3)
+    press(mut s, "o")
+    s.open_count = 2
+    press(mut s, "j")
+    assert s.selected == 0 && s.focused == 1 && s.pending.focus == .Some(1)
+    press(mut s, "jk")
+    assert s.focused == 0
+}
+
+test "keys ask for actions, and dd needs both" {
+    let s = sample(3)
+    press(mut s, "d")
+    assert s.pending.action is .None
+    press(mut s, "d")
+    assert s.pending.action == .Some(.Trash)
+    press(mut s, "s")
+    assert s.pending.action == .Some(.Star)
+    press(mut s, "gd")
+    assert s.mailbox.kind == .Drafts
+}
+
+test "the selection moves to the next conversation when its own leaves" {
+    let s = sample(3)
+    press(mut s, "j")
+    s.index.apply(1, poscar.store.Flags { seen: true, flagged: false, hidden: true, labels: "" })
+    s.relist_after(s.selected_message())
+    assert s.threads.len() == 2
+    assert s.selected_message() == .Some(2)
+    press(mut s, "k")
+    s.index.apply(1, poscar.store.Flags { seen: true, flagged: false, hidden: false, labels: "\u{1F}\\Inbox\u{1F}" })
+    s.relist_after(s.selected_message())
+    assert s.threads.len() == 3 && s.selected == 0
+}
+
+test "g then a letter changes the mailbox" {
+    let s = sample(3)
+    press(mut s, "ga")
+    assert s.mailbox.kind == .Archive
+    press(mut s, "gx")
+    assert s.mailbox.kind == .Archive
+    press(mut s, "gi1")
+    assert s.mailbox == poscar.store.Mailbox { account: .Some(0) }
+}
+
+test "an empty list takes every key" {
+    let s = sample(0)
+    press(mut s, "jkGggo ui/")
+    assert !s.is_open && s.rows.is_empty()
+}
+
+test "attachment names cannot leave the folder" {
+    assert safe_filename("../../.zshrc") == "attachment.._.._.zshrc"
+    assert safe_filename("ponuda 1/2.pdf") == "ponuda 1_2.pdf"
+    assert safe_filename("  ") == "attachment"
+    assert safe_filename(".") == "attachment."
+}
+
+test "writes dates the way people read them" {
+    let now: i64 = 1_793_711_100_000
+    assert short_date(now - 5 * 60_000, now, 0) == "5m ago"
+    assert short_date(now - 3 * 3_600_000, now, 0) == "3h ago"
+    assert short_date(now - 24 * 3_600_000, now, 0) == "2 Nov"
+    assert long_date(now, 3_600_000) == "3 Nov 2026 at 14:05"
+}

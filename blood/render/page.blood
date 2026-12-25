@@ -1,0 +1,159 @@
+/// A conversation as one HTML page. Each body lives in its own sandboxed frame, so mail CSS cannot
+/// leak; the page's CSP blocks remote content until the reader asks for it.
+namespace poscar.render
+
+pub struct Item {
+    pub id: i64
+    pub from: poscar.mail.Address
+    pub recipients: Vec<poscar.mail.Address>
+    pub date: str
+    pub snippet: str
+    pub seen: bool
+    pub body: Body
+}
+
+pub enum Body {
+    Missing
+    Ready { document: Document, is_plain: bool, files: Vec<File> }
+}
+
+pub struct File { pub id: u64, pub name: str, pub size: u64 }
+
+pub struct Page { pub html: str, pub has_blocked_images: bool }
+
+pub fn Page.of(subject: str, items: Vec<Item>, owner: str, load_images: bool) -> Page {
+    let is_blocked = false
+    let size: u64 = 16_384
+    for item in items {
+        if item.body is .Ready { document, .. } {
+            size += document.srcdoc.len() + 2048
+            is_blocked = is_blocked || (document.has_remote_content && !load_images)
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_str("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'none'; img-src ")
+    out.push_str(if load_images { "* data: cid:; style-src 'unsafe-inline' https: http:; font-src https: data:" } else { "data: cid:; style-src 'unsafe-inline'; font-src data:" })
+    out.push_str("; frame-src about: data:; child-src about: data:\"><style>")
+    out.push_str(PAGE_STYLE)
+    out.push_str("</style></head><body><h1 class=\"subject\">")
+    poscar.mail.push_escaped(mut out, if subject.is_empty() { "(no subject)" } else { subject })
+    out.push_str("</h1>")
+    if is_blocked {
+        out.push_str("<div class=\"banner\">Remote images are hidden to protect your privacy. <a href=\"poscar://load-images\">Load images</a> <kbd>I</kbd></div>")
+    }
+    for i in 0..items.len() { push_item(mut out, items[i], i, owner) }
+    out.push_str("</body></html>")
+    Page { html: out.into_str_lossy(), has_blocked_images: is_blocked }
+}
+
+priv fn push_item(mut out: std.bytes.Bytes, item: Item, index: u64, owner: str) {
+    let is_open = index == 0 || !item.seen
+    let classes = if is_open { "msg open" } else { "msg" }
+    let name = item.from.display_name()
+    out.push_str("<section class=\"$classes${if item.seen { "" } else { " unread" }}\" id=\"m$index\"><a class=\"header\" href=\"poscar://toggle/$index\">")
+    out.push_str("<div class=\"avatar\" style=\"background:${avatar_color(item.from.email)}\">")
+    poscar.mail.push_escaped(mut out, initial(name))
+    out.push_str("</div><div class=\"meta\"><div class=\"from\"><b>")
+    poscar.mail.push_escaped(mut out, name)
+    out.push_str("</b> <span class=\"email\">")
+    poscar.mail.push_escaped(mut out, item.from.email)
+    out.push_str("</span></div><div class=\"to\">to ")
+    for i in 0..item.recipients.len() {
+        if i > 0 { out.push_str(", ") }
+        push_recipient(mut out, item.recipients[i], owner)
+    }
+    out.push_str("</div><div class=\"snippet\">")
+    poscar.mail.push_escaped(mut out, item.snippet)
+    out.push_str("</div></div><time>")
+    poscar.mail.push_escaped(mut out, item.date)
+    out.push_str("</time></a><div class=\"content\">")
+    match item.body {
+        .Missing => out.push_str("<div class=\"loading\">This message is not downloaded yet.</div>")
+        .Ready { document, is_plain, files } => {
+            let kind = if is_plain { "body plain" } else { "body" }
+            out.push_str("<iframe id=\"f${item.id}\" class=\"$kind\" sandbox=\"allow-same-origin allow-popups allow-popups-to-escape-sandbox\" srcdoc=\"")
+            out.push_str(document.srcdoc)
+            out.push_str("\"></iframe>")
+            push_files(mut out, files, item.id)
+        }
+    }
+    out.push_str("</div></section>")
+}
+
+/// "me" or the name, followed by the address, so it is clear which address got the mail.
+pub fn push_recipient(mut out: std.bytes.Bytes, address: poscar.mail.Address, owner: str) {
+    let label = if address.email.eq_ignore_ascii_case(owner) { "me" } else { address.display_name() }
+    poscar.mail.push_escaped(mut out, label)
+    if label == address.email { return }
+    out.push_str(" <span class=\"addr\">")
+    poscar.mail.push_escaped(mut out, address.email)
+    out.push_str("</span>")
+}
+
+priv fn push_files(mut out: std.bytes.Bytes, files: Vec<File>, message: i64) {
+    if files.is_empty() { return }
+    out.push_str("<div class=\"attachments\">")
+    for file in files {
+        let path = "$message/${file.id}"
+        out.push_str("<div class=\"chip\"><a class=\"name\" href=\"poscar://attachment/$path\">📎 ")
+        poscar.mail.push_escaped(mut out, file.name)
+        out.push_str(" <span>${format_size(file.size)}</span></a><span class=\"actions\"><a href=\"poscar://attachment/$path\">Open</a><a href=\"poscar://save-attachment/$path\">Download</a></span></div>")
+    }
+    out.push_str("</div>")
+}
+
+pub fn format_size(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes bytes" }
+    if bytes < 1_000_000 { return "${(bytes + 500) / 1000} KB" }
+    let tenths = (bytes + 50_000) / 100_000
+    "${tenths / 10}.${tenths % 10} MB"
+}
+
+/// The first character, in upper case.
+pub fn initial(name: str) -> str {
+    for c in name.chars() { return std.text.upper(std.text.from_scalar(c)) }
+    "?"
+}
+
+/// People keep the colour the Swift app gave them.
+pub fn avatar_color(email: str) -> str {
+    let palette = ["#5B6EE1", "#E0565B", "#2FA37A", "#D98E2B", "#9B59B6", "#1E9BD7", "#C2557D", "#5A8F29"]
+    let hash: u32 = 0
+    for c in std.text.lower(email).chars() { hash = (hash * 31 + c) & 0xFFFF }
+    palette[hash.to_u64() % 8].clone()
+}
+
+priv const PAGE_STYLE: str = r#":root{color-scheme:light dark;--bg:#f9f7f4;--fg:#2a2622;--muted:#8a847c;--line:#e7e1d9;--card:#fffefc;--accent:#d9573f;--focus:#d9573f33;--unread:#4585f2;}
+@media (prefers-color-scheme: dark){:root{--bg:#1e1d1c;--fg:#f0ece6;--muted:#9a948c;--line:#3a3734;--card:#2a2826;--accent:#ef7a5f;--focus:#ef7a5f33;}}
+html,body{background:var(--bg);color:var(--fg);margin:0;font:13px -apple-system,BlinkMacSystemFont,sans-serif;}
+body{padding:34px 48px 80px;max-width:920px;margin:0 auto;}
+h1.subject{font-size:26px;font-weight:650;letter-spacing:-.015em;margin:0 0 26px;line-height:1.25;}
+.banner{background:var(--focus);padding:11px 16px;border-radius:12px;margin-bottom:18px;color:var(--fg);}
+.banner a{color:var(--accent);font-weight:600;text-decoration:none;margin-left:6px;}
+kbd{font:500 10.5px -apple-system,sans-serif;border-radius:5px;padding:1px 5px;margin-left:4px;color:var(--muted);border:1px solid rgba(127,127,127,.35);}
+.msg{border:.5px solid var(--line);border-radius:14px;margin-bottom:16px;background:var(--card);overflow:hidden;box-shadow:0 1px 3px rgba(0,0,0,.04);}
+.msg.focused{box-shadow:0 0 0 2px var(--accent);}
+.header{display:flex;gap:14px;align-items:center;padding:16px 22px;color:inherit;text-decoration:none;cursor:default;}
+.msg.open .header{border-bottom:.5px solid var(--line);}
+.avatar{width:38px;height:38px;border-radius:50%;color:#fff;display:flex;align-items:center;justify-content:center;font-weight:600;flex:none;}
+.meta{flex:1;min-width:0;}
+.from{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:14px;}
+.email,.to,time{color:var(--muted);font-size:12px;}
+.addr{opacity:.65;}
+.to{margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.snippet{display:none;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;}
+.msg:not(.open) .snippet{display:block;}
+.msg:not(.open) .to,.msg:not(.open) .content{display:none;}
+.msg:not(.open){background:transparent;box-shadow:none;}
+.msg.unread .from b::after{content:"";display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--unread);margin-left:6px;vertical-align:middle;}
+time{flex:none;white-space:nowrap;}
+iframe.body{display:block;width:100%;border:0;height:60px;background:#fff;}
+iframe.body.plain{background:transparent;}
+.attachments{display:flex;flex-wrap:wrap;gap:8px;padding:6px 24px 20px;}
+.chip{display:flex;align-items:center;gap:8px;border:.5px solid var(--line);border-radius:8px;padding:5px 6px 5px 9px;font-size:12px;background:var(--card);}
+.chip .name{color:var(--fg);text-decoration:none;}
+.chip .name span{color:var(--muted);margin-left:4px;}
+.actions{display:flex;gap:4px;}
+.actions a{font-size:11px;font-weight:600;color:var(--muted);text-decoration:none;padding:2px 7px;border-radius:6px;border:.5px solid var(--line);}
+.actions a:hover{color:var(--accent);border-color:var(--accent);}
+.loading{padding:20px 26px;color:var(--muted);}"#

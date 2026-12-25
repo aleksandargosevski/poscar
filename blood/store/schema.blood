@@ -1,0 +1,50 @@
+/// The database layout, shared with the Swift app: both can open the same file.
+namespace poscar.store
+
+/// Migrations of the Swift app this layout includes.
+priv const MIGRATIONS: [str; 4] = ["v1", "v2-thread-indexes", "v3-attachments", "v4-pending-actions"]
+
+priv const TABLES: [str; 18] = [
+    "CREATE TABLE grdb_migrations (identifier TEXT NOT NULL PRIMARY KEY)"
+    "CREATE TABLE folder (accountId TEXT NOT NULL, path TEXT NOT NULL, name TEXT NOT NULL, delimiter TEXT, role TEXT, synced BOOLEAN NOT NULL, uidValidity INTEGER NOT NULL, maxUid INTEGER NOT NULL, backfillCursor INTEGER NOT NULL, backfillDone BOOLEAN NOT NULL, highestModSeq INTEGER NOT NULL, PRIMARY KEY (accountId, path))"
+    "CREATE TABLE message (id INTEGER PRIMARY KEY AUTOINCREMENT, accountId TEXT NOT NULL, folder TEXT NOT NULL, uid INTEGER NOT NULL, gmailMessageId INTEGER, threadKey TEXT NOT NULL, messageId TEXT, inReplyTo TEXT, \"references\" TEXT NOT NULL, subject TEXT NOT NULL, fromName TEXT NOT NULL, fromEmail TEXT NOT NULL, toAddresses TEXT NOT NULL, ccAddresses TEXT NOT NULL, replyTo TEXT NOT NULL, date DATETIME NOT NULL, size INTEGER NOT NULL, seen BOOLEAN NOT NULL, flagged BOOLEAN NOT NULL, answered BOOLEAN NOT NULL, draft BOOLEAN NOT NULL, labels TEXT NOT NULL, hasAttachments BOOLEAN NOT NULL, snippet TEXT NOT NULL, hasBody BOOLEAN NOT NULL, hidden BOOLEAN NOT NULL DEFAULT 0, attachmentsIndexed BOOLEAN NOT NULL DEFAULT 0, UNIQUE (accountId, folder, uid))"
+    "CREATE INDEX message_folder_date ON message(accountId, folder, date)"
+    "CREATE INDEX message_date ON message(date)"
+    "CREATE INDEX message_thread_date ON message(accountId, threadKey, date)"
+    "CREATE INDEX message_folder_thread ON message(accountId, folder, threadKey, date)"
+    "CREATE TABLE body (messageRowId INTEGER PRIMARY KEY REFERENCES message(id) ON DELETE CASCADE, raw BLOB NOT NULL)"
+    "CREATE VIRTUAL TABLE message_fts USING fts5(subject, participants, body, tokenize = 'unicode61 remove_diacritics 2')"
+    "CREATE TRIGGER message_fts_delete AFTER DELETE ON message BEGIN DELETE FROM message_fts WHERE rowid = old.id; END"
+    "CREATE TABLE outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, accountId TEXT NOT NULL, sendAt DATETIME NOT NULL, message BLOB NOT NULL, raw BLOB NOT NULL, messageId TEXT NOT NULL, replyToMessageRowId INTEGER, lastError TEXT)"
+    "CREATE TABLE contact (email TEXT PRIMARY KEY, name TEXT NOT NULL, score INTEGER NOT NULL, lastSeen DATETIME NOT NULL)"
+    "CREATE TABLE attachment (id INTEGER PRIMARY KEY AUTOINCREMENT, messageRowId INTEGER NOT NULL REFERENCES message(id) ON DELETE CASCADE, attachmentIndex INTEGER NOT NULL, accountId TEXT NOT NULL, filename TEXT NOT NULL, mimeType TEXT NOT NULL, kind TEXT NOT NULL, size INTEGER NOT NULL, date DATETIME NOT NULL, sender TEXT NOT NULL, subject TEXT NOT NULL, thumbnail BLOB)"
+    "CREATE INDEX attachment_on_messageRowId ON attachment(messageRowId)"
+    "CREATE INDEX attachment_date ON attachment(date)"
+    "CREATE TABLE pending_action (id INTEGER PRIMARY KEY AUTOINCREMENT, actionId TEXT NOT NULL, accountId TEXT NOT NULL, failureText TEXT NOT NULL, sendAt DATETIME NOT NULL, isSending BOOLEAN NOT NULL, changes TEXT NOT NULL, operations TEXT NOT NULL, uidValidities TEXT NOT NULL)"
+    "CREATE TABLE action_revision (value INTEGER NOT NULL)"
+    "INSERT INTO action_revision (value) VALUES (0)"
+]
+
+/// Opens the mail database for reading and writing, creating it when it is not there.
+pub fn open_mail(path: str) -> Database needs { SQLite } fails { StorageError } {
+    let db = Database.open(path, false)?
+    let is_ready = false
+    defer { if !is_ready { db.close() } }
+    // WAL lets the window read while mail is written. NORMAL may lose the last moments after a
+    // power cut, which the next sync brings back, and saves a disk flush on every key press.
+    for setting in ["PRAGMA journal_mode = WAL", "PRAGMA synchronous = NORMAL"] { let _ = db.execute(setting, [])? }
+    if db.number("SELECT count(*) FROM sqlite_master WHERE name = 'grdb_migrations'", [])? == 0 { create(db)? }
+    let known = db.number("SELECT count(*) FROM grdb_migrations WHERE identifier IN ('v1', 'v2-thread-indexes', 'v3-attachments', 'v4-pending-actions')", [])?
+    let all = db.number("SELECT count(*) FROM grdb_migrations", [])?
+    if known < 4 { fail StorageError { message: "This mail database is from an older Poscar; open it once with the current Swift version" } }
+    if all > known { fail StorageError { message: "This mail database is from a newer Poscar" } }
+    is_ready = true
+    db
+}
+
+priv fn create(db: Database) needs { SQLite } fails { StorageError } {
+    db.write { =>
+        for statement in TABLES { let _ = db.execute(statement, [])? }
+        for name in MIGRATIONS { let _ = db.execute("INSERT INTO grdb_migrations VALUES (?)", [.Text(name.clone())])? }
+    }?
+}

@@ -1,0 +1,113 @@
+/// Address lists such as `"Doe, John" <j@d.com>, a@b.com, Team: x@y.com;`.
+namespace poscar.mail
+
+@derive(Eq)
+pub struct Address { pub name: str = "", pub email: str }
+
+pub fn Address.display_name(a: Address) -> str { if a.name.is_empty() { a.email.clone() } else { a.name.clone() } }
+
+pub fn Address.is_valid(a: Address) -> bool {
+    let parts = a.email.split("@")
+    parts.len() == 2 && !parts[0].is_empty() && parts[1].contains(".") && !a.email.contains(" ")
+}
+
+/// `Name <email>` with the name quoted when needed; for display and storage, not for headers.
+pub fn Address.formatted(a: Address) -> str {
+    if a.name.is_empty() { return a.email.clone() }
+    let needs_quotes = false
+    for i in 0..a.name.len() {
+        let c = a.name.byte(i)
+        if c == ',' || c == ';' || c == '<' || c == '>' || c == '@' || c == '"' { needs_quotes = true }
+    }
+    if needs_quotes { "\"${a.name.replace("\"", "'")}\" <${a.email}>" } else { "${a.name} <${a.email}>" }
+}
+
+pub fn format_addresses(addresses: Vec<Address>) -> str {
+    let out = ""
+    for a in addresses {
+        if !out.is_empty() { out.push(", ") }
+        out.push(a.formatted())
+    }
+    out
+}
+
+/// The input must already be RFC 2047 decoded.
+pub fn parse_addresses(input: str) -> Vec<Address> {
+    let out: Vec<Address> = []
+    for part in split_addresses(input) {
+        if parse_address(part) is .Some(address) { out.push(address) }
+    }
+    out
+}
+
+pub fn parse_address(raw: str) -> Option<Address> {
+    let text = raw.trim()
+    // Group syntax: "Team: a@b.com"; the group name is dropped.
+    if (try text.find(":")) is .Ok(colon) {
+        let before: view str = text[0..colon]
+        if !before.contains("<") && !before.contains("\"") {
+            let members = text[colon + 1..].clone()
+            text = members.trim_matches(" ;")
+        }
+    }
+    if text.is_empty() { return .None }
+    let open = text.rfind("<") ?? text.len()
+    let close = text.rfind(">") ?? 0
+    if open < close {
+        let email = text[open + 1..close].trim()
+        if email.is_empty() { return .None }
+        return .Some(Address { name: unquote_name(text[0..open]), email })
+    }
+    let bare = without_comment(text)
+    if bare.contains("@") { .Some(Address { email: bare }) } else { .None }
+}
+
+/// Splits on commas and semicolons outside quotes and angle brackets.
+pub fn split_addresses(input: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let in_quotes = false
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < input.len() {
+        let c = input.byte(i)
+        if c == '\\' && in_quotes {
+            i += 2
+            continue
+        }
+        if c == '"' {
+            in_quotes = !in_quotes
+        } else if !in_quotes {
+            if c == '<' { depth += 1 }
+            if c == '>' && depth > 0 { depth -= 1 }
+            if (c == ',' || c == ';') && depth == 0 {
+                push_nonblank(mut parts, input[start..i].clone())
+                start = i + 1
+            }
+        }
+        i += 1
+    }
+    push_nonblank(mut parts, input[start..].clone())
+    parts
+}
+
+priv fn push_nonblank(mut parts: Vec<str>, move part: str) {
+    if !part.trim_view().is_empty() { parts.push(move part) }
+}
+
+priv fn without_comment(text: str) -> str {
+    let open = text.find("(") ?? text.len()
+    let close = text.rfind(")") ?? 0
+    if open >= close { return text.clone() }
+    "${text[0..open]}${text[close + 1..]}".trim()
+}
+
+priv fn unquote_name(value: str) -> str {
+    let name = value.trim().clone()
+    if name.len() >= 2 && name.starts_with("\"") && name.ends_with("\"") {
+        let inner = name[1..name.len() - 1].clone()
+        name = inner.replace("\\\"", "\"").replace("\\\\", "\\")
+    }
+    if name.len() >= 2 && name.starts_with("'") && name.ends_with("'") { name = name[1..name.len() - 1].clone() }
+    name.trim()
+}

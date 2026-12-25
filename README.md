@@ -178,6 +178,22 @@ connection; only when the server refuses it are its messages put back.
 and `ReaderController` shows every conversation in one web view that is started with the app, so
 opening mail is immediate. Preloading never marks mail as read or loads remote images.
 
+### Blood version
+
+`blood/` is a rewrite in [Blood](https://github.com/anomalyco/blood) that is still missing sending,
+settings, labels and notifications. It needs macOS 15 and works on its own copy of the mail:
+
+```sh
+./scripts/build-blood.sh --seed --run   # copy the Swift app's accounts and mail, build and start
+./scripts/build-blood.sh --run          # later builds keep that copy
+cd blood && blood test                  # run tests
+blood/tools/imap_server.py 1143         # a server with made-up mail, for trying things out
+```
+
+All message metadata is kept in memory (`store/index.blood`), so lists never wait for SQLite. Each
+account has one thread and one connection (`sync/worker.blood`), and the next conversations are
+rendered ahead in web views behind the window (`native/poscar_web.m`).
+
 ## Releasing
 
 Pushing a tag like `v1.2.3` runs `.github/workflows/release.yml`, which tests, builds and signs the

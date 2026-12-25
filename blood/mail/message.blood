@@ -1,0 +1,245 @@
+/// MIME messages. Text parts are decoded at once; attachments only remember where they are in the
+/// raw message, because most are never opened.
+namespace poscar.mail
+
+pub struct Attachment {
+    pub filename: str
+    pub mime_type: str
+    pub content_id: str = ""
+    pub is_inline: bool
+    pub size: u64
+    pub encoding: Encoding
+    priv from: u64
+    priv to: u64
+}
+
+pub struct Message {
+    pub headers: Headers
+    pub html: Option<str> = .None
+    pub text: Option<str> = .None
+    pub attachments: Vec<Attachment> = []
+}
+
+priv struct Collected { html: str = "", has_html: bool = false, text: str = "", has_text: bool = false, attachments: Vec<Attachment> = [] }
+
+@derive(Copy)
+priv struct Range { from: u64, to: u64 }
+
+/// Deeper nesting than this is an attack, not a letter.
+priv const MAX_DEPTH: u64 = 40
+priv const SNIPPET_CHARACTERS: u64 = 200
+
+pub fn Message.parse(raw: [u8]) -> Message needs { Charsets } {
+    let whole = Range { from: 0, to: raw.len() }
+    let body = body_start(raw, whole)
+    let headers = Headers.parse(raw[0..body.from])
+    let found = Collected {}
+    collect(raw, headers, body, 0, mut found)
+    Message {
+        headers
+        html: if found.has_html { .Some(move found.html) } else { .None }
+        text: if found.has_text { .Some(move found.text) } else { .None }
+        attachments: move found.attachments
+    }
+}
+
+/// The encoded bytes of an attachment inside the message it was parsed from.
+pub fn Attachment.encoded(a: Attachment, raw: [u8]) -> [u8] from { raw } { raw[a.from..a.to] }
+
+pub fn Attachment.data(a: Attachment, raw: [u8]) -> Vec<u8> { decode_transfer(a.encoded(raw), a.encoding) }
+
+/// Whether the user should see it; inline images shown by the HTML are hidden.
+pub fn Message.shows(m: Message, a: Attachment) -> bool {
+    if !a.is_inline || a.content_id.is_empty() { return true }
+    if m.html is .Some(html) { !html.contains("cid:${a.content_id}") } else { true }
+}
+
+pub fn Message.visible_count(m: Message) -> u64 {
+    let count: u64 = 0
+    for a in m.attachments {
+        if m.shows(a) { count += 1 }
+    }
+    count
+}
+
+pub fn Message.plain_text(m: Message) -> str {
+    if m.text is .Some(text) && !text.trim_view().is_empty() { return text.clone() }
+    if m.html is .Some(html) { html_to_text(html) } else { "" }
+}
+
+/// The start of what was written, without quoted lines, on one line.
+pub fn snippet(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(SNIPPET_CHARACTERS + 64)
+    let bytes = std.bytes.of_str(text)
+    let characters: u64 = 0
+    let at: u64 = 0
+    while at < bytes.len() && characters < SNIPPET_CHARACTERS {
+        let start = at
+        let end = std.bytes.next_line(bytes, mut at)
+        let line: view str = text[start..end]
+        let trimmed = line.trim_view()
+        if trimmed.is_empty() || trimmed.starts_with(">") { continue }
+        let needs_space = !out.is_empty()
+        for c in trimmed.chars() {
+            if is_filler(c) { continue }
+            if is_blank(c) {
+                needs_space = !out.is_empty()
+                continue
+            }
+            if needs_space {
+                characters += 1
+                if characters >= SNIPPET_CHARACTERS { break }
+                out.push_byte(' ')
+                needs_space = false
+            }
+            out.push_scalar(c)
+            characters += 1
+            if characters >= SNIPPET_CHARACTERS { break }
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn is_blank(c: u32) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == 0xA0 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// Invisible characters newsletters pad their preview text with.
+priv fn is_filler(c: u32) -> bool {
+    c == 0xAD || c == 0x34F || c == 0x61C || (c >= 0x200B && c <= 0x200F) || c == 0x2060 || c == 0xFEFF
+}
+
+priv fn collect(raw: [u8], headers: Headers, body: Range, depth: u64, mut found: Collected) needs { Charsets } {
+    let content_type = headers.content_type()
+    if content_type.value.starts_with("multipart/") && depth < MAX_DEPTH {
+        if content_type.parameter("boundary") is .Some(boundary) && !boundary.is_empty() {
+            let parts = split_multipart(raw, body, boundary)
+            if content_type.value == "multipart/alternative" {
+                collect_alternative(raw, parts, depth, mut found)
+            } else {
+                for part in parts { collect_part(raw, part, depth, mut found) }
+            }
+            return
+        }
+    }
+    let disposition = HeaderValue.parse(headers.get("Content-Disposition") ?? "")
+    let is_attachment = disposition.value == "attachment"
+    let encoding = Encoding.named(headers.get("Content-Transfer-Encoding") ?? "")
+    let is_html = content_type.value == "text/html"
+    let is_text = content_type.value == "text/plain" || content_type.value.is_empty()
+    if !is_attachment && (is_html || is_text) {
+        let text = decode_text(decode_transfer(raw[body.from..body.to], encoding), content_type.parameter("charset") ?? "")
+        if is_html { found.add_html(text) } else { found.add_text(text) }
+        return
+    }
+    let content_id = (headers.get("Content-ID") ?? "").trim_matches("<> ")
+    found.attachments.push(Attachment {
+        filename: disposition.parameter("filename") ?? content_type.parameter("name") ?? default_filename(content_type.value)
+        mime_type: content_type.value.clone()
+        is_inline: !is_attachment && !content_id.is_empty()
+        content_id
+        size: decoded_size(raw[body.from..body.to], encoding)
+        encoding
+        from: body.from
+        to: body.to
+    })
+}
+
+priv fn collect_part(raw: [u8], part: Range, depth: u64, mut found: Collected) needs { Charsets } {
+    let body = body_start(raw, part)
+    collect(raw, Headers.parse(raw[part.from..body.from]), body, depth + 1, mut found)
+}
+
+/// Takes the richest alternative as HTML and the plain one as text.
+priv fn collect_alternative(raw: [u8], parts: Vec<Range>, depth: u64, mut found: Collected) needs { Charsets } {
+    let best = Collected {}
+    let plain = Collected {}
+    for part in parts {
+        let one = Collected {}
+        collect_part(raw, part, depth, mut one)
+        if one.has_html {
+            best = move one
+        } else if one.has_text {
+            plain = move one
+        }
+    }
+    if plain.has_text { found.add_text(plain.text) } else if best.has_text { found.add_text(best.text) }
+    if best.has_html {
+        found.add_html(best.html)
+        found.attachments.append_move(move best.attachments)
+    } else {
+        found.attachments.append_move(move plain.attachments)
+    }
+}
+
+priv fn Collected.add_html(mut c: Collected, html: str) {
+    if c.has_html { c.html.push("<hr>") }
+    c.html.push(html)
+    c.has_html = true
+}
+
+priv fn Collected.add_text(mut c: Collected, text: str) {
+    if c.has_text { c.text.push("\n\n") }
+    c.text.push(text)
+    c.has_text = true
+}
+
+/// The part after the blank line that ends the headers.
+priv fn body_start(raw: [u8], part: Range) -> Range {
+    if part.from < part.to && (raw[part.from] == '\r' || raw[part.from] == '\n') {
+        let at = part.from
+        while at < part.to && (raw[at] == '\r' || raw[at] == '\n') { at += 1 }
+        return Range { from: at, to: part.to }
+    }
+    let at = part.from
+    while at < part.to {
+        let newline = std.bytes.find_byte(raw, at, part.to, '\n')
+        if newline == part.to { break }
+        let next = newline + 1
+        if next < part.to && raw[next] == '\n' { return Range { from: next + 1, to: part.to } }
+        if next + 1 < part.to && raw[next] == '\r' && raw[next + 1] == '\n' { return Range { from: next + 2, to: part.to } }
+        at = next
+    }
+    Range { from: part.to, to: part.to }
+}
+
+priv fn split_multipart(raw: [u8], body: Range, boundary: str) -> Vec<Range> {
+    let delimiter = "--$boundary"
+    let parts: Vec<Range> = []
+    let start: Option<u64> = .None
+    let at = body.from
+    while at < body.to {
+        let found = std.bytes.find(raw, at, body.to, delimiter)
+        if found == body.to { break }
+        let after = found + delimiter.len()
+        at = after
+        let is_line_start = found == body.from || raw[found - 1] == '\n'
+        // `--abc` must not end a part of a multipart whose boundary is `abcdef`.
+        let is_whole = after == body.to || raw[after] == '-' || std.text.is_ascii_space(raw[after])
+        if !is_line_start || !is_whole { continue }
+        if start is .Some(from) { parts.push(Range { from, to: before_line_break(raw, from, found) }) }
+        start = .None
+        if after + 1 < body.to && raw[after] == '-' && raw[after + 1] == '-' { return parts }
+        let line_end = std.bytes.find_byte(raw, after, body.to, '\n')
+        if line_end == body.to { return parts }
+        start = .Some(line_end + 1)
+        at = line_end + 1
+    }
+    // A message cut off before its last delimiter still has a readable last part.
+    if start is .Some(from) { parts.push(Range { from, to: before_line_break(raw, from, body.to) }) }
+    parts
+}
+
+/// The line break before a delimiter belongs to the delimiter.
+priv fn before_line_break(raw: [u8], from: u64, to: u64) -> u64 {
+    let end = to
+    if end > from && raw[end - 1] == '\n' { end -= 1 }
+    if end > from && raw[end - 1] == '\r' { end -= 1 }
+    end
+}
+
+priv fn default_filename(mime_type: str) -> str {
+    if mime_type == "message/rfc822" { return "message.eml" }
+    if mime_type == "text/calendar" { return "invite.ics" }
+    "attachment"
+}

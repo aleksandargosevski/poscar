@@ -1,0 +1,41 @@
+/// What stays on disk: message bodies and the full-text index.
+namespace poscar.store
+
+priv const SEARCH_LIMIT: i64 = 500
+
+/// The raw message, empty when it is not downloaded.
+pub fn body(db: Database, id: i64) -> Vec<u8> needs { SQLite } fails { StorageError } {
+    let query = db.query("SELECT raw FROM body WHERE messageRowId = ?", [.Int(id)])?
+    defer query.finish()
+    if query.next()? { query.bytes(0) } else { [] }
+}
+
+pub fn body_size(db: Database, id: i64) -> i64 needs { SQLite } fails { StorageError } {
+    db.number("SELECT length(raw) FROM body WHERE messageRowId = ?", [.Int(id)])?
+}
+
+/// Changes whenever another connection writes to the database.
+pub fn Database.data_version(db: Database) -> i64 needs { SQLite } fails { StorageError } { db.number("PRAGMA data_version", [])? }
+
+/// Row ids of messages with words starting like every word of `text`, in subject, people or body.
+pub fn search(db: Database, text: str) -> Vec<i64> needs { SQLite } fails { StorageError } {
+    let pattern = match_pattern(text)
+    if pattern.is_empty() { return [] }
+    let query = db.query("SELECT rowid FROM message_fts WHERE message_fts MATCH ? ORDER BY rowid DESC LIMIT $SEARCH_LIMIT", [.Text(pattern)])?
+    defer query.finish()
+    let ids: Vec<i64> = []
+    while query.next()? { ids.push(query.int(0)) }
+    ids
+}
+
+/// Quotes each word, so that nothing typed is read as FTS5 syntax.
+pub fn match_pattern(text: str) -> str {
+    let out = ""
+    for word in text.split(" ") {
+        let plain = word.replace("\"", "")
+        if plain.is_empty() { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push("\"$plain\"*")
+    }
+    out
+}

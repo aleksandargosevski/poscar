@@ -1,0 +1,19 @@
+/// Poscar: a keyboard-first mail app for macOS.
+Package {
+    name: "poscar"
+    version: "0.1.0"
+    entry: "poscar.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["poscar_*"]
+        macos: Link {
+            c_sources: ["native/poscar_db.c", "native/poscar_text.c", "native/poscar_net.m", "native/poscar_secrets.m", "native/poscar_web.m"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra", "-Wno-unused-parameter"]
+            libs: ["sqlite3"]
+            frameworks: ["AppKit", "CoreFoundation", "Foundation", "Network", "Security", "WebKit"]
+        }
+    }
+}

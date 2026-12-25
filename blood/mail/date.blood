@@ -1,0 +1,59 @@
+/// Dates as mail headers and IMAP write them.
+namespace poscar.mail
+
+priv const MONTH_NAMES: str = "janfebmaraprmayjunjulaugsepoctnovdec"
+
+/// Reads `Tue, 3 Nov 2026 14:05:00 +0100 (CET)` and ` 3-Nov-2026 14:05:00 +0100` as milliseconds
+/// since 1970. Without a usable zone the time counts as UTC.
+pub fn parse_mail_date(text: str) -> Option<i64> {
+    let after_day = if (try text.find(",")) is .Ok(comma) { text[comma + 1..].clone() } else { text.clone() }
+    let words: Vec<str> = []
+    // Only the date itself has dashes to split on; the zone's is its sign.
+    for word in after_day.trim().replace("\t", " ").split(" ") {
+        if word.is_empty() { continue }
+        if words.is_empty() && word.contains("-") { words.append_move(word.split("-")) } else { words.push(word.clone()) }
+    }
+    if words.len() < 4 || words[1].len() < 3 { return .None }
+    let day = std.num.parse_i64(words[0]) ?? 0
+    let month_at = MONTH_NAMES.find(std.text.ascii_lower_str(words[1][0..3].clone())) ?? 1
+    let year = std.num.parse_i64(words[2]) ?? -1
+    if year >= 0 && year < 50 { year += 2000 }
+    if year >= 50 && year < 100 { year += 1900 }
+    if month_at % 3 != 0 || day < 1 || day > 31 || year < 1970 || year > 2200 { return .None }
+    let clock = words[3].split(":")
+    if clock.len() < 2 { return .None }
+    let seconds = (std.num.parse_i64(clock[0]) ?? 0) * 3600 + (std.num.parse_i64(clock[1]) ?? 0) * 60
+    if clock.len() > 2 { seconds += std.num.parse_i64(clock[2]) ?? 0 }
+    let date = std.time.Date { year: year.to_i32(), month: std.time.Month((month_at / 3 + 1).to_u8()), day: std.time.Day(day.to_u8()) }
+    let zone = if words.len() > 4 { zone_seconds(words[4]) } else { 0 }
+    .Some((std.time.days_from_civil(date) * 86_400 + seconds - zone) * 1000)
+}
+
+/// The way the database stores dates: `2026-11-03 13:05:00.000`, in UTC.
+pub fn stored_date(date: i64) -> str {
+    let civil = std.time.at_offset(std.time.Timestamp { ns: date * 1_000_000 }, 0)
+    "${std.time.format_civil(civil, "%Y-%m-%d %H:%M:%S")}.${pad3(date % 1000)}"
+}
+
+priv fn pad3(value: i64) -> str {
+    if value < 10 { "00$value" } else if value < 100 { "0$value" } else { "$value" }
+}
+
+priv fn zone_seconds(zone: str) -> i64 {
+    if zone.len() == 5 && (zone.starts_with("+") || zone.starts_with("-")) {
+        let value = std.num.parse_i64(zone[1..].clone()) ?? 0
+        let seconds = (value / 100 * 60 + value % 100) * 60
+        return if zone.starts_with("-") { -seconds } else { seconds }
+    }
+    match std.text.ascii_upper_str(zone) {
+        "EST" => -18_000
+        "EDT" => -14_400
+        "CST" => -21_600
+        "CDT" => -18_000
+        "MST" => -25_200
+        "MDT" => -21_600
+        "PST" => -28_800
+        "PDT" => -25_200
+        _ => 0
+    }
+}

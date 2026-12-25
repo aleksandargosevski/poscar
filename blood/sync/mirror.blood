@@ -1,0 +1,202 @@
+/// Writes what the server says into the local cache.
+namespace poscar.sync
+
+pub struct FolderState {
+    pub path: str
+    pub role: str
+    pub synced: bool
+    pub uid_validity: i64 = 0
+    pub max_uid: i64 = 0
+    /// Messages from this UID up are here; the backfill works its way down.
+    pub cursor: i64 = 0
+    pub is_complete: bool = false
+    pub mod_seq: i64 = 0
+}
+
+/// What an account's mail looks like to the rest of the sync.
+pub struct Owner { pub id: str, pub email: str, pub is_gmail: bool }
+
+priv const FOLDER_COLUMNS: str = "path, COALESCE(role, ''), synced, uidValidity, maxUid, backfillCursor, backfillDone, highestModSeq"
+
+/// The folders to keep in sync, the ones people look at first.
+pub fn synced_folders(db: poscar.store.Database, owner: Owner) -> Vec<FolderState> needs { poscar.store.SQLite } fails { poscar.store.StorageError } {
+    let query = db.query(
+        "SELECT $FOLDER_COLUMNS FROM folder WHERE accountId = ? AND synced = 1 ORDER BY CASE role WHEN 'inbox' THEN 0 WHEN 'all' THEN 1 WHEN 'sent' THEN 2 WHEN 'drafts' THEN 3 WHEN 'archive' THEN 4 ELSE 5 END, path"
+        [.Text(owner.id.clone())]
+    )?
+    defer query.finish()
+    let out: Vec<FolderState> = []
+    while query.next()? {
+        out.push(FolderState { path: query.text(0), role: query.text(1), synced: query.bool(2), uid_validity: query.int(3), max_uid: query.int(4), cursor: query.int(5), is_complete: query.bool(6), mod_seq: query.int(7) })
+    }
+    out
+}
+
+/// Brings the folder table in line with the server's list. Returns whether anything changed.
+pub fn store_folders(db: poscar.store.Database, owner: Owner, listed: Vec<poscar.imap.Folder>) -> bool needs { poscar.store.SQLite } fails { poscar.store.StorageError } {
+    let before = db.total_changes()
+    db.write { =>
+        let taken: Vec<str> = []
+        let paths: Vec<str> = []
+        for folder in listed {
+            if folder.is_hidden() { continue }
+            let role = if owner.is_gmail { folder.special_use() } else { folder.guessed_role() }
+            // Only one folder can be the Trash; the first one the server lists is.
+            if taken.contains(role) { role = "" }
+            if !role.is_empty() { taken.push(role.clone()) }
+            let is_synced = !owner.is_gmail || role == "all" || role == "trash" || role == "junk"
+            let name = if std.text.ascii_upper_str(folder.path) == "INBOX" { "Inbox" } else { poscar.imap.decode_utf7(folder.path) }
+            let _ = db.execute(
+                "INSERT INTO folder (accountId, path, name, delimiter, role, synced, uidValidity, maxUid, backfillCursor, backfillDone, highestModSeq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0, 0, 0, 0) ON CONFLICT (accountId, path) DO UPDATE SET name = ?3, delimiter = ?4, role = ?5, synced = ?6 WHERE name <> ?3 OR role IS NOT ?5 OR synced <> ?6"
+                [.Text(owner.id.clone()), .Text(folder.path.clone()), .Text(name), poscar.store.Value.optional(folder.delimiter), poscar.store.Value.optional(role), poscar.store.Value.bool(is_synced)]
+            )?
+            paths.push(folder.path.clone())
+        }
+        for known in all_paths(db, owner)? {
+            if paths.contains(known) { continue }
+            delete_messages(db, owner, known)?
+            let _ = db.execute("DELETE FROM folder WHERE accountId = ? AND path = ?", [.Text(owner.id.clone()), .Text(known.clone())])?
+        }
+    }?
+    db.total_changes() != before
+}
+
+pub fn save_state(db: poscar.store.Database, owner: Owner, state: FolderState) needs { poscar.store.SQLite } fails { poscar.store.StorageError } {
+    let _ = db.execute(
+        "UPDATE folder SET uidValidity = ?, maxUid = ?, backfillCursor = ?, backfillDone = ?, highestModSeq = ? WHERE accountId = ? AND path = ?"
+        [.Int(state.uid_validity), .Int(state.max_uid), .Int(state.cursor), poscar.store.Value.bool(state.is_complete), .Int(state.mod_seq), .Text(owner.id.clone()), .Text(state.path.clone())]
+    )?
+}
+
+pub fn delete_messages(db: poscar.store.Database, owner: Owner, path: str) needs { poscar.store.SQLite } fails { poscar.store.StorageError } {
+    let _ = db.execute("DELETE FROM message WHERE accountId = ? AND folder = ?", [.Text(owner.id.clone()), .Text(path.clone())])?
+}
+
+pub fn count_messages(db: poscar.store.Database, owner: Owner, path: str) -> i64 needs { poscar.store.SQLite } fails { poscar.store.StorageError } {
+    db.number("SELECT count(*) FROM message WHERE accountId = ? AND folder = ?", [.Text(owner.id.clone()), .Text(path.clone())])?
+}
+
+/// Removes local messages the server no longer has.
+pub fn delete_missing(db: poscar.store.Database, owner: Owner, path: str, server: Vec<u32>) needs { poscar.store.SQLite } fails { poscar.store.StorageError } {
+    let known: Set<i64> = Set.new()
+    for uid in server { let _ = known.insert(uid.to_i64()) }
+    let gone: Vec<i64> = []
+    let query = db.query("SELECT id, uid FROM message WHERE accountId = ? AND folder = ?", [.Text(owner.id.clone()), .Text(path.clone())])?
+    defer query.finish()
+    while query.next()? {
+        if !known.contains(query.int(1)) { gone.push(query.int(0)) }
+    }
+    for id in gone { let _ = db.execute("DELETE FROM message WHERE id = ?", [.Int(id)])? }
+}
+
+/// Updates flags and labels, except where an action of the user is still on its way.
+pub fn store_flags(db: poscar.store.Database, owner: Owner, path: str, f: poscar.imap.Fetched, protected: Set<i64>) needs { poscar.store.SQLite } fails { poscar.store.StorageError } {
+    let id = db.number("SELECT id FROM message WHERE accountId = ? AND folder = ? AND uid = ? AND hidden = 0", [.Text(owner.id.clone()), .Text(path.clone()), .Int(f.uid.to_i64())])?
+    if id == 0 || protected.contains(id) { return }
+    let labels: poscar.store.Value = if f.labels is .Some(list) { .Text(poscar.store.encode_labels(list)) } else { .Null }
+    // Rows that stay the same are not written, so a quiet check costs no disk and no redraw.
+    let _ = db.execute(
+        "UPDATE message SET seen = ?1, flagged = ?2, answered = ?3, draft = ?4, labels = COALESCE(?5, labels) WHERE id = ?6 AND (seen <> ?1 OR flagged <> ?2 OR answered <> ?3 OR draft <> ?4 OR labels <> COALESCE(?5, labels))"
+        [poscar.store.Value.bool(f.seen), poscar.store.Value.bool(f.flagged), poscar.store.Value.bool(f.answered), poscar.store.Value.bool(f.draft), labels, .Int(id)]
+    )?
+}
+
+/// Adds a message unless it is already there. Returns whether it is new.
+pub fn insert_message(db: poscar.store.Database, owner: Owner, path: str, f: poscar.imap.Fetched, now: i64) -> bool needs { poscar.store.SQLite, poscar.mail.Charsets } fails { poscar.store.StorageError } {
+    let headers = poscar.mail.Headers.parse(f.header)
+    let senders = headers.addresses("From")
+    let from = if senders.is_empty() { poscar.mail.Address { email: "" } } else { senders[0].clone() }
+    let to = headers.addresses("To")
+    let cc = headers.addresses("Cc")
+    let message_id = first(headers.message_ids("Message-ID"))
+    let in_reply_to = first(headers.message_ids("In-Reply-To"))
+    let references = headers.message_ids("References")
+    let thread = if owner.is_gmail && f.gmail_thread is .Some(id) { "gm:$id" } else { thread_key(message_id, references, in_reply_to, "$path:${f.uid}") }
+    let date = f.date ?? poscar.mail.parse_mail_date(headers.get("Date") ?? "") ?? now
+    let subject = headers.decoded("Subject").trim()
+    let gmail_id: poscar.store.Value = if f.gmail_message is .Some(id) { .Int(id.to_i64()) } else { .Null }
+    let added = db.execute(
+        "INSERT OR IGNORE INTO message (accountId, folder, uid, gmailMessageId, threadKey, messageId, inReplyTo, \"references\", subject, fromName, fromEmail, toAddresses, ccAddresses, replyTo, date, size, seen, flagged, answered, draft, labels, hasAttachments, snippet, hasBody, hidden) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 0, 0)"
+        [
+            .Text(owner.id.clone()), .Text(path.clone()), .Int(f.uid.to_i64()), gmail_id, .Text(thread), poscar.store.Value.optional(message_id), poscar.store.Value.optional(in_reply_to)
+            .Text(std.text.join(references, " ")), .Text(subject.clone()), .Text(from.name.clone()), .Text(from.email.clone()), .Text(poscar.mail.format_addresses(to)), .Text(poscar.mail.format_addresses(cc))
+            .Text(poscar.mail.format_addresses(headers.addresses("Reply-To"))), .Text(poscar.mail.stored_date(date)), .Int(f.size)
+            poscar.store.Value.bool(f.seen), poscar.store.Value.bool(f.flagged), poscar.store.Value.bool(f.answered), poscar.store.Value.bool(f.draft)
+            .Text(poscar.store.encode_labels(f.labels ?? [])), poscar.store.Value.bool(headers.content_type().value == "multipart/mixed")
+        ]
+    )?
+    if added == 0 { return false }
+    let id = db.last_id()
+    // The server's copy of a reply takes the place of the one shown while it was sent.
+    if !message_id.is_empty() {
+        let _ = db.execute("DELETE FROM message WHERE accountId = ? AND folder = ? AND messageId = ?", [.Text(owner.id.clone()), .Text(poscar.store.PENDING_FOLDER), .Text(message_id)])?
+    }
+    let people = "${from.name} ${from.email} ${poscar.mail.format_addresses(to)} ${poscar.mail.format_addresses(cc)}"
+    let _ = db.execute("INSERT INTO message_fts (rowid, subject, participants, body) VALUES (?, ?, ?, '')", [.Int(id), .Text(subject), .Text(people)])?
+    if from.email.eq_ignore_ascii_case(owner.email) {
+        for address in to { store_contact(db, address, 3, date)? }
+        for address in cc { store_contact(db, address, 3, date)? }
+    } else {
+        store_contact(db, from, 1, date)?
+    }
+    true
+}
+
+/// Recent messages in one folder whose bodies are still to be downloaded, newest first.
+pub fn missing_bodies(db: poscar.store.Database, owner: Owner, since: i64, limit: i64, skipped: Set<i64>) -> Vec<poscar.store.Target> needs { poscar.store.SQLite } fails { poscar.store.StorageError } {
+    let ids: Vec<i64> = []
+    let query = db.query(
+        "SELECT message.id FROM message JOIN folder ON folder.accountId = message.accountId AND folder.path = message.folder WHERE message.accountId = ? AND message.hasBody = 0 AND message.date > ? AND message.size < $PREFETCH_MAX_BYTES AND folder.synced = 1 AND message.hidden = 0 ORDER BY message.date DESC LIMIT 200"
+        [.Text(owner.id.clone()), .Text(poscar.mail.stored_date(since))]
+    )?
+    defer query.finish()
+    while query.next()? {
+        if !skipped.contains(query.int(0)) { ids.push(query.int(0)) }
+    }
+    let out: Vec<poscar.store.Target> = []
+    for target in poscar.store.load_targets(db, ids)? {
+        if out.len().to_i64() == limit { break }
+        if out.is_empty() || target.folder == out[0].folder { out.push(target.clone()) }
+    }
+    out
+}
+
+/// Bigger mail is only downloaded when it is opened.
+priv const PREFETCH_MAX_BYTES: i64 = 10_000_000
+priv const SEARCHED_BYTES: u64 = 20_000
+
+pub fn store_body(db: poscar.store.Database, id: i64, raw: Vec<u8>) needs { poscar.store.SQLite, poscar.mail.Charsets } fails { poscar.store.StorageError } {
+    let message = poscar.mail.Message.parse(raw)
+    let text = message.plain_text()
+    let searched = text[0..text.floor_char_boundary(std.num.min(text.len(), SEARCHED_BYTES))].clone()
+    let _ = db.execute("INSERT OR REPLACE INTO body (messageRowId, raw) VALUES (?, ?)", [.Int(id), .Blob(raw.clone())])?
+    // `attachmentsIndexed` stays 0: the attachment library indexes the message later.
+    let _ = db.execute("UPDATE message SET hasBody = 1, snippet = ?, hasAttachments = ? WHERE id = ?", [.Text(poscar.mail.snippet(text)), poscar.store.Value.bool(message.visible_count() > 0), .Int(id)])?
+    let _ = db.execute("UPDATE message_fts SET body = ? WHERE rowid = ?", [.Text(searched), .Int(id)])?
+}
+
+/// Threads mail by the first Message-ID of the conversation.
+pub fn thread_key(message_id: str, references: Vec<str>, in_reply_to: str, fallback: str) -> str {
+    if !references.is_empty() { return "id:${references[0]}" }
+    if !in_reply_to.is_empty() { return "id:$in_reply_to" }
+    if !message_id.is_empty() { return "id:$message_id" }
+    "uid:$fallback"
+}
+
+priv fn store_contact(db: poscar.store.Database, address: poscar.mail.Address, weight: i64, date: i64) needs { poscar.store.SQLite } fails { poscar.store.StorageError } {
+    if !address.is_valid() { return }
+    let _ = db.execute(
+        "INSERT INTO contact (email, name, score, lastSeen) VALUES (?, ?, ?, ?) ON CONFLICT (email) DO UPDATE SET score = score + excluded.score, name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE name END, lastSeen = MAX(lastSeen, excluded.lastSeen)"
+        [.Text(std.text.lower(address.email)), .Text(address.name.clone()), .Int(weight), .Text(poscar.mail.stored_date(date))]
+    )?
+}
+
+priv fn all_paths(db: poscar.store.Database, owner: Owner) -> Vec<str> needs { poscar.store.SQLite } fails { poscar.store.StorageError } {
+    let out: Vec<str> = []
+    let query = db.query("SELECT path FROM folder WHERE accountId = ?", [.Text(owner.id.clone())])?
+    defer query.finish()
+    while query.next()? { out.push(query.text(0)) }
+    out
+}
+
+priv fn first(items: Vec<str>) -> str { if items.is_empty() { "" } else { items[0].clone() } }

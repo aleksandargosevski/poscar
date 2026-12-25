@@ -1,0 +1,386 @@
+/// What the window shows and how keys change it. Nothing here touches the disk or the network:
+/// what needs them is left in `Pending` for the main loop.
+namespace poscar
+
+pub const ROW_HEIGHT: f32 = 54.0
+pub const LIST_TOP: f32 = 96.0
+priv const DAY_MS: i64 = 86_400_000
+
+@derive(Eq)
+pub enum Msg {
+    Key { ch: u32 }
+    Enter
+    Escape
+    Scroll { dy: f32 }
+    Resized { height: f32 }
+    Pick { row: u64 }
+    Show { mailbox: poscar.store.Mailbox }
+    ShowAccount { account: Option<u32> }
+    Typed { text: str }
+    Rested { selection: u64 }
+    WebEvent
+    /// A thread has something in `events`.
+    SyncEvent
+    CheckMail
+    /// The open conversation has been on screen long enough to count as read.
+    Read { selection: u64 }
+    ToastDone { number: u64 }
+    Tick
+}
+
+/// A row of the list: a date heading or a conversation.
+pub enum Row { Heading(str), Conversation(u64) }
+
+/// Work for the main loop, which may use the database and the web views.
+@derive(Copy)
+pub struct Pending {
+    pub open: bool = false
+    pub close: bool = false
+    pub search: bool = false
+    pub sync_event: bool = false
+    pub check_mail: bool = false
+    pub undo: bool = false
+    pub action: Option<poscar.store.Action> = .None
+    /// Mark the open conversation as read, without a word about it.
+    pub is_read: bool = false
+    /// The message of the open conversation to bring into view.
+    pub focus: Option<u64> = .None
+    pub scroll_pages: f32 = 0.0
+    /// How many of the neighbours in `PRELOAD_ORDER` are still to be prepared.
+    pub preload: u64 = 0
+}
+
+pub struct State {
+    pub index: poscar.store.Index
+    pub mailbox: poscar.store.Mailbox = poscar.store.Mailbox {}
+    pub threads: Vec<poscar.store.Thread> = []
+    pub rows: Vec<Row> = []
+    /// Position of the selected conversation in `threads`.
+    pub selected: u64 = 0
+    pub offset: f32 = 0.0
+    pub list_height: f32 = 600.0
+    pub is_open: bool = false
+    pub shows_images: bool = false
+    pub query: str = ""
+    pub is_typing: bool = false
+    pub found: Vec<i64> = []
+    /// Unread conversations: all accounts first, then one per account.
+    pub unread: Vec<u64> = []
+    pub now: i64 = 0
+    pub zone_ms: i64 = 0
+    pub is_dark: bool = false
+    pub pending: Pending = Pending {}
+    /// Revision of the last local change; an index read before it is out of date.
+    pub revision: i64 = 0
+    /// Ids of the actions `z` can take back, latest last.
+    pub undoable: Vec<str> = []
+    pub toast: str = ""
+    pub toast_number: u64 = 0
+    /// Whether `z` would take back what the toast tells about.
+    pub can_undo_toast: bool = false
+    pub status: str = ""
+    /// The focused message of the open conversation, and how many there are.
+    pub focused: u64 = 0
+    pub open_count: u64 = 0
+    /// The first key of a sequence such as `g i`.
+    priv prefix: u32 = 0
+    /// Counts selections, so a rest timer knows whether it is still about the current one.
+    priv selection: u64 = 0
+}
+
+pub fn State.update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let before = s.selection
+    match move msg {
+        .Key(ch) => s.press(ch, mut cmds)
+        .Enter => s.enter(mut cmds)
+        .Escape => s.escape(mut cmds)
+        .Scroll(dy) => s.scroll_to(s.offset + dy)
+        .Resized(height) => {
+            s.list_height = std.num.max(height - LIST_TOP, ROW_HEIGHT)
+            s.scroll_to(s.offset)
+        }
+        .Pick(row) => {
+            s.select(row)
+            s.open()
+        }
+        .Show(mailbox) => s.show(mailbox)
+        .ShowAccount(account) => s.show(poscar.store.Mailbox { account, kind: s.mailbox.kind })
+        .Typed(text) => {
+            s.query = move text
+            s.is_typing = true
+            if s.query.trim_view().is_empty() { s.start_list() } else { s.pending.search = true }
+        }
+        .Rested(selection) => if selection == s.selection && !s.is_open { s.pending.preload = PRELOAD_ORDER.len() }
+        .WebEvent => {}
+        .SyncEvent => s.pending.sync_event = true
+        .CheckMail => s.pending.check_mail = true
+        .Read(selection) => if selection == s.selection && s.is_open { s.pending.is_read = true }
+        .ToastDone(number) => if number == s.toast_number { s.toast = "" }
+        .Tick => {}
+    }
+    // Running through the list with `j` prepares nothing until it rests for a moment.
+    if s.selection != before {
+        cmds.after(std.time.millis(PRELOAD_DELAY_MS), .Rested(s.selection))
+        if s.is_open { cmds.after(std.time.millis(READ_DELAY_MS), .Read(s.selection)) }
+    }
+}
+
+priv const PRELOAD_DELAY_MS: i64 = 40
+priv const READ_DELAY_MS: i64 = 400
+/// Relative to the selection: itself, then where `j` and `k` lead.
+pub const PRELOAD_ORDER: [i64; 3] = [0, 1, -1]
+
+/// Lists the mailbox or the search results again, keeping the selected conversation when it is still there.
+pub fn State.relist(mut s: State) {
+    let kept: Option<u32> = if s.selected < s.threads.len() { .Some(s.threads[s.selected].id) } else { .None }
+    s.threads = if s.query.is_empty() { s.index.list(s.mailbox) } else { s.index.list_of(s.found) }
+    s.rows = rows_of(s)
+    s.unread = [s.index.unread_count(.None)]
+    for account in 0..s.index.accounts.len() { s.unread.push(s.index.unread_count(.Some(account.to_u32()))) }
+    s.selected = 0
+    if kept is .Some(id) {
+        for i in 0..s.threads.len() {
+            if s.threads[i].id == id { s.selected = i }
+        }
+    }
+    s.scroll_to(s.offset)
+    s.selection += 1
+}
+
+/// The kind a conversation is viewed as; search covers everything.
+pub fn State.viewed_kind(s: State) -> poscar.store.Kind {
+    if s.query.is_empty() { s.mailbox.kind } else { .Everywhere }
+}
+
+priv fn State.press(mut s: State, ch: u32, mut cmds: ui.Cmds<Msg>) {
+    let prefix = s.prefix
+    s.prefix = 0
+    if prefix == 'g' {
+        if ch == 'g' { return s.select(0) }
+        if kind_of_key(ch) is .Some(kind) { s.show(poscar.store.Mailbox { account: s.mailbox.account, kind }) }
+        return
+    }
+    if prefix == 'd' && ch == 'd' {
+        s.pending.action = .Some(.Trash)
+        return
+    }
+    match ch {
+        'g' | 'd' => s.prefix = ch
+        // Inside a conversation these move between its messages.
+        'j' | 'n' => if s.is_open { s.focus_message(1) } else { s.move_by(1) }
+        'k' | 'p' => if s.is_open { s.focus_message(-1) } else { s.move_by(-1) }
+        'J' => s.move_by(1)
+        'K' => s.move_by(-1)
+        'e' => s.pending.action = .Some(.Archive)
+        '#' => s.pending.action = .Some(.Trash)
+        '!' => s.pending.action = .Some(if s.mailbox.kind == .Spam { .NotSpam } else { .Spam })
+        's' => if s.selected < s.threads.len() { s.pending.action = .Some(if s.threads[s.selected].flagged { .Unstar } else { .Star }) }
+        'I' => s.pending.action = .Some(.MarkRead)
+        'U' => s.pending.action = .Some(.MarkUnread)
+        'z' => s.pending.undo = true
+        'G' => if !s.threads.is_empty() { s.select(s.threads.len() - 1) }
+        'o' | 'l' => s.open()
+        'u' | 'h' => s.close()
+        ' ' => if s.is_open { s.pending.scroll_pages = 1.0 }
+        'i' => if s.is_open && !s.shows_images {
+            s.shows_images = true
+            s.pending.open = true
+        }
+        '/' => {
+            s.close()
+            s.is_typing = true
+            cmds.focus(search_field_id())
+        }
+        _ => if ch >= '0' && ch <= '9' {
+            let number = ch - '0'
+            if number == 0 { s.show(poscar.store.Mailbox { kind: s.mailbox.kind }) }
+            if number > 0 && number.to_u64() <= s.index.accounts.len() {
+                s.show(poscar.store.Mailbox { account: .Some(number - 1), kind: s.mailbox.kind })
+            }
+        }
+    }
+}
+
+priv fn kind_of_key(ch: u32) -> Option<poscar.store.Kind> {
+    match ch {
+        'i' => .Some(.Inbox)
+        's' => .Some(.Starred)
+        't' => .Some(.Sent)
+        'd' => .Some(.Drafts)
+        'a' => .Some(.Archive)
+        '!' => .Some(.Spam)
+        '#' => .Some(.Trash)
+        _ => .None
+    }
+}
+
+priv fn State.enter(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.is_typing {
+        s.is_typing = false
+        cmds.focus(ui.NO_KEY)
+    } else {
+        s.open()
+    }
+}
+
+priv fn State.focus_message(mut s: State, step: i64) {
+    let target = s.focused.to_i64() + step
+    if target < 0 || target >= s.open_count.to_i64() { return }
+    s.focused = target.to_u64()
+    s.pending.focus = .Some(s.focused)
+}
+
+/// Shows a short message at the bottom of the window.
+pub fn State.say(mut s: State, move text: str) {
+    s.toast = move text
+    s.can_undo_toast = false
+    s.toast_number += 1
+}
+
+/// Lists again after messages changed or left. The selection stays with its conversation, or
+/// goes to the one that took its place.
+pub fn State.relist_after(mut s: State, selected_message: Option<i64>) {
+    let position = s.selected
+    s.threads = []
+    s.relist()
+    s.selected = if s.threads.is_empty() { 0 } else { std.num.min(position, s.threads.len() - 1) }
+    if selected_message is .Some(id) && s.index.position(id) is .Some(entry) {
+        let thread = s.index.entries[entry.to_u64()].thread
+        for i in 0..s.threads.len() {
+            if s.threads[i].id == thread { s.selected = i }
+        }
+    }
+}
+
+/// The newest message of the selected conversation.
+pub fn State.selected_message(s: State) -> Option<i64> {
+    if s.selected >= s.threads.len() { return .None }
+    .Some(s.index.entries[s.threads[s.selected].latest.to_u64()].id)
+}
+
+priv fn State.escape(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.is_open { return s.close() }
+    s.is_typing = false
+    cmds.focus(ui.NO_KEY)
+    if !s.query.is_empty() {
+        s.query = ""
+        s.start_list()
+    }
+}
+
+priv fn State.show(mut s: State, mailbox: poscar.store.Mailbox) {
+    s.close()
+    s.mailbox = mailbox
+    s.query = ""
+    s.is_typing = false
+    s.start_list()
+}
+
+/// Lists from the top, with the first conversation selected.
+pub fn State.start_list(mut s: State) {
+    s.threads = []
+    s.offset = 0.0
+    s.relist()
+}
+
+priv fn State.open(mut s: State) {
+    if s.threads.is_empty() { return }
+    s.is_open = true
+    s.selection += 1
+    s.focused = 0
+    s.shows_images = false
+    s.pending.open = true
+}
+
+pub fn State.close(mut s: State) {
+    if !s.is_open { return }
+    s.is_open = false
+    s.pending.close = true
+    s.selection += 1
+}
+
+priv fn State.move_by(mut s: State, step: i64) {
+    let target = s.selected.to_i64() + step
+    if target < 0 || target >= s.threads.len().to_i64() { return }
+    s.select(target.to_u64())
+    if s.is_open { s.open() }
+}
+
+priv fn State.select(mut s: State, thread: u64) {
+    if thread >= s.threads.len() { return }
+    s.selected = thread
+    s.selection += 1
+    let top = row_of(s.rows, thread).to_f32() * ROW_HEIGHT
+    // The heading above the first conversation comes into view with it.
+    if thread == 0 { return s.scroll_to(0.0) }
+    if top < s.offset { s.scroll_to(top) }
+    if top + ROW_HEIGHT > s.offset + s.list_height { s.scroll_to(top + ROW_HEIGHT - s.list_height) }
+}
+
+priv fn State.scroll_to(mut s: State, offset: f32) {
+    let most = std.num.max(s.rows.len().to_f32() * ROW_HEIGHT - s.list_height, 0.0)
+    s.offset = std.num.clamp(offset, 0.0, most)
+}
+
+/// The row of a conversation: its own number plus the headings above it.
+priv fn row_of(rows: Vec<Row>, thread: u64) -> u64 {
+    let low = thread
+    let high = rows.len()
+    // Rows only ever run ahead of conversations, so the search starts at its number.
+    while low < high {
+        if rows[low] is .Conversation(i) && i == thread { return low }
+        low += 1
+    }
+    0
+}
+
+priv fn rows_of(s: State) -> Vec<Row> {
+    let out: Vec<Row> = Vec.with_capacity<Row>(s.threads.len() + 32)
+    let today = local_day(s.now, s.zone_ms)
+    let heading = ""
+    for i in 0..s.threads.len() {
+        let date = s.index.entries[s.threads[i].latest.to_u64()].date
+        let title = heading_for(local_day(date, s.zone_ms), today)
+        if title != heading {
+            out.push(.Heading(title.clone()))
+            heading = move title
+        }
+        out.push(.Conversation(i))
+    }
+    out
+}
+
+pub fn local_day(date: i64, zone_ms: i64) -> i64 { (date + zone_ms) / DAY_MS }
+
+priv const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+
+priv fn heading_for(day: i64, today: i64) -> str {
+    if day >= today { return "Today" }
+    if day == today - 1 { return "Yesterday" }
+    if day >= today - 7 { return "Last Week" }
+    let date = std.time.civil_from_days(day)
+    "${MONTHS[date.month.to_u64() - 1]} ${date.year}"
+}
+
+/// "3m ago" and "5h ago" for today, otherwise a short date.
+pub fn short_date(date: i64, now: i64, zone_ms: i64) -> str {
+    let minutes = (now - date) / 60_000
+    if minutes < 1 { return "now" }
+    if minutes < 60 { return "${minutes}m ago" }
+    let day = local_day(date, zone_ms)
+    if day == local_day(now, zone_ms) { return "${minutes / 60}h ago" }
+    let civil = std.time.civil_from_days(day)
+    let day_of_month = civil.day.to_u64()
+    let month: view str = MONTHS[civil.month.to_u64() - 1][0..3]
+    if civil.year == std.time.civil_from_days(local_day(now, zone_ms)).year { "$day_of_month $month" } else { "$day_of_month $month ${civil.year}" }
+}
+
+/// "3 Nov 2026 at 14:05".
+pub fn long_date(date: i64, zone_ms: i64) -> str {
+    let civil = std.time.civil_from_days(local_day(date, zone_ms))
+    let day_of_month = civil.day.to_u64()
+    let minute = (date + zone_ms) / 60_000 % 1440
+    let month: view str = MONTHS[civil.month.to_u64() - 1][0..3]
+    let pad = if minute % 60 < 10 { "0" } else { "" }
+    "$day_of_month $month ${civil.year} at ${minute / 60}:$pad${minute % 60}"
+}

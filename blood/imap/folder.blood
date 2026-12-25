@@ -1,0 +1,37 @@
+/// What a server's folders are for.
+namespace poscar.imap
+
+pub fn Folder.is_hidden(f: Folder) -> bool { f.has("\\noselect") || f.has("\\nonexistent") }
+
+/// The role the server gives the folder, empty when it has none.
+pub fn Folder.special_use(f: Folder) -> str {
+    if std.text.ascii_upper_str(f.path) == "INBOX" { return "inbox" }
+    for role in ["sent", "drafts", "trash", "junk", "archive", "all", "flagged", "important"] {
+        if f.has("\\$role") { return role.clone() }
+    }
+    ""
+}
+
+/// The special use, or a guess by common names on servers that do not tell.
+pub fn Folder.guessed_role(f: Folder) -> str {
+    let given = f.special_use()
+    if !given.is_empty() { return given }
+    let name = decode_utf7(f.path)
+    let from = if f.delimiter.is_empty() { 0 } else { (name.rfind(f.delimiter) ?? 0) }
+    let leaf = std.text.ascii_lower_str(name[from..].clone()).trim_matches(f.delimiter)
+    match leaf {
+        "sent" | "sent messages" | "sent items" | "sent mail" => "sent"
+        "drafts" | "draft" => "drafts"
+        "trash" | "deleted messages" | "deleted items" | "bin" => "trash"
+        "junk" | "spam" | "junk e-mail" | "bulk mail" => "junk"
+        "archive" | "archives" => "archive"
+        _ => ""
+    }
+}
+
+priv fn Folder.has(f: Folder, attribute: str) -> bool {
+    for a in f.attributes {
+        if a.eq_ignore_ascii_case(attribute) { return true }
+    }
+    false
+}

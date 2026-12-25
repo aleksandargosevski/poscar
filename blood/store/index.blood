@@ -1,0 +1,399 @@
+/// Every message's metadata, in memory. Lists, counts and conversations are answered from here;
+/// SQLite only keeps it between launches and stores the bodies.
+namespace poscar.store
+
+@derive(Copy, Eq)
+pub enum Role { None, Inbox, Sent, Drafts, Trash, Junk, Archive, All, Flagged, Important }
+
+@derive(Copy, Eq)
+pub enum Kind { Inbox, Starred, Sent, Drafts, Archive, Spam, Trash, Everywhere }
+
+/// A mailbox of one account, or of all accounts when `account` is `.None`.
+@derive(Copy, Eq)
+pub struct Mailbox { pub account: Option<u32> = .None, pub kind: Kind = .Inbox }
+
+pub struct Account { pub id: str, pub email: str, pub name: str, pub color: u32, pub is_gmail: bool, pub is_unified: bool = true }
+
+pub struct Folder { pub account: u32, pub path: str, pub role: Role }
+
+pub struct Entry {
+    pub id: i64 = 0
+    pub account: u32 = 0
+    pub folder: u32 = 0
+    pub thread: u32 = 0
+    /// Copies of one message in several folders share this.
+    pub copy: u32 = 0
+    /// Milliseconds since 1970, UTC.
+    pub date: i64 = 0
+    pub seen: bool = false
+    pub flagged: bool = false
+    pub has_attachments: bool = false
+    /// Gone from every list, though the server may not know yet.
+    pub is_hidden: bool = false
+    priv is_draft: bool = false
+    priv is_in_inbox: bool = false
+    priv is_sent: bool = false
+    pub subject: str = ""
+    pub from_name: str = ""
+    pub from_email: str = ""
+    pub to: str = ""
+    pub snippet: str = ""
+}
+
+@derive(Copy, Eq)
+pub struct Thread {
+    pub id: u32
+    /// The newest message, as a position in `Index.entries`.
+    pub latest: u32
+    pub count: u32
+    pub unread: u32
+    pub flagged: bool
+    pub has_attachments: bool
+}
+
+pub struct Index {
+    pub accounts: Vec<Account>
+    pub folders: Vec<Folder> = []
+    /// Newest first.
+    pub entries: Vec<Entry> = []
+    /// For each thread, its messages as positions in `entries`, newest first.
+    priv threads: Vec<Vec<u32>> = []
+    priv positions: Map<i64, u32> = Map.new()
+}
+
+priv const LABEL_INBOX: str = "\u{1F}\\Inbox\u{1F}"
+priv const LABEL_SENT: str = "\u{1F}\\Sent\u{1F}"
+priv const LABEL_DRAFT: str = "\u{1F}\\Draft\u{1F}"
+/// Where replies wait until the server's copy arrives.
+pub const PENDING_FOLDER: str = "\u{1}pending"
+
+priv const ENTRY_COLUMNS: str = "id, accountId, folder, threadKey, messageId, date, seen, flagged, hasAttachments, draft, labels, subject, fromName, fromEmail, toAddresses, snippet"
+
+/// Reads the newest `limit` messages, or all of them.
+pub fn Index.load(db: Database, move accounts: Vec<Account>, limit: Option<u64>) -> Index needs { SQLite } fails { StorageError } {
+    let index = Index { accounts }
+    let account_ids: Map<str, u32> = Map.new()
+    for i in 0..index.accounts.len() { account_ids.insert(index.accounts[i].id.clone(), i.to_u32()) }
+    let folder_ids: Map<str, u32> = Map.new()
+    load_folders(mut index, mut folder_ids, account_ids, db)?
+
+    let thread_ids: Map<str, u32> = Map.new()
+    let copy_ids: Map<str, u32> = Map.new()
+    let query = db.prepare("SELECT $ENTRY_COLUMNS FROM message WHERE hidden = 0 ORDER BY date DESC LIMIT ?")?
+    defer query.finish()
+    // SQLite reads a negative limit as none.
+    query.bind_int(1, if limit is .Some(count) { count.to_i64() } else { -1 })?
+    while query.next()? {
+        let account_id = query.text(1)
+        let .Some(account) = account_ids.get_cloned(account_id) else { continue }
+        let path = query.text(2)
+        let folder = index.folder_id(mut folder_ids, account, path)
+        let labels = query.text(10)
+        let position = index.entries.len().to_u32()
+        let thread = number(mut thread_ids, "$account ${query.text(3)}")
+        let message_id = query.text(4)
+        let id = query.int(0)
+        let copy = number(mut copy_ids, if message_id.is_empty() { "row:$id" } else { message_id })
+        if thread.to_u64() == index.threads.len() { index.threads.push([]) }
+        index.threads[thread.to_u64()].push(position)
+        index.positions.insert(id, position)
+        index.entries.push(Entry {
+            id
+            account
+            folder
+            thread
+            copy
+            date: parse_date(query.text(5))
+            seen: query.int(6) != 0
+            flagged: query.int(7) != 0
+            has_attachments: query.int(8) != 0
+            is_draft: query.int(9) != 0 || labels.contains(LABEL_DRAFT)
+            is_in_inbox: labels.contains(LABEL_INBOX)
+            is_sent: labels.contains(LABEL_SENT)
+            subject: query.text(11)
+            from_name: query.text(12)
+            from_email: query.text(13)
+            to: query.text(14)
+            snippet: query.text(15)
+        })
+    }
+    index
+}
+
+/// `count` unread one-message conversations in one Gmail inbox, a minute apart; for tests.
+pub fn Index.sample(count: i64) -> Index {
+    let index = Index { accounts: [Account { id: "a", email: "me@x.rs", name: "Me", color: 0, is_gmail: true }], folders: [Folder { account: 0, path: "All", role: .All }] }
+    for i in 0..count {
+        let position = i.to_u32()
+        index.threads.push([position])
+        index.positions.insert(i, position)
+        index.entries.push(Entry {
+            id: i, account: 0, folder: 0, thread: position, copy: position, date: 1_793_711_100_000 - i * 60_000
+            seen: false, flagged: false, has_attachments: false, is_draft: false, is_in_inbox: true, is_sent: false
+            subject: "Ponuda $i", from_name: "Ana", from_email: "ana@x.rs", to: "me@x.rs", snippet: "Zdravo"
+        })
+    }
+    index
+}
+
+/// Threads with a message in the mailbox, newest first. Their counts and newest message cover the
+/// whole conversation, so replies from Sent show in the Inbox.
+pub fn Index.list(index: Index, mailbox: Mailbox) -> Vec<Thread> {
+    let is_member = Vec.filled<bool>(index.threads.len(), false)
+    for entry in index.entries {
+        if index.is_viewed(entry, mailbox) && index.is_in(entry, mailbox.kind) { is_member[entry.thread.to_u64()] = true }
+    }
+    index.summarize(is_member, mailbox.kind)
+}
+
+/// Threads of the messages with these row ids, newest first.
+pub fn Index.list_of(index: Index, ids: Vec<i64>) -> Vec<Thread> {
+    let is_member = Vec.filled<bool>(index.threads.len(), false)
+    for id in ids {
+        if index.positions.get_cloned(id) is .Some(position) {
+            let thread = index.entries[position.to_u64()].thread.to_u64()
+            is_member[thread] = true
+        }
+    }
+    index.summarize(is_member, .Everywhere)
+}
+
+/// Unread threads in the inbox of `account`, or of all accounts.
+pub fn Index.unread_count(index: Index, account: Option<u32>) -> u64 {
+    let is_counted = Vec.filled<bool>(index.threads.len(), false)
+    let count: u64 = 0
+    let mailbox = Mailbox { account }
+    for entry in index.entries {
+        if entry.seen || !index.is_viewed(entry, mailbox) || !index.is_in(entry, .Inbox) { continue }
+        let thread = entry.thread.to_u64()
+        if !is_counted[thread] {
+            is_counted[thread] = true
+            count += 1
+        }
+    }
+    count
+}
+
+/// Messages of a conversation as positions in `entries`, newest first, without copies. Trash and
+/// Spam show only their own; elsewhere those are left out unless there is nothing else.
+pub fn Index.messages(index: Index, thread: u32, kind: Kind) -> Vec<u32> {
+    let kept: Vec<u32> = []
+    let removed: Vec<u32> = []
+    for position in index.threads[thread.to_u64()] {
+        if index.entries[position.to_u64()].is_hidden { continue }
+        let role = index.role(index.entries[position.to_u64()])
+        if role is .Trash | .Junk { index.push_new_copy(mut removed, position) } else { index.push_new_copy(mut kept, position) }
+    }
+    if kind is .Trash | .Spam { return removed }
+    if kept.is_empty() { removed } else { kept }
+}
+
+/// Senders in the order they first wrote, the account's owner as "me".
+pub fn Index.participants(index: Index, thread: Thread, kind: Kind) -> str {
+    let latest = index.entries[thread.latest.to_u64()]
+    if kind is .Sent | .Drafts {
+        let names = ""
+        for address in poscar.mail.parse_addresses(latest.to) { push_name(mut names, address.display_name()) }
+        return if names.is_empty() { "To: (no recipients)" } else { "To: $names" }
+    }
+    let owner = index.accounts[latest.account.to_u64()].email
+    let seen: Vec<str> = []
+    let names = ""
+    let positions = index.threads[thread.id.to_u64()]
+    for i in 0..positions.len() {
+        let entry = index.entries[positions[positions.len() - 1 - i].to_u64()]
+        if !index.is_summarized(entry, kind) { continue }
+        let email = std.text.ascii_lower_str(entry.from_email)
+        if seen.contains(email) { continue }
+        push_name(mut names, if email.eq_ignore_ascii_case(owner) { "me" } else if entry.from_name.is_empty() { entry.from_email.clone() } else { entry.from_name.clone() })
+        seen.push(email)
+    }
+    names
+}
+
+/// Shows a change to a message at once, before the index is read again.
+pub fn Index.apply(mut index: Index, id: i64, flags: Flags) {
+    let .Some(position) = index.positions.get_cloned(id) else { return }
+    let entry = std.mem.replace(mut index.entries[position.to_u64()], Entry {})
+    index.entries[position.to_u64()] = Entry { seen: flags.seen, flagged: flags.flagged, is_hidden: flags.hidden, is_in_inbox: flags.labels.contains(LABEL_INBOX), ..entry }
+}
+
+/// Where a message is in `entries`.
+pub fn Index.position(index: Index, id: i64) -> Option<u32> { index.positions.get_cloned(id) }
+
+/// The folders actions of this account move mail between.
+pub fn Index.places(index: Index, account: u32) -> Places {
+    let out = Places { is_gmail: index.accounts[account.to_u64()].is_gmail }
+    for folder in index.folders {
+        if folder.account != account { continue }
+        match folder.role {
+            .All => out.all = folder.path.clone()
+            .Inbox => out.inbox = folder.path.clone()
+            .Archive => out.archive = folder.path.clone()
+            .Trash => out.trash = folder.path.clone()
+            .Junk => out.junk = folder.path.clone()
+            .Sent => out.sent = folder.path.clone()
+            .Drafts => out.drafts = folder.path.clone()
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn push_name(mut names: str, name: str) {
+    if !names.is_empty() { names.push(", ") }
+    names.push(name)
+}
+
+priv fn Index.summarize(index: Index, is_member: Vec<bool>, kind: Kind) -> Vec<Thread> {
+    let is_listed = Vec.filled<bool>(index.threads.len(), false)
+    let out: Vec<Thread> = []
+    for position in 0..index.entries.len() {
+        let entry = index.entries[position]
+        let thread = entry.thread.to_u64()
+        if !is_member[thread] || is_listed[thread] || !index.is_summarized(entry, kind) { continue }
+        is_listed[thread] = true
+        out.push(index.summary(entry.thread, position.to_u32(), kind))
+    }
+    out
+}
+
+priv fn Index.summary(index: Index, id: u32, latest: u32, kind: Kind) -> Thread {
+    let thread = Thread { id, latest, count: 0, unread: 0, flagged: false, has_attachments: false }
+    let positions = index.threads[id.to_u64()]
+    for i in 0..positions.len() {
+        let entry = index.entries[positions[i].to_u64()]
+        if !index.is_summarized(entry, kind) { continue }
+        thread.flagged = thread.flagged || entry.flagged
+        thread.has_attachments = thread.has_attachments || entry.has_attachments
+        let is_copy = false
+        for j in 0..i {
+            let other = index.entries[positions[j].to_u64()]
+            if other.copy == entry.copy && index.is_summarized(other, kind) { is_copy = true }
+        }
+        if is_copy { continue }
+        thread.count += 1
+        if !entry.seen { thread.unread += 1 }
+    }
+    thread
+}
+
+priv fn Index.push_new_copy(index: Index, mut list: Vec<u32>, position: u32) {
+    let copy = index.entries[position.to_u64()].copy
+    for other in list {
+        if index.entries[other.to_u64()].copy == copy { return }
+    }
+    list.push(position)
+}
+
+priv fn Index.is_viewed(index: Index, entry: Entry, mailbox: Mailbox) -> bool {
+    if mailbox.account is .Some(account) { return entry.account == account }
+    mailbox.kind is .Everywhere || index.accounts[entry.account.to_u64()].is_unified
+}
+
+@inline
+priv fn Index.role(index: Index, entry: Entry) -> Role { index.folders[entry.folder.to_u64()].role }
+
+priv fn Index.is_in(index: Index, entry: Entry, kind: Kind) -> bool {
+    if entry.is_hidden { return false }
+    let role = index.role(entry)
+    match kind {
+        .Everywhere => return true
+        .Trash => return role is .Trash
+        .Spam => return role is .Junk
+        _ => {}
+    }
+    if index.accounts[entry.account.to_u64()].is_gmail {
+        if !(role is .All) { return false }
+        return match kind {
+            .Inbox => entry.is_in_inbox
+            .Starred => entry.flagged
+            .Sent => entry.is_sent
+            .Drafts => entry.is_draft
+            _ => true
+        }
+    }
+    match kind {
+        .Inbox => role is .Inbox
+        .Sent => role is .Sent
+        .Drafts => role is .Drafts
+        .Starred => entry.flagged && !(role is .Trash | .Junk)
+        _ => !(role is .Trash | .Junk)
+    }
+}
+
+/// Whether the message counts towards its thread's row. Received-mail lists take in the whole
+/// conversation except drafts; the others keep to themselves.
+priv fn Index.is_summarized(index: Index, entry: Entry, kind: Kind) -> bool {
+    match kind {
+        .Inbox | .Starred | .Archive => {
+            index.folders[entry.folder.to_u64()].path == PENDING_FOLDER
+                || (index.is_in(entry, .Archive) && !entry.is_draft && !(index.role(entry) is .Drafts))
+        }
+        _ => index.is_in(entry, kind)
+    }
+}
+
+priv fn load_folders(mut index: Index, mut ids: Map<str, u32>, account_ids: Map<str, u32>, db: Database) needs { SQLite } fails { StorageError } {
+    let query = db.prepare("SELECT accountId, path, role FROM folder")?
+    defer query.finish()
+    while query.next()? {
+        let .Some(account) = account_ids.get_cloned(query.text(0)) else { continue }
+        let path = query.text(1)
+        ids.insert("$account $path", index.folders.len().to_u32())
+        index.folders.push(Folder { account, path, role: role_named(query.text(2)) })
+    }
+}
+
+priv fn Index.folder_id(mut index: Index, mut ids: Map<str, u32>, account: u32, path: str) -> u32 {
+    let key = "$account $path"
+    if ids.get_cloned(key) is .Some(id) { return id }
+    let id = index.folders.len().to_u32()
+    index.folders.push(Folder { account, path: path.clone(), role: .None })
+    ids.insert(key, id)
+    id
+}
+
+/// The number of `key`, counting up from 0 for new ones.
+priv fn number(mut ids: Map<str, u32>, move key: str) -> u32 {
+    if ids.get_cloned(key) is .Some(id) { return id }
+    let id = ids.len().to_u32()
+    ids.insert(key, id)
+    id
+}
+
+priv fn role_named(name: str) -> Role {
+    match name {
+        "inbox" => .Inbox
+        "sent" => .Sent
+        "drafts" => .Drafts
+        "trash" => .Trash
+        "junk" => .Junk
+        "archive" => .Archive
+        "all" => .All
+        "flagged" => .Flagged
+        "important" => .Important
+        _ => .None
+    }
+}
+
+/// Reads the `2026-11-03 13:05:00.000` the Swift app writes; anything else counts as 1970.
+pub fn parse_date(text: str) -> i64 {
+    if text.len() < 19 { return 0 }
+    let month = digits(text, 5, 2)
+    let day = digits(text, 8, 2)
+    if month < 1 || month > 12 || day < 1 || day > 31 { return 0 }
+    let date = std.time.Date { year: digits(text, 0, 4).to_i32(), month: std.time.Month(month.to_u8()), day: std.time.Day(day.to_u8()) }
+    let seconds = digits(text, 11, 2) * 3600 + digits(text, 14, 2) * 60 + digits(text, 17, 2)
+    let millis = if text.len() >= 23 { digits(text, 20, 3) } else { 0 }
+    (std.time.days_from_civil(date) * 86_400 + seconds) * 1000 + millis
+}
+
+priv fn digits(text: str, from: u64, count: u64) -> i64 {
+    let value: i64 = 0
+    for i in from..from + count {
+        let c = text.byte(i)
+        if c >= '0' && c <= '9' { value = value * 10 + (c - '0').to_i64() }
+    }
+    value
+}

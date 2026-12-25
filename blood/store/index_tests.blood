@@ -1,0 +1,79 @@
+namespace poscar.store
+
+pub fn add_message(db: Database, uid: i64, account: str, folder: str, thread: str, message_id: str, day: i64, seen: bool, labels: str, from: str) needs { SQLite } fails { StorageError } {
+    let _ = db.execute(
+        "INSERT INTO message (uid, accountId, folder, threadKey, messageId, date, seen, labels, fromEmail, \"references\", subject, fromName, toAddresses, ccAddresses, replyTo, size, flagged, answered, draft, hasAttachments, snippet, hasBody) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'S', '', 'x@y.rs', '', '', 1, 0, 0, 0, 0, '', 0)"
+        [.Int(uid), .Text(account.clone()), .Text(folder.clone()), .Text(thread.clone()), .Text(message_id.clone()), .Text("2026-11-${10 + day} 10:00:00.000"), Value.bool(seen), .Text(labels.clone()), .Text(from.clone())]
+    )?
+}
+
+pub fn add_folder(db: Database, account: str, path: str, role: str) needs { SQLite } fails { StorageError } {
+    let _ = db.execute("INSERT INTO folder VALUES (?, ?, ?, '/', ?, 1, 7, 0, 0, 1, 0)", [.Text(account.clone()), .Text(path.clone()), .Text(path.clone()), Value.optional(role)])?
+}
+
+priv fn sample() -> Index needs { SQLite } fails { StorageError } {
+    let db = open_mail(":memory:")?
+    defer db.close()
+    add_folder(db, "g", "All", "all")?
+    add_folder(db, "g", "Bin", "trash")?
+    add_folder(db, "i", "INBOX", "inbox")?
+    add_folder(db, "i", "Sent", "sent")?
+    add_folder(db, "i", "Trash", "trash")?
+    add_message(db, 1, "g", "All", "t1", "a", 1, false, "\u{1F}\\Inbox\u{1F}", "ana@x.rs")?
+    add_message(db, 2, "g", "All", "t1", "b", 2, true, "\u{1F}\\Sent\u{1F}", "me@g.rs")?
+    add_message(db, 3, "g", "All", "t2", "c", 3, true, "\u{1F}Posao\u{1F}", "ana@x.rs")?
+    add_message(db, 4, "g", "Bin", "t1", "d", 9, true, "", "ana@x.rs")?
+    add_message(db, 5, "i", "INBOX", "t1", "e", 4, true, "", "iva@x.rs")?
+    add_message(db, 6, "i", "Sent", "t1", "f", 5, true, "", "me@i.rs")?
+    add_message(db, 7, "i", "INBOX", "t1", "f", 5, true, "", "me@i.rs")?
+    add_message(db, 8, "i", "Trash", "t3", "h", 6, false, "", "iva@x.rs")?
+    Index.load(db, [
+        Account { id: "g", email: "me@g.rs", name: "G", color: 0, is_gmail: true }
+        Account { id: "i", email: "me@i.rs", name: "I", color: 1, is_gmail: false }
+    ], .None)?
+}
+
+test "lists a conversation once, with replies from Sent and without Trash" {
+    provide { SQLite } {
+        let index = sample()?
+        let inbox = index.list(Mailbox {})
+        assert inbox.len() == 2
+        assert index.entries[inbox[0].latest.to_u64()].account == 1
+        assert inbox[0].count == 2
+        assert index.participants(inbox[0], .Inbox) == "iva@x.rs, me"
+        assert index.entries[inbox[1].latest.to_u64()].id == 2
+        assert inbox[1].count == 2 && inbox[1].unread == 1
+        assert index.participants(inbox[1], .Inbox) == "ana@x.rs, me"
+    }
+}
+
+test "keeps accounts with the same thread key apart" {
+    provide { SQLite } {
+        let index = sample()?
+        assert index.list(Mailbox { account: .Some(0) }).len() == 1
+        assert index.list(Mailbox { account: .Some(0), kind: .Archive }).len() == 2
+        assert index.list(Mailbox { account: .Some(1), kind: .Sent }).len() == 1
+        assert index.unread_count(.None) == 1
+        assert index.unread_count(.Some(1)) == 0
+    }
+}
+
+test "shows trashed messages only in Trash or when nothing else is left" {
+    provide { SQLite } {
+        let index = sample()?
+        let trash = index.list(Mailbox { kind: .Trash })
+        assert trash.len() == 2
+        assert index.messages(trash[0].id, .Trash).len() == 1
+        assert index.messages(trash[0].id, .Inbox).len() == 2
+        let found = index.list_of([8])
+        assert found.len() == 1
+        assert index.messages(found[0].id, .Everywhere).len() == 1
+    }
+}
+
+test "reads stored dates" {
+    assert parse_date("1970-01-02 00:00:01.250") == 86_401_250
+    assert parse_date("2026-11-03 13:05:00.000") == 1_793_711_100_000
+    assert parse_date("") == 0
+    assert parse_date("2026-99-99 99:99:99.999") == 0
+}

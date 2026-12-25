@@ -1,0 +1,47 @@
+namespace poscar.render
+
+priv fn plain(text: str) -> (str, bool) {
+    let out = std.bytes.Bytes.new()
+    let has_quote = push_plain_text(mut out, text)
+    (out.into_str_lossy(), has_quote)
+}
+
+test "wraps a plain text quote with its attribution" {
+    let (html, has_quote) = plain("Hvala!\n\nOn Thu, Oct 29, Ana wrote:\n> Prva linija\n>\n> Druga\n\nPotpis")
+    assert has_quote
+    assert html.starts_with("Hvala!\n\n<div class=\"q\">On Thu, Oct 29, Ana wrote:\n")
+    assert html.ends_with("&gt; Druga</span>\n</div>\nPotpis")
+}
+
+test "leaves text without quotes alone" {
+    let (html, has_quote) = plain("Samo tekst:\nbez citata")
+    assert !has_quote
+    assert !html.contains("class=\"q\"")
+}
+
+test "links addresses without the punctuation after them" {
+    let (html, _) = plain("Vidi <https://a.rs/x?a=1&b=2>, ok.")
+    assert html == "Vidi &lt;<a href=\"https://a.rs/x?a=1&amp;b=2\">https://a.rs/x?a=1&amp;b=2</a>&gt;, ok."
+}
+
+test "adds the toggle only for quoted HTML and finds remote content" {
+    provide { poscar.mail.Charsets } {
+        let quoted = "Content-Type: text/html\r\n\r\n<p>Hi</p><div class=\"gmail_quote\">old</div>"
+        assert Document.of(poscar.mail.Message.parse(quoted), quoted, 1).srcdoc.contains("poscar://quotes/1")
+        let simple = "Content-Type: text/html\r\n\r\n<a href=\"https://x.rs\">Hi</a>"
+        let document = Document.of(poscar.mail.Message.parse(simple), simple, 1)
+        assert !document.srcdoc.contains("poscar://quotes/1")
+        assert !document.has_remote_content
+        for tag in ["<img SRC = 'https://x.rs/a.png'>", "<td background=http://x.rs/a.png>", "<p style=\"background:url( &quot;\">url('https://x.rs')"] {
+            let raw = "Content-Type: text/html\r\n\r\n$tag"
+            assert Document.of(poscar.mail.Message.parse(raw), raw, 1).has_remote_content
+        }
+    }
+}
+
+test "puts inline images into the page" {
+    provide { poscar.mail.Charsets } {
+        let raw = "Content-Type: multipart/related; boundary=r\r\n\r\n--r\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:a1\">\r\n--r\r\nContent-Type: image/png\r\nContent-ID: <a>\r\nContent-Transfer-Encoding: base64\r\n\r\nAAAA\r\n--r\r\nContent-Type: image/gif\r\nContent-ID: <a1>\r\nContent-Transfer-Encoding: base64\r\n\r\nR0lG\r\nODlh\r\n--r--\r\n"
+        assert Document.of(poscar.mail.Message.parse(raw), raw, 1).srcdoc.contains("src=&quot;data:image/gif;base64,R0lGODlh&quot;")
+    }
+}

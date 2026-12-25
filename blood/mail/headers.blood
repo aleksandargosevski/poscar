@@ -1,0 +1,294 @@
+/// RFC 5322 headers, RFC 2047 encoded words and RFC 2231 parameters.
+namespace poscar.mail
+
+pub struct Field { pub name: str, pub value: str }
+
+pub struct Headers { pub fields: Vec<Field> = [] }
+
+pub struct Parameter { pub name: str, pub value: str }
+
+/// A structured value such as `text/plain; charset="utf-8"`.
+pub struct HeaderValue { pub value: str, pub parameters: Vec<Parameter> = [] }
+
+priv struct Continuation { name: str, index: u64, value: str, is_encoded: bool }
+
+priv struct EncodedWord { charset: str, bytes: Vec<u8>, end: u64 }
+
+pub fn Headers.parse(data: [u8]) -> Headers {
+    let text = decode_header_bytes(data)
+    let bytes = std.bytes.of_str(text)
+    let fields: Vec<Field> = []
+    let at: u64 = 0
+    // Continuation lines of a line without a colon belong to nothing.
+    let in_field = false
+    while at < bytes.len() {
+        let start = at
+        let end = std.bytes.next_line(bytes, mut at)
+        if end == start { break }
+        let first = bytes[start]
+        if first == ' ' || first == '\t' {
+            if in_field {
+                let last = fields.len() - 1
+                fields[last].value.push(" ")
+                fields[last].value.push(text[start..end].trim())
+            }
+            continue
+        }
+        let colon = std.bytes.find_byte(bytes, start, end, ':')
+        in_field = colon < end
+        if in_field { fields.push(Field { name: text[start..colon].trim(), value: text[colon + 1..end].trim() }) }
+    }
+    Headers { fields }
+}
+
+pub fn Headers.get(h: Headers, name: str) -> Option<str> {
+    for field in h.fields {
+        if field.name.eq_ignore_ascii_case(name) { return .Some(field.value.clone()) }
+    }
+    .None
+}
+
+pub fn Headers.decoded(h: Headers, name: str) -> str needs { Charsets } {
+    match h.get(name) {
+        .Some(value) => decode_words(value)
+        .None => ""
+    }
+}
+
+pub fn Headers.addresses(h: Headers, name: str) -> Vec<Address> needs { Charsets } {
+    let out: Vec<Address> = []
+    for field in h.fields {
+        if field.name.eq_ignore_ascii_case(name) { out.append_move(parse_addresses(decode_words(field.value))) }
+    }
+    out
+}
+
+/// Message-IDs listed in a header such as References, without angle brackets.
+pub fn Headers.message_ids(h: Headers, name: str) -> Vec<str> {
+    let .Some(value) = h.get(name) else { return [] }
+    let ids: Vec<str> = []
+    let open: Option<u64> = .None
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c == '<' {
+            open = .Some(i + 1)
+        } else if std.text.is_ascii_space(c) {
+            open = .None
+        } else if c == '>' {
+            if open is .Some(start) && i > start { ids.push(value[start..i].clone()) }
+            open = .None
+        }
+    }
+    if ids.is_empty() {
+        let bare = value.trim()
+        if !bare.is_empty() && !bare.contains(" ") { ids.push(bare) }
+    }
+    ids
+}
+
+pub fn Headers.content_type(h: Headers) -> HeaderValue needs { Charsets } {
+    HeaderValue.parse(h.get("Content-Type") ?? "text/plain; charset=us-ascii")
+}
+
+pub fn HeaderValue.parse(raw: str) -> HeaderValue needs { Charsets } {
+    let segments = split_parameters(raw)
+    let out = HeaderValue { value: std.text.ascii_lower_str(segments[0].trim()) }
+    let continuations: Vec<Continuation> = []
+    for i in 1..segments.len() {
+        let segment = segments[i]
+        let .Ok(equals) = try segment.find("=") else { continue }
+        let name = std.text.ascii_lower_str(segment[0..equals].trim())
+        let value = unquote_parameter(segment[equals + 1..].trim())
+        let is_encoded = name.ends_with("*")
+        if is_encoded { name = name[0..name.len() - 1].clone() }
+        if continuation_index(name) is .Some(index) {
+            let star = name.find("*") ?? name.len()
+            continuations.push(Continuation { name: name[0..star].clone(), index, value, is_encoded })
+        } else if is_encoded {
+            let charset = ""
+            out.set(name, decode_percent(value, mut charset))
+        } else {
+            out.set(name, decode_words(value))
+        }
+    }
+    join_continuations(mut out, mut continuations)
+    out
+}
+
+pub fn HeaderValue.parameter(v: HeaderValue, name: str) -> Option<str> {
+    for parameter in v.parameters {
+        if parameter.name == name { return .Some(parameter.value.clone()) }
+    }
+    .None
+}
+
+priv fn HeaderValue.set(mut v: HeaderValue, name: str, move value: str) {
+    for parameter in mut v.parameters {
+        if parameter.name == name {
+            parameter.value = move value
+            return
+        }
+    }
+    v.parameters.push(Parameter { name: name.clone(), value })
+}
+
+priv fn join_continuations(mut out: HeaderValue, mut parts: Vec<Continuation>) needs { Charsets } {
+    parts.sort_by { a, b => a.index.cmp(b.index) }
+    let names: Vec<str> = []
+    for part in parts {
+        if !names.contains(part.name) { names.push(part.name.clone()) }
+    }
+    for name in names {
+        let charset = ""
+        let joined = ""
+        for part in parts {
+            if part.name != name { continue }
+            joined.push(if part.is_encoded { decode_percent(part.value, mut charset) } else { part.value.clone() })
+        }
+        out.set(name, move joined)
+    }
+}
+
+/// `filename*2` is part 2 of `filename`.
+priv fn continuation_index(name: str) -> Option<u64> {
+    let .Ok(star) = try name.find("*") else { return .None }
+    (try std.num.parse_u64(name[star + 1..])).ok()
+}
+
+priv fn unquote_parameter(value: str) -> str {
+    if value.len() < 2 || !value.starts_with("\"") || !value.ends_with("\"") { return value.clone() }
+    let inner: str = value[1..value.len() - 1].clone()
+    inner.replace("\\\"", "\"")
+}
+
+/// Decodes `utf-8'en'%E2%82%AC`, whose charset then applies to the segments after it.
+priv fn decode_percent(raw: str, mut charset: str) -> str needs { Charsets } {
+    let from: u64 = 0
+    if charset.is_empty() {
+        let first = raw.find("'") ?? raw.len()
+        let second = if first < raw.len() { raw.find_from("'", first + 1) ?? raw.len() } else { raw.len() }
+        if second < raw.len() {
+            charset = raw[0..first].clone()
+            from = second + 1
+        }
+    }
+    let bytes = std.bytes.Bytes.new()
+    let i = from
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c == '%' && i + 2 < raw.len() {
+            if hex_pair(raw.byte(i + 1), raw.byte(i + 2)) is .Some(value) {
+                bytes.push_byte(value)
+                i += 3
+                continue
+            }
+        }
+        bytes.push_byte(c)
+        i += 1
+    }
+    decode_text(bytes, charset)
+}
+
+/// Splits on semicolons outside quotes.
+priv fn split_parameters(raw: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    let in_quotes = false
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c == '"' { in_quotes = !in_quotes }
+        if c == ';' && !in_quotes {
+            parts.push(raw[start..i].clone())
+            start = i + 1
+        }
+    }
+    parts.push(raw[start..].clone())
+    parts
+}
+
+/// Decodes `=?utf-8?B?…?=` words. Bytes of adjacent words are joined first, because some
+/// mailers split a multibyte character between them.
+pub fn decode_words(input: str) -> str needs { Charsets } {
+    if !input.contains("=?") { return input.clone() }
+    let out = ""
+    let plain_from: u64 = 0
+    let at: u64 = 0
+    while at < input.len() {
+        let start = input.find_from("=?", at) ?? input.len()
+        if start == input.len() { break }
+        let .Some(first) = read_word(input, start) else {
+            at = start + 2
+            continue
+        }
+        out.push(input[plain_from..start])
+        let charset = first.charset.clone()
+        let end = first.end
+        let bytes = std.bytes.Bytes.from_vec(move first.bytes)
+        loop {
+            let next = skip_space(input, end)
+            let .Some(word) = read_word(input, next) else { break }
+            if !word.charset.eq_ignore_ascii_case(charset) {
+                out.push(decode_text(bytes, charset))
+                bytes.clear()
+                charset = word.charset.clone()
+            }
+            bytes.push_bytes(word.bytes)
+            end = word.end
+        }
+        out.push(decode_text(bytes, charset))
+        plain_from = end
+        at = end
+    }
+    out.push(input[plain_from..])
+    out
+}
+
+priv fn skip_space(s: str, from: u64) -> u64 { s.skip_bytes(from, { c => std.text.is_ascii_space(c) }) }
+
+/// Reads the encoded word starting exactly at `start`.
+priv fn read_word(s: str, start: u64) -> Option<EncodedWord> {
+    if !s.matches_at(start, "=?") { return .None }
+    let charset_end = word_field_end(s, start + 2)?
+    let encoding_end = word_field_end(s, charset_end + 1)?
+    let text_end = word_field_end(s, encoding_end + 1)?
+    if charset_end == start + 2 || encoding_end != charset_end + 2 || !s.matches_at(text_end, "?=") { return .None }
+    let text: view str = s[encoding_end + 1..text_end]
+    let kind = std.text.ascii_lower(s.byte(charset_end + 1))
+    if kind != 'b' && kind != 'q' { return .None }
+    // RFC 2231 allows a language after the charset: `utf-8*en`.
+    let label = s[start + 2..charset_end]
+    let star = label.find("*") ?? label.len()
+    .Some(EncodedWord {
+        charset: label[0..star].clone()
+        bytes: if kind == 'b' { decode_base64(text) } else { decode_q(text) }
+        end: text_end + 2
+    })
+}
+
+/// The `?` that ends a field of an encoded word, which cannot contain spaces.
+priv fn word_field_end(s: str, from: u64) -> Option<u64> {
+    for i in from..s.len() {
+        let c = s.byte(i)
+        if c == '?' { return .Some(i) }
+        if std.text.is_ascii_space(c) { return .None }
+    }
+    .None
+}
+
+priv fn decode_q(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '_' {
+            out.push(' ')
+        } else if c == '=' && i + 2 < text.len() {
+            if hex_pair(text.byte(i + 1), text.byte(i + 2)) is .Some(value) { out.push(value) }
+            i += 2
+        } else {
+            out.push(c)
+        }
+        i += 1
+    }
+    out
+}

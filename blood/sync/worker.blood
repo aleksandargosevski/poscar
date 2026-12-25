@@ -1,0 +1,431 @@
+/// One thread and one connection per account. The work is cut into small steps, and orders from
+/// the window are looked at between them, so a long first sync never holds up an action.
+namespace poscar.sync
+
+pub struct Login {
+    pub owner: Owner
+    pub name: str
+    pub host: str
+    pub port: u16
+    pub username: str
+    pub uses_google: bool
+}
+
+pub enum Event {
+    /// The database has something new to show.
+    Changed
+    /// What the account is busy with; empty when it is done.
+    Status { account: u32, text: str }
+    /// Something went wrong that the user should know.
+    Problem { account: u32, text: str }
+    /// The account was checked without problems.
+    Checked { account: u32 }
+    Loaded { index: poscar.store.Index, revision: i64 }
+}
+
+pub shareable extern service Secrets {
+    fn read(account: [u8], mut out: [u8], mut out_len: u64) -> i32 = "poscar_secret"
+    fn google_token(refresh: [u8], mut out: [u8], mut out_len: u64, mut lifetime_s: i64) -> i32 = "poscar_google_token"
+    fn quit(code: i32) = "poscar_quit"
+}
+
+/// Queues: the window's, the index loader's, then one per account.
+pub const WINDOW_QUEUE: u32 = 0
+pub const LOADER_QUEUE: u32 = 1
+pub const FIRST_ACCOUNT_QUEUE: u32 = 2
+
+/// Orders for an account. Any other number is the row id of a message whose body is wanted.
+pub const CHECK_MAIL: i64 = -1
+pub const SEND_ACTIONS: i64 = -2
+/// Ends the thread, also the loader's.
+pub const STOP: i64 = -3
+
+/// The only host reached without TLS and the keychain: a test server on this Mac.
+priv const TEST_HOST: str = "127.0.0.1"
+
+priv const HEADER_ITEMS: str = "UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS (FROM TO CC REPLY-TO SUBJECT DATE MESSAGE-ID REFERENCES IN-REPLY-TO CONTENT-TYPE)]"
+priv const GMAIL_HEADER_ITEMS: str = " X-GM-MSGID X-GM-THRID X-GM-LABELS"
+priv const BACKFILL_CHUNK: u64 = 200
+priv const BODY_BATCH: i64 = 10
+priv const PREFETCH_MS: i64 = 90 * 86_400_000
+/// IDLE only watches the inbox, so everything is checked this often as well.
+priv const CHECK_EVERY_MS: i64 = 120_000
+priv const FIRST_RETRY_MS: i64 = 10_000
+priv const LAST_RETRY_MS: i64 = 300_000
+
+priv struct Worker {
+    number: u32
+    login: Login
+    db: poscar.store.Database
+    token: str = ""
+    token_until: i64 = 0
+    /// UIDs still to be downloaded per folder, oldest first.
+    backfill: Map<str, Vec<u32>> = Map.new()
+    /// Messages the server has no body for.
+    skipped: Set<i64> = Set.new()
+    is_check_due: bool = true
+    wanted: Vec<i64> = []
+    is_stopping: bool = false
+    checked_at: i64 = 0
+}
+
+pub fn run_account(number: u32, login: Login, path: str, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, Secrets, std.sys.Poll, std.sys.Clock } {
+    let db = try { poscar.store.open_mail(path)? } catch {
+        poscar.store.StorageError { message } => return report(events, .Problem { account: number, text: message })
+    }
+    defer db.close()
+    let w = Worker { number, login: login.clone(), db }
+    let retry_ms = FIRST_RETRY_MS
+    loop {
+        let from = now_ms()
+        let problem = w.stay_connected(events)
+        if w.is_stopping { return }
+        // A connection that worked for a while starts over with short waits.
+        if now_ms() - from > 60_000 { retry_ms = FIRST_RETRY_MS }
+        report(events, .Status { account: number, text: "" })
+        report(events, .Problem { account: number, text: problem })
+        // Any order, such as ⌘R, tries again right away.
+        w.wait_for_orders(retry_ms)
+        w.take_orders()
+        if w.is_stopping { return }
+        w.is_check_due = true
+        retry_ms = std.num.min(retry_ms * 2, LAST_RETRY_MS)
+    }
+}
+
+priv fn report(events: std.sync.Channel<Event>, move event: Event) needs { poscar.net.Queues } {
+    let _ = events.send(move event)
+    poscar.net.Queues.push(WINDOW_QUEUE, 0)
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Works until the connection fails and returns why.
+priv fn Worker.stay_connected(mut w: Worker, events: std.sync.Channel<Event>) -> str needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, Secrets, std.sys.Poll, std.sys.Clock } {
+    try {
+        let credential = w.credential()?
+        let is_local = w.login.host == TEST_HOST
+        let client = poscar.imap.Client.connect(w.login.host, poscar.net.Endpoint { port: w.login.port, is_encrypted: !is_local }, w.login.username, credential)?
+        try { w.serve(mut client, events)? } catch {
+            e => {
+                client.close()
+                fail e
+            }
+        }
+        client.close()
+        ""
+    } catch {
+        poscar.net.ConnectionError { message } => "Connection failed: $message"
+        poscar.imap.LoginFailed { message } => "Login failed: $message"
+        poscar.imap.Refused { message } => "Server error: $message"
+        poscar.imap.ProtocolError { message } => "Unexpected server response: $message"
+        poscar.store.StorageError { message } => "Could not save mail: $message"
+    }
+}
+
+/// The order of work: what the user asked for, new mail, then older mail and bodies.
+priv fn Worker.serve(mut w: Worker, mut client: poscar.imap.Client, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, poscar.imap.ProtocolError, poscar.imap.Refused, poscar.store.StorageError } {
+    loop {
+        w.take_orders()
+        if w.is_stopping { return }
+        if !w.wanted.is_empty() {
+            let id = w.wanted[0]
+            w.wanted = w.wanted.slice(1, w.wanted.len())
+            w.download(mut client, poscar.store.load_targets(w.db, [id])?, events)?
+            continue
+        }
+        if w.send_action(mut client, events)? { continue }
+        if w.is_check_due {
+            w.is_check_due = false
+            w.check(mut client, events)?
+            w.checked_at = now_ms()
+            report(events, .Checked { account: w.number })
+            continue
+        }
+        if w.backfill_step(mut client, events)? { continue }
+        let bodies = missing_bodies(w.db, w.login.owner, now_ms() - PREFETCH_MS, BODY_BATCH, w.skipped)?
+        if !bodies.is_empty() {
+            w.download(mut client, bodies, events)?
+            continue
+        }
+        report(events, .Status { account: w.number, text: "" })
+        w.rest(mut client)?
+    }
+}
+
+/// Waits for new mail, an order, the next action to send or the next regular check.
+priv fn Worker.rest(mut w: Worker, mut client: poscar.imap.Client) needs { poscar.store.SQLite, poscar.net.Sockets, poscar.net.Queues, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, poscar.imap.ProtocolError, poscar.imap.Refused, poscar.store.StorageError } {
+    let now = now_ms()
+    let wait_ms = std.num.max(w.checked_at + CHECK_EVERY_MS - now, 0)
+    if poscar.store.next_action_in(w.db, w.login.owner.id, now)? is .Some(due) { wait_ms = std.num.min(wait_ms, due) }
+    let has_news = false
+    if client.can("IDLE") {
+        if client.selected != "INBOX" { let _ = client.select("INBOX")? }
+        let deadline = std.sys.Clock.now() + (wait_ms + 1).to_u64() * 1_000_000
+        has_news = client.idle(poscar.net.Queues.fd(w.queue()), deadline)?
+    } else {
+        w.wait_for_orders(wait_ms + 1)
+    }
+    if has_news || now_ms() - w.checked_at >= CHECK_EVERY_MS { w.is_check_due = true }
+}
+
+priv fn Worker.queue(w: Worker) -> u32 { FIRST_ACCOUNT_QUEUE + w.number }
+
+priv fn Worker.take_orders(mut w: Worker) needs { poscar.net.Queues } {
+    let order: i64 = 0
+    while poscar.net.Queues.pop(w.queue(), mut order) != 0 {
+        if order == CHECK_MAIL { w.is_check_due = true }
+        if order == STOP { w.is_stopping = true }
+        if order > 0 { w.wanted.push(order) }
+    }
+}
+
+priv fn Worker.wait_for_orders(w: Worker, ms: i64) needs { poscar.net.Queues, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + ms.to_u64() * 1_000_000
+    let _ = poscar.net.wait_any([poscar.net.Queues.fd(w.queue())], deadline) ?? .None
+}
+
+priv fn Worker.credential(mut w: Worker) -> poscar.imap.Credential needs { Secrets, std.sys.Clock } fails { poscar.net.ConnectionError, poscar.imap.LoginFailed } {
+    if w.login.host == TEST_HOST { return .Password("test") }
+    let buffer = std.bytes.Bytes.zeroed(16_384)
+    let len: u64 = 0
+    if w.login.uses_google && w.token_until > now_ms() { return .Token(w.token.clone()) }
+    let is_found = Secrets.read(w.login.owner.id, mut buffer.slice_mut(0, 16_384), mut len) != 0
+    let secret = std.text.from_utf8_lossy(buffer.view_range(0, len))
+    if !is_found { fail poscar.imap.LoginFailed { message: "The saved password could not be read from the keychain ($secret)" } }
+    if !w.login.uses_google { return .Password(move secret) }
+    let lifetime: i64 = 0
+    let status = Secrets.google_token(secret, mut buffer.slice_mut(0, 16_384), mut len, mut lifetime)
+    let answer = std.text.from_utf8_lossy(buffer.view_range(0, len))
+    if status == 0 { fail poscar.net.ConnectionError { message: answer } }
+    if status < 0 { fail poscar.imap.LoginFailed { message: answer } }
+    w.token = answer.clone()
+    w.token_until = now_ms() + (lifetime - 120) * 1000
+    .Token(move answer)
+}
+
+/// Looks for new, changed and removed mail in every synced folder.
+priv fn Worker.check(mut w: Worker, mut client: poscar.imap.Client, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, poscar.imap.ProtocolError, poscar.imap.Refused, poscar.store.StorageError } {
+    let listed = client.run(poscar.imap.Command.new("LIST \"\" \"*\""))?
+    if store_folders(w.db, w.login.owner, listed.folders)? { report(events, .Changed) }
+    for folder in synced_folders(w.db, w.login.owner)? {
+        let before = w.db.total_changes()
+        try { w.check_folder(mut client, folder)? } catch {
+            // One broken folder must not keep the others from syncing.
+            poscar.imap.Refused { message } => report(events, .Problem { account: w.number, text: "${poscar.imap.decode_utf7(folder.path)}: $message" })
+            _ => ?
+        }
+        if w.db.total_changes() != before { report(events, .Changed) }
+        // What the user does goes before the remaining folders.
+        w.take_orders()
+        while w.send_action(mut client, events)? {}
+    }
+}
+
+priv fn Worker.check_folder(mut w: Worker, mut client: poscar.imap.Client, before: FolderState) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, poscar.imap.ProtocolError, poscar.imap.Refused, poscar.store.StorageError } {
+    let owner = w.login.owner.clone()
+    let db = w.db
+    let state = before.clone()
+    let info = client.select(state.path)?
+    let mod_seq = info.mod_seq.to_i64()
+
+    if state.uid_validity != info.uid_validity.to_i64() {
+        // The server renumbered the folder, or it is new here: start over.
+        let top = if info.uid_next > 0 { info.uid_next.to_i64() - 1 } else { highest(client.search("ALL")?) }
+        let _ = w.backfill.remove(state.path)
+        state = FolderState { uid_validity: info.uid_validity.to_i64(), max_uid: top, cursor: top + 1, is_complete: top == 0, mod_seq, ..state }
+        db.write { =>
+            delete_messages(db, owner, state.path)?
+            save_state(db, owner, state)?
+        }?
+        return
+    }
+
+    let fresh: Vec<poscar.imap.Fetched> = []
+    if info.uid_next == 0 || info.uid_next.to_i64() - 1 > state.max_uid {
+        fresh = client.fetch("${state.max_uid + 1}:*", header_items(owner), 0)?
+        // `n:*` always returns the last message, even when it is older than `n`.
+        fresh.retain { f => f.uid.to_i64() > before.max_uid }
+    }
+    let flags: Vec<poscar.imap.Fetched> = []
+    let lowest = std.num.max(state.cursor, 1)
+    let can_ask_changes = client.can("CONDSTORE") && mod_seq > 0 && state.mod_seq > 0
+    if lowest <= state.max_uid && !(can_ask_changes && mod_seq == state.mod_seq) {
+        let items = if owner.is_gmail { "UID FLAGS X-GM-LABELS" } else { "UID FLAGS" }
+        flags = client.fetch("$lowest:${state.max_uid}", items, if can_ask_changes { state.mod_seq.to_u64() } else { 0 })?
+    }
+    let server: Option<Vec<u32>> = .None
+    if state.is_complete && count_messages(db, owner, state.path)? + fresh.len().to_i64() != info.exists.to_i64() {
+        server = .Some(client.search("ALL")?)
+    }
+
+    for f in fresh { state.max_uid = std.num.max(state.max_uid, f.uid.to_i64()) }
+    state.mod_seq = mod_seq
+    let is_same = state.max_uid == before.max_uid && state.mod_seq == before.mod_seq
+    if is_same && flags.is_empty() && server is .None { return }
+    let now = now_ms()
+    db.write { =>
+        for f in fresh { let _ = insert_message(db, owner, state.path, f, now)? }
+        let protected = poscar.store.protected_messages(db, owner.id)?
+        for f in flags { store_flags(db, owner, state.path, f, protected)? }
+        if server is .Some(uids) { delete_missing(db, owner, state.path, uids)? }
+        if !is_same { save_state(db, owner, state)? }
+    }?
+}
+
+/// Downloads the headers of the next chunk of older mail, newest first. Returns whether there was one.
+priv fn Worker.backfill_step(mut w: Worker, mut client: poscar.imap.Client, events: std.sync.Channel<Event>) -> bool needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, poscar.imap.ProtocolError, poscar.imap.Refused, poscar.store.StorageError } {
+    let owner = w.login.owner.clone()
+    let db = w.db
+    for folder in synced_folders(db, owner)? {
+        if folder.is_complete || folder.uid_validity == 0 { continue }
+        let state = folder.clone()
+        if client.selected != state.path { let _ = client.select(state.path)? }
+        let left: Vec<u32> = if w.backfill.remove(state.path) is .Some(known) { known } else { client.search("UID 1:${std.num.max(state.cursor - 1, 1)}")? }
+        left.retain { uid => uid.to_i64() < folder.cursor }
+        left.sort()
+        let split = if left.len() > BACKFILL_CHUNK { left.len() - BACKFILL_CHUNK } else { 0 }
+        let chunk = left.slice(split, left.len())
+        left.truncate(split)
+        let fetched = if chunk.is_empty() { [] } else { client.fetch(poscar.imap.uid_set(chunk), header_items(owner), 0)? }
+        state.is_complete = left.is_empty()
+        state.cursor = if left.is_empty() { 0 } else { left[left.len() - 1].to_i64() + 1 }
+        let now = now_ms()
+        db.write { =>
+            for f in fetched { let _ = insert_message(db, owner, state.path, f, now)? }
+            save_state(db, owner, state)?
+        }?
+        report(events, .Changed)
+        if !left.is_empty() { report(events, .Status { account: w.number, text: "${w.login.name}: ${left.len()} older messages to go" }) }
+        w.backfill.insert(state.path.clone(), left)
+        return true
+    }
+    false
+}
+
+/// Downloads the bodies of messages that are in one folder.
+priv fn Worker.download(mut w: Worker, mut client: poscar.imap.Client, messages: Vec<poscar.store.Target>, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.mail.Charsets, poscar.net.Sockets, poscar.net.Queues, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, poscar.imap.ProtocolError, poscar.imap.Refused, poscar.store.StorageError } {
+    if messages.is_empty() { return }
+    if client.selected != messages[0].folder { let _ = client.select(messages[0].folder)? }
+    let uids: Vec<u32> = []
+    for m in messages { uids.push(m.uid) }
+    let fetched = client.fetch(poscar.imap.uid_set(uids), "UID BODY.PEEK[]", 0)?
+    let db = w.db
+    let found: Set<i64> = Set.new()
+    db.write { =>
+        for m in messages {
+            for f in fetched {
+                if f.uid == m.uid && f.body is .Some(raw) {
+                    store_body(db, m.id, raw)?
+                    let _ = found.insert(m.id)
+                }
+            }
+        }
+    }?
+    for m in messages {
+        if !found.contains(m.id) { let _ = w.skipped.insert(m.id) }
+    }
+    report(events, .Changed)
+}
+
+/// Sends the oldest action when it is due. Returns whether there was one.
+priv fn Worker.send_action(mut w: Worker, mut client: poscar.imap.Client, events: std.sync.Channel<Event>) -> bool needs { poscar.store.SQLite, poscar.net.Sockets, poscar.net.Queues, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, poscar.imap.ProtocolError, poscar.imap.Refused, poscar.store.StorageError } {
+    let .Some(action) = poscar.store.claim_action(w.db, w.login.owner.id, now_ms())? else { return false }
+    let refusal = ""
+    try {
+        for operation in action.operations { perform(mut client, operation, action.uid_validities)? }
+    } catch {
+        poscar.imap.Refused { message } => refusal = message
+        e => {
+            // It goes back in line and is sent on the next connection.
+            poscar.store.release_action(w.db, action.id)?
+            fail e
+        }
+    }
+    if refusal.is_empty() {
+        poscar.store.finish_action(w.db, action.id)?
+    } else {
+        poscar.store.refuse_action(w.db, action)?
+        report(events, .Problem { account: w.number, text: "${action.failure_text}: $refusal" })
+        report(events, .Changed)
+    }
+    // The server's side of a move, such as new UIDs, comes with the next check.
+    w.is_check_due = true
+    true
+}
+
+priv fn perform(mut client: poscar.imap.Client, operation: poscar.store.Operation, validities: Map<str, i64>) needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, poscar.imap.ProtocolError, poscar.imap.Refused } {
+    match operation {
+        .CreateFolder(path) => {
+            let command = poscar.imap.Command.new("CREATE ")
+            command.string(path)
+            // It may exist by now; if it does not, the move after this fails and says so.
+            let _: Option<poscar.imap.Answer> = try { .Some(client.run(command)?) } catch {
+                poscar.imap.Refused { .. } => .None
+                _ => ?
+            }
+        }
+        .Store { folder, uids, operation } => {
+            select_same(mut client, folder, validities)?
+            let _ = client.run(poscar.imap.Command.new("UID STORE ${poscar.imap.uid_set(uids)} $operation"))?
+        }
+        .GmailLabels { folder, uids, add, labels } => {
+            select_same(mut client, folder, validities)?
+            let command = poscar.imap.Command.new("UID STORE ${poscar.imap.uid_set(uids)} ${if add { "+" } else { "-" }}X-GM-LABELS.SILENT (")
+            for i in 0..labels.len() {
+                if i > 0 { command.text(" ") }
+                command.string(if labels[i].starts_with("\\") { labels[i].clone() } else { poscar.imap.encode_utf7(labels[i]) })
+            }
+            command.text(")")
+            let _ = client.run(command)?
+        }
+        .Move { folder, uids, destination } => {
+            select_same(mut client, folder, validities)?
+            client.move_messages(poscar.imap.uid_set(uids), destination)?
+        }
+        .Expunge { folder, uids } => {
+            select_same(mut client, folder, validities)?
+            client.expunge(poscar.imap.uid_set(uids))?
+        }
+    }
+}
+
+/// Selects the folder, unless its UIDs no longer mean what they did when the action was made.
+priv fn select_same(mut client: poscar.imap.Client, folder: str, validities: Map<str, i64>) needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, poscar.imap.ProtocolError, poscar.imap.Refused } {
+    if client.selected != folder { let _ = client.select(folder)? }
+    let expected = validities.get_cloned(folder) ?? 0
+    if expected != 0 && expected != client.uid_validity.to_i64() { fail poscar.imap.Refused { message: "${poscar.imap.decode_utf7(folder)} was rebuilt on the server" } }
+}
+
+priv fn header_items(owner: Owner) -> str { if owner.is_gmail { "$HEADER_ITEMS$GMAIL_HEADER_ITEMS" } else { HEADER_ITEMS } }
+
+priv fn highest(uids: Vec<u32>) -> i64 {
+    let top: i64 = 0
+    for uid in uids { top = std.num.max(top, uid.to_i64()) }
+    top
+}
+
+/// Reads a fresh index whenever it is asked to, away from the window's thread.
+pub fn run_loader(path: str, accounts: Vec<poscar.store.Account>, events: std.sync.Channel<Event>) needs { poscar.store.SQLite, poscar.net.Queues, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let _ = poscar.net.wait_any([poscar.net.Queues.fd(LOADER_QUEUE)], std.sys.Clock.now() + 3_600_000_000_000) ?? .None
+        let order: i64 = 0
+        let is_asked = false
+        while poscar.net.Queues.pop(LOADER_QUEUE, mut order) != 0 {
+            if order == STOP { return }
+            is_asked = true
+        }
+        if !is_asked { continue }
+        try {
+            let db = poscar.store.Database.open(path, false)?
+            defer db.close()
+            // One snapshot, so that the revision matches what was read.
+            let _ = db.execute("BEGIN", [])?
+            let revision = poscar.store.revision(db)?
+            let index = poscar.store.Index.load(db, accounts.clone(), .None)?
+            report(events, .Loaded { index, revision })
+        } catch {
+            poscar.store.StorageError { message } => report(events, .Problem { account: 0, text: message })
+        }
+    }
+}

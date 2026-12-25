@@ -1,0 +1,70 @@
+namespace poscar
+
+pub extern service WebViews {
+    fn start(logs_timing: i32) -> i32 = "poscar_web_start"
+    fn warm() -> i32 = "poscar_web_warm"
+    fn next_event(mut out: [u8]) -> u64 = "poscar_web_event"
+    fn has(key: u64) -> i32 = "poscar_web_has"
+    fn prepare(key: u64, html: [u8]) = "poscar_web_prepare"
+    fn show(key: u64) -> i32 = "poscar_web_show"
+    fn hide() = "poscar_web_hide"
+    fn place(x: f32, y: f32, w: f32, h: f32) = "poscar_web_place"
+    fn focus(message: u32) = "poscar_web_focus"
+    fn scroll(pages: f32) = "poscar_web_scroll"
+    fn is_dark() -> i32 = "poscar_is_dark"
+    fn open_file(path: [u8], reveals: i32) -> i32 = "poscar_open_file"
+}
+
+priv const PROBE_TIMEOUT_MS: u64 = 20_000
+
+/// Usage: poscar DIRECTORY [--offline] [--timing], poscar --probe HOST PORT to check TLS,
+/// poscar --dump DATABASE DIRECTORY to write out every cached message,
+/// or poscar --lists DIRECTORY to print every mailbox.
+///
+/// DIRECTORY holds `accounts.json` and `mail.sqlite`, and is `Poscar Blood` in Application Support
+/// when left out. No two copies of Poscar may use one at the same time.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Poll, std.sys.Random } {
+    let args = std.os.args()
+    provide { poscar.store.SQLite, poscar.net.Sockets, poscar.net.Queues, poscar.sync.Secrets, poscar.mail.Charsets, WebViews, ui.WindowHost, std.tasks.PoolTasks } {
+        try {
+            if args.len() == 3 && args[0] == "--probe" {
+                probe(args[1], std.num.parse_u64(args[2])?.to_u16())?
+            } else if args.len() == 3 && args[0] == "--dump" {
+                dump(args[1], args[2])?
+            } else if args.len() == 2 && args[0] == "--lists" {
+                dump_lists(args[1])?
+            } else if args.is_empty() {
+                run(std.path.join(std.sys.Env.var("HOME") ?? "/", "Library/Application Support/Poscar Blood"), false, false)?
+            } else if !args[0].starts_with("--") {
+                run(args[0], args.contains("--timing"), args.contains("--offline"))?
+            } else {
+                std.sys.Stdio.eprintln("Usage: poscar DIRECTORY [--offline] [--timing] | poscar --probe HOST PORT | poscar --dump DATABASE DIRECTORY | poscar --lists DIRECTORY")
+                return 2
+            }
+            0
+        } catch {
+            poscar.store.StorageError { message } => complain(message)
+            poscar.net.ConnectionError { message } => complain(message)
+            std.sys.IoError { path, .. } => complain("Could not read or write $path")
+            std.json.Bad => complain("accounts.json is not valid")
+            std.Malformed | std.Overflow => complain("Expected a number or valid text")
+        }
+    }
+}
+
+priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    1
+}
+
+/// Prints the greeting of `host`, which proves the TLS handshake and certificate check.
+priv fn probe(host: str, port: u16) needs { poscar.net.Sockets, std.sys.Poll, std.sys.Stdio, std.sys.Clock } fails { poscar.net.ConnectionError } {
+    let from = std.sys.Clock.now()
+    let connection = poscar.net.Connection.open(host, poscar.net.Endpoint { port, is_encrypted: true }, PROBE_TIMEOUT_MS)?
+    defer connection.close()
+    std.sys.Stdio.eprintln("connected ${elapsed(from)}")
+    connection.fill_by(from + PROBE_TIMEOUT_MS * 1_000_000)?
+    std.sys.Stdio.eprintln("${elapsed(from)} ${std.text.from_utf8_lossy(connection.inbox)}")
+}
+
+priv fn elapsed(from: u64) -> str needs { std.sys.Clock } { "${(std.sys.Clock.now() - from) / 1_000}us" }

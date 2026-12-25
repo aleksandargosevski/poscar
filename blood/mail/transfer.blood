@@ -1,0 +1,111 @@
+/// Content-Transfer-Encoding: base64 and quoted-printable.
+namespace poscar.mail
+
+@derive(Copy, Eq)
+pub enum Encoding { Plain, Base64, QuotedPrintable }
+
+priv const NOT_BASE64: u8 = 255
+
+pub fn Encoding.named(name: str) -> Encoding {
+    let lower = std.text.ascii_lower_str(name.trim())
+    if lower == "base64" { return .Base64 }
+    if lower == "quoted-printable" { return .QuotedPrintable }
+    .Plain
+}
+
+pub fn decode_transfer(data: [u8], encoding: Encoding) -> Vec<u8> {
+    match encoding {
+        .Plain => data.to_vec()
+        .Base64 => decode_base64(data)
+        .QuotedPrintable => decode_quoted_printable(data)
+    }
+}
+
+/// The decoded size, without decoding.
+pub fn decoded_size(data: [u8], encoding: Encoding) -> u64 {
+    match encoding {
+        .Plain => data.len()
+        .QuotedPrintable => decode_quoted_printable(data).len()
+        .Base64 => {
+            let digits: u64 = 0
+            for c in data {
+                if base64_digit(c) != NOT_BASE64 { digits += 1 }
+            }
+            digits * 3 / 4
+        }
+    }
+}
+
+/// Skips line breaks and anything else outside the alphabet, as mail clients do.
+pub fn decode_base64(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(data.len() * 3 / 4 + 3)
+    let word: u32 = 0
+    let digits: u32 = 0
+    for c in data {
+        let digit = base64_digit(c)
+        if digit == NOT_BASE64 { continue }
+        word = (word << 6) | digit.to_u32()
+        digits += 1
+        if digits == 4 {
+            out.push((word >> 16).to_u8())
+            out.push((word >> 8).to_u8())
+            out.push(word.to_u8())
+            word = 0
+            digits = 0
+        }
+    }
+    if digits == 2 { out.push((word >> 4).to_u8()) }
+    if digits == 3 {
+        out.push((word >> 10).to_u8())
+        out.push((word >> 2).to_u8())
+    }
+    out
+}
+
+pub fn decode_quoted_printable(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let at: u64 = 0
+    while at < data.len() {
+        let equals = std.bytes.find_byte(data, at, data.len(), '=')
+        out.push_bytes(data[at..equals])
+        if equals == data.len() { break }
+        let left = data.len() - equals
+        if left >= 2 && data[equals + 1] == '\n' {
+            at = equals + 2
+        } else if left >= 3 && data[equals + 1] == '\r' && data[equals + 2] == '\n' {
+            at = equals + 3
+        } else if left >= 3 && hex_pair(data[equals + 1], data[equals + 2]) is .Some(value) {
+            out.push_byte(value)
+            at = equals + 3
+        } else {
+            out.push_byte('=')
+            at = equals + 1
+        }
+    }
+    out.into_vec()
+}
+
+pub fn hex_pair(high: u8, low: u8) -> Option<u8> {
+    let h = hex_digit(high)
+    let l = hex_digit(low)
+    if h > 15 || l > 15 { return .None }
+    .Some(h * 16 + l)
+}
+
+@inline
+priv fn hex_digit(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    255
+}
+
+@inline
+priv fn base64_digit(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { return c - 'A' }
+    if c >= 'a' && c <= 'z' { return c - 'a' + 26 }
+    if c >= '0' && c <= '9' { return c - '0' + 52 }
+    if c == '+' { return 62 }
+    if c == '/' { return 63 }
+    NOT_BASE64
+}

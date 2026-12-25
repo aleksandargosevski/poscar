@@ -1,0 +1,113 @@
+namespace poscar.mail
+
+test "decodes encoded words" {
+    provide { Charsets } {
+        assert decode_words("=?UTF-8?B?xaBhYmxvbg==?=") == "Šablon"
+        assert decode_words("=?iso-8859-2?Q?=A9to_je?= ovo") == "Što je ovo"
+        assert decode_words("=?UTF-8?Q?Pozdrav_?= =?UTF-8?Q?svima?=") == "Pozdrav svima"
+        assert decode_words("plain text") == "plain text"
+    }
+}
+
+test "joins a character split across encoded words" {
+    provide { Charsets } { assert decode_words("=?UTF-8?Q?=C4?= =?UTF-8?Q?=8D?=") == "č" }
+}
+
+test "unfolds headers and reads parameters" {
+    provide { Charsets } {
+        let headers = Headers.parse("Subject: Hello\r\n world\r\nContent-Type: text/plain;\r\n\tcharset=\"utf-8\"\r\n\r\nbody")
+        assert headers.get("subject") == .Some("Hello world")
+        let content_type = headers.content_type()
+        assert content_type.value == "text/plain"
+        assert content_type.parameter("charset") == .Some("utf-8")
+    }
+}
+
+test "reads RFC 2231 filenames" {
+    provide { Charsets } {
+        let value = HeaderValue.parse("attachment; filename*0*=UTF-8''%C5%A0ablon; filename*1*=.pdf")
+        assert value.parameter("filename") == .Some("Šablon.pdf")
+    }
+}
+
+test "parses address lists" {
+    let found = parse_addresses("\"Doe, John\" <john@example.com>, jane@example.com, Team: a@b.co;")
+    assert found.len() == 3
+    assert found[0] == Address { name: "Doe, John", email: "john@example.com" }
+    assert found[1] == Address { email: "jane@example.com" }
+    assert found[2] == Address { email: "a@b.co" }
+}
+
+test "extracts message IDs" {
+    let headers = Headers.parse("References: <a@x> <b@y>\r\nMessage-ID: <c@z>\r\n")
+    assert headers.message_ids("References") == ["a@x", "b@y"]
+    assert headers.message_ids("Message-ID") == ["c@z"]
+}
+
+test "prefers HTML and keeps plain text" {
+    provide { Charsets } {
+        let raw = "From: A <a@x.com>\r\nContent-Type: multipart/alternative; boundary=\"b1\"\r\n\r\n--b1\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=C4=8Cao svima=\r\n ovde\r\n--b1\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Čao</p>\r\n--b1--\r\n"
+        let message = Message.parse(raw)
+        assert message.text == .Some("Čao svima ovde")
+        assert message.html == .Some("<p>Čao</p>")
+        assert snippet(message.plain_text()) == "Čao svima ovde"
+    }
+}
+
+test "extracts attachments and hides inline images" {
+    provide { Charsets } {
+        let raw = "Content-Type: multipart/mixed; boundary=outer\r\n\r\n--outer\r\nContent-Type: multipart/related; boundary=inner\r\n\r\n--inner\r\nContent-Type: text/html\r\n\r\n<img src=\"cid:logo@x\">\r\n--inner\r\nContent-Type: image/png\r\nContent-ID: <logo@x>\r\nContent-Transfer-Encoding: base64\r\n\r\niVBORw0KGgo=\r\n--inner--\r\n--outer\r\nContent-Type: application/pdf; name=\"report.pdf\"\r\nContent-Disposition: attachment; filename=\"report.pdf\"\r\nContent-Transfer-Encoding: base64\r\n\r\nJVBERi0=\r\n--outer--\r\n"
+        let message = Message.parse(raw)
+        assert message.attachments.len() == 2
+        assert message.visible_count() == 1
+        assert !message.shows(message.attachments[0])
+        assert message.attachments[1].filename == "report.pdf"
+        assert message.attachments[1].size == 5
+        assert message.attachments[1].data(raw) == b"%PDF-"
+    }
+}
+
+test "a boundary that starts like its parent's does not end the parent's part" {
+    provide { Charsets } {
+        let raw = "Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: multipart/alternative; boundary=bb\r\n\r\n--bb\r\nContent-Type: text/plain\r\n\r\none\r\n--bb--\r\n--b\r\nContent-Type: text/plain\r\n\r\ntwo\r\n--b--\r\n"
+        assert Message.parse(raw).text == .Some("one\n\ntwo")
+    }
+}
+
+test "decodes a Latin-2 body" {
+    provide { Charsets } {
+        let raw = std.bytes.of_str("Content-Type: text/plain; charset=iso-8859-2\r\n\r\n")
+        raw.push_bytes(b"\xA9uma")
+        assert Message.parse(raw).text == .Some("Šuma")
+    }
+}
+
+test "converts HTML to text" {
+    assert html_to_text("<style>p{}</style><p>Hello&nbsp;<b>there</b></p><div>Line &amp; more</div>") == "Hello there\nLine & more"
+    assert html_to_text("<header>Kept</header><!-- <p>gone</p> --><ul><li>one</li></ul>") == "Kept\n• one"
+    assert html_to_text("a < b &unknown; &#268;") == "a < b &unknown; Č"
+}
+
+test "survives broken input" {
+    provide { Charsets } {
+        for raw in ["", "\r\n", "Content-Type: multipart/mixed; boundary=x\r\n\r\n--x", "Subject", "=?utf-8?Q?=", "Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n\r\ncut off"] {
+            let message = Message.parse(raw)
+            assert message.attachments.is_empty()
+            assert decode_words(raw).len() <= raw.len()
+        }
+        assert html_to_text("<") == "<"
+        assert html_to_text("<style>never closed") == "never closed"
+        assert decode_quoted_printable("a=4") == b"a=4"
+        assert decode_base64("QQ") == b"A"
+    }
+}
+
+test "reads mail dates" {
+    let expected: Option<i64> = .Some(1_793_711_100_000)
+    assert parse_mail_date("Tue, 3 Nov 2026 14:05:00 +0100 (CET)") == expected
+    assert parse_mail_date(" 3-Nov-2026 14:05:00 +0100") == expected
+    assert parse_mail_date("3 Nov 26 08:05 EST") == expected
+    assert parse_mail_date("Tue, 03 Nov 2026 13:05:00") == expected
+    for bad in ["", "yesterday", "3 Foo 2026 14:05:00 +0100", "99 Nov 2026 14:05:00 +0100", "3 Nov 2026"] { assert parse_mail_date(bad) is .None }
+    assert stored_date(1_793_711_100_007) == "2026-11-03 13:05:00.007"
+}

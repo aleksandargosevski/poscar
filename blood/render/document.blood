@@ -1,0 +1,189 @@
+/// The page inside a message's sandboxed frame.
+namespace poscar.render
+
+pub struct Document {
+    /// Escaped, ready for a `srcdoc` attribute.
+    pub srcdoc: str
+    pub has_remote_content: bool = false
+}
+
+priv const HTML_STYLE: str = r#"<meta charset="utf-8"><base target="_blank"><style>html,body{margin:0;padding:0;background:#fff;color:#222;}body{display:flow-root;padding:20px 26px 24px;font:14.5px/1.55 -apple-system,Helvetica,Arial,sans-serif;word-wrap:break-word;overflow-x:auto;}img{max-width:100%;height:auto;}blockquote{margin-left:.6ex;padding-left:1ex;border-left:2px solid #ccc;color:#555;}</style>"#
+
+priv const PLAIN_STYLE: str = r#"<meta charset="utf-8"><base target="_blank"><style>html,body{margin:0;padding:0;background:transparent;}body{display:flow-root;padding:18px 26px 22px;color:#2a2622;}pre{white-space:pre-wrap;word-wrap:break-word;font:14.5px/1.6 -apple-system,Helvetica,sans-serif;margin:0;}.quote{color:#8a847c;}a{color:#c9502f;}@media (prefers-color-scheme: dark){body{color:#ece7e0;}.quote{color:#9a948c;}a{color:#ef7a5f;}.poscar-quote-toggle{color:#b5aea6 !important;background:#3a3734 !important;border-color:#000 !important;}}</style>"#
+
+/// Quotes stay hidden until the toggle gives the frame's root `show-quotes`.
+priv const QUOTE_STYLE: str = r#"<style>
+html:not(.show-quotes) .gmail_quote, html:not(.show-quotes) blockquote[type="cite"],
+html:not(.show-quotes) .moz-cite-prefix, html:not(.show-quotes) .yahoo_quoted,
+html:not(.show-quotes) .protonmail_quote, html:not(.show-quotes) #divRplyFwdMsg,
+html:not(.show-quotes) #divRplyFwdMsg ~ *, html:not(.show-quotes) #appendonsend ~ *,
+html:not(.show-quotes) .q { display: none !important; }
+.poscar-quote-toggle { display: inline-block; margin: 10px 0 2px; padding: 2px 10px; border-radius: 10px;
+  font: 600 11px -apple-system, sans-serif; color: #7a736b; text-decoration: none;
+  background: #f3f1ee; border: .5px solid rgba(0,0,0,.10); }
+.poscar-quote-toggle::after { content: "•••  Show quoted text"; }
+html.show-quotes .poscar-quote-toggle::after { content: "Hide quoted text"; }
+</style>"#
+
+pub fn Document.of(message: poscar.mail.Message, raw: [u8], message_id: i64) -> Document {
+    let toggle = "<a class=\"poscar-quote-toggle\" href=\"poscar://quotes/$message_id\" target=\"_blank\"></a>"
+    if message.html is .Some(html) {
+        let out = std.bytes.Bytes.with_capacity(html.len() + html.len() / 4 + 4096)
+        poscar.mail.push_escaped(mut out, HTML_STYLE)
+        poscar.mail.push_escaped(mut out, QUOTE_STYLE)
+        push_with_inline_images(mut out, html, message.attachments, raw)
+        if has_quotes(html) { poscar.mail.push_escaped(mut out, toggle) }
+        return Document { srcdoc: out.into_str_lossy(), has_remote_content: has_remote_content(html) }
+    }
+    let body = std.bytes.Bytes.new()
+    let has_quote = push_plain_text(mut body, message.plain_text())
+    let out = std.bytes.Bytes.with_capacity(body.len() * 2 + 4096)
+    poscar.mail.push_escaped(mut out, PLAIN_STYLE)
+    poscar.mail.push_escaped(mut out, QUOTE_STYLE)
+    poscar.mail.push_escaped(mut out, "<pre>")
+    poscar.mail.push_escaped(mut out, body)
+    poscar.mail.push_escaped(mut out, "</pre>")
+    if has_quote { poscar.mail.push_escaped(mut out, toggle) }
+    Document { srcdoc: out.into_str_lossy() }
+}
+
+/// Escapes the HTML and puts the images it refers to by `cid:` right into it.
+priv fn push_with_inline_images(mut out: std.bytes.Bytes, html: str, attachments: Vec<poscar.mail.Attachment>, raw: [u8]) {
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < html.len() {
+        let found = html.find_from("cid:", at) ?? html.len()
+        if found == html.len() { break }
+        at = found + 4
+        let best: Option<u64> = .None
+        let best_len: u64 = 0
+        for i in 0..attachments.len() {
+            let id = attachments[i].content_id
+            // The longest match, so `image1` does not take the place of `image10`.
+            if id.len() > best_len && html.matches_at(at, id) {
+                best = .Some(i)
+                best_len = id.len()
+            }
+        }
+        if best is .Some(i) {
+            poscar.mail.push_escaped(mut out, html[from..found])
+            push_data_uri(mut out, attachments[i], raw)
+            at += best_len
+            from = at
+        }
+    }
+    poscar.mail.push_escaped(mut out, html[from..])
+}
+
+priv fn push_data_uri(mut out: std.bytes.Bytes, a: poscar.mail.Attachment, raw: [u8]) {
+    out.push_str("data:")
+    poscar.mail.push_escaped(mut out, a.mime_type)
+    out.push_str(";base64,")
+    if a.encoding != .Base64 {
+        out.push_str(std.enc.base64_str(a.data(raw), .Standard))
+        return
+    }
+    // Already base64 in the message; only the line breaks have to go.
+    for c in a.encoded(raw) {
+        if std.text.is_ascii_alnum(c) || c == '+' || c == '/' || c == '=' { out.push_byte(c) }
+    }
+}
+
+/// Whether showing the HTML would load anything from the internet.
+priv fn has_remote_content(html: str) -> bool {
+    let at: u64 = 0
+    while at < html.len() {
+        let found = std.text.find_fold_from(html, "http", at) ?? html.len()
+        if found == html.len() { return false }
+        at = found + 4
+        if at < html.len() && std.text.ascii_lower(html.byte(at)) == 's' { at += 1 }
+        if at < html.len() && html.byte(at) == ':' && is_loaded(html, found) { return true }
+    }
+    false
+}
+
+/// Whether the address at `at` is the value of `src=`, `background=` or `url(`.
+priv fn is_loaded(html: str, at: u64) -> bool {
+    let i = before_space(html, at)
+    if i > 0 && (html.byte(i - 1) == '"' || html.byte(i - 1) == '\'') { i = before_space(html, i - 1) }
+    if i == 0 { return false }
+    if html.byte(i - 1) == '(' { return ends_with_word(html, i - 1, "url") }
+    if html.byte(i - 1) != '=' { return false }
+    let name_end = before_space(html, i - 1)
+    ends_with_word(html, name_end, "src") || ends_with_word(html, name_end, "background")
+}
+
+priv fn before_space(html: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && std.text.is_ascii_space(html.byte(i - 1)) { i -= 1 }
+    i
+}
+
+priv fn ends_with_word(html: str, end: u64, word: str) -> bool {
+    if end < word.len() { return false }
+    for i in 0..word.len() {
+        if std.text.ascii_lower(html.byte(end - word.len() + i)) != word.byte(i) { return false }
+    }
+    true
+}
+
+/// Markup that mail clients put around the quoted previous message.
+priv fn has_quotes(html: str) -> bool {
+    for marker in ["gmail_quote", "type=\"cite\"", "type=cite", "divRplyFwdMsg", "appendonsend", "yahoo_quoted", "moz-cite-prefix", "protonmail_quote"] {
+        if (try std.text.find_fold_from(html, marker, 0)).is_ok() { return true }
+    }
+    false
+}
+
+/// Escapes plain text, links addresses and wraps quoted runs, with the "… wrote:" line before
+/// them, in `.q`. Returns whether there were any.
+pub fn push_plain_text(mut out: std.bytes.Bytes, text: str) -> bool {
+    let lines = text.lines()
+    let has_quote = false
+    let in_quote = false
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let is_quoted = line.starts_with(">")
+        let is_attribution = !in_quote && !is_quoted && line.trim_view().ends_with(":")
+            && i + 1 < lines.len() && lines[i + 1].starts_with(">")
+        let was_in_quote = in_quote
+        in_quote = is_quoted || is_attribution || (in_quote && line.trim_view().is_empty())
+        if was_in_quote && !in_quote { out.push_str("</div>") }
+        if i > 0 { out.push_byte('\n') }
+        if in_quote && !was_in_quote {
+            out.push_str("<div class=\"q\">")
+            has_quote = true
+        }
+        if is_quoted { out.push_str("<span class=\"quote\">") }
+        push_linked(mut out, line)
+        if is_quoted { out.push_str("</span>") }
+    }
+    if in_quote { out.push_str("</div>") }
+    has_quote
+}
+
+priv fn push_linked(mut out: std.bytes.Bytes, line: str) {
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < line.len() {
+        let start = line.find_from("http", at) ?? line.len()
+        if start == line.len() { break }
+        at = start + 4
+        if !line.matches_at(start, "http://") && !line.matches_at(start, "https://") { continue }
+        let end = line.skip_bytes(start, { c => !std.text.is_ascii_space(c) && c != '<' && c != '>' && c != '"' })
+        while end > at && is_sentence_end(line.byte(end - 1)) { end -= 1 }
+        poscar.mail.push_escaped(mut out, line[from..start])
+        out.push_str("<a href=\"")
+        poscar.mail.push_escaped(mut out, line[start..end])
+        out.push_str("\">")
+        poscar.mail.push_escaped(mut out, line[start..end])
+        out.push_str("</a>")
+        from = end
+        at = end
+    }
+    poscar.mail.push_escaped(mut out, line[from..])
+}
+
+priv fn is_sentence_end(c: u8) -> bool {
+    c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' || c == ')' || c == ']'
+}

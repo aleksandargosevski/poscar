@@ -1,0 +1,308 @@
+/// Parses IMAP responses straight from the receive buffer; only what is kept is copied.
+namespace poscar.imap
+
+/// The server sent something that is not IMAP.
+pub struct ProtocolError { pub message: str }
+
+pub struct Fetched {
+    pub uid: u32 = 0
+    pub seen: bool = false
+    pub flagged: bool = false
+    pub answered: bool = false
+    pub draft: bool = false
+    pub size: i64 = 0
+    /// Milliseconds since 1970, `.None` when the server sent no usable date.
+    pub date: Option<i64> = .None
+    pub header: Vec<u8> = []
+    pub body: Option<Vec<u8>> = .None
+    pub gmail_message: Option<u64> = .None
+    pub gmail_thread: Option<u64> = .None
+    pub labels: Option<Vec<str>> = .None
+}
+
+pub struct Folder { pub path: str, pub delimiter: str, pub attributes: Vec<str> }
+
+/// Everything the untagged responses to one command said.
+pub struct Answer {
+    pub fetched: Vec<Fetched> = []
+    pub folders: Vec<Folder> = []
+    pub uids: Vec<u32> = []
+    pub capabilities: Vec<str> = []
+    pub exists: u32 = 0
+    pub uid_validity: u32 = 0
+    pub uid_next: u32 = 0
+    pub mod_seq: u64 = 0
+    /// New, removed or changed messages were reported.
+    pub has_changes: bool = false
+    pub bye: Option<str> = .None
+}
+
+pub enum Line { Untagged, Continue, Tagged { tag: str, is_ok: bool, text: str } }
+
+@derive(Copy, Eq)
+priv enum TokenKind { Atom, Quoted, Literal, Open, Close, End }
+
+@derive(Copy)
+priv struct Token { kind: TokenKind, from: u64, to: u64 }
+
+@derive(Copy)
+priv struct Scanner { at: u64, end: u64 }
+
+/// The end of the first complete response in `buffer`, with the literals it announces.
+pub fn response_end(buffer: [u8]) -> Option<u64> fails { ProtocolError } {
+    let at: u64 = 0
+    loop {
+        let newline = std.bytes.find_byte(buffer, at, buffer.len(), '\n')
+        if newline == buffer.len() { return .None }
+        let line_end = if newline > at && buffer[newline - 1] == '\r' { newline - 1 } else { newline }
+        let .Some(length) = literal_length(buffer[at..line_end])? else { return .Some(newline + 1) }
+        at = newline + 1 + length
+        if at > buffer.len() { return .None }
+    }
+}
+
+/// No mail is this big; a server that says so is broken.
+priv const MAX_LITERAL: u64 = 512_000_000
+
+priv fn literal_length(line: [u8]) -> Option<u64> fails { ProtocolError } {
+    if line.len() < 3 || line[line.len() - 1] != '}' { return .None }
+    let .Some(open) = line.rfind_byte('{') else { return .None }
+    let length: u64 = 0
+    for c in line[open + 1..line.len() - 1] {
+        if c == '+' { continue }
+        if c < '0' || c > '9' { return .None }
+        length = length * 10 + (c - '0').to_u64()
+        if length > MAX_LITERAL { fail ProtocolError { message: "The server announced an impossibly large message" } }
+    }
+    .Some(length)
+}
+
+/// Reads one complete response into `answer` and says what kind of line it was.
+pub fn read_response(bytes: [u8], mut answer: Answer) -> Line fails { ProtocolError } {
+    let s = Scanner { at: 0, end: bytes.len() }
+    let first = text_of(bytes, s.next(bytes)?)
+    if first == "+" { return .Continue }
+    if first != "*" {
+        let status = std.text.ascii_upper_str(text_of(bytes, s.next(bytes)?))
+        if status != "OK" && status != "NO" && status != "BAD" { fail unexpected(bytes) }
+        let text = s.rest(bytes)
+        return .Tagged { tag: first, is_ok: status == "OK", text: without_code(text) }
+    }
+    let word = std.text.ascii_upper_str(text_of(bytes, s.next(bytes)?))
+    match word {
+        "OK" => read_code(s.rest(bytes), mut answer)
+        "BYE" => answer.bye = .Some(without_code(s.rest(bytes)))
+        "CAPABILITY" => answer.capabilities = std.text.ascii_upper_str(s.rest(bytes)).split(" ")
+        "LIST" => read_folder(bytes, mut s, mut answer)?
+        "SEARCH" => read_uids(bytes, mut s, mut answer)?
+        _ => {
+            let parsed: Option<u64> = try std.num.parse_u64(word)
+            if parsed is .Some(number) { read_numbered(bytes, mut s, number, mut answer)? }
+        }
+    }
+    .Untagged
+}
+
+priv fn read_numbered(bytes: [u8], mut s: Scanner, number: u64, mut answer: Answer) fails { ProtocolError } {
+    match std.text.ascii_upper_str(text_of(bytes, s.next(bytes)?)) {
+        "EXISTS" => {
+            answer.exists = number.to_u32()
+            answer.has_changes = true
+        }
+        "EXPUNGE" => answer.has_changes = true
+        "FETCH" => {
+            answer.has_changes = true
+            if read_fetch(bytes, mut s)? is .Some(fetched) { answer.fetched.push(fetched) }
+        }
+        _ => {}
+    }
+}
+
+priv fn read_fetch(bytes: [u8], mut s: Scanner) -> Option<Fetched> fails { ProtocolError } {
+    if s.next(bytes)?.kind != .Open { fail unexpected(bytes) }
+    let f = Fetched {}
+    let has_uid = false
+    loop {
+        let key = s.next(bytes)?
+        if key.kind == .Close { break }
+        if key.kind != .Atom { fail unexpected(bytes) }
+        let name = std.text.ascii_upper_str(text_of(bytes, key))
+        if name == "FLAGS" {
+            for flag in s.list(bytes)? { read_flag(flag, mut f) }
+        } else if name == "X-GM-LABELS" {
+            let labels: Vec<str> = []
+            for label in s.list(bytes)? { labels.push(if label.starts_with("\\") { label.clone() } else { decode_utf7(label) }) }
+            f.labels = .Some(move labels)
+        } else {
+            let value = s.next(bytes)?
+            if value.kind == .Open {
+                s.skip_list(bytes)?
+            } else if name == "UID" {
+                f.uid = number_of(bytes, value).to_u32()
+                has_uid = true
+            } else if name == "RFC822.SIZE" {
+                f.size = number_of(bytes, value).to_i64()
+            } else if name == "INTERNALDATE" {
+                f.date = poscar.mail.parse_mail_date(text_of(bytes, value))
+            } else if name == "X-GM-MSGID" {
+                f.gmail_message = .Some(number_of(bytes, value))
+            } else if name == "X-GM-THRID" {
+                f.gmail_thread = .Some(number_of(bytes, value))
+            } else if name.starts_with("BODY[HEADER") {
+                f.header = data_of(bytes, value)
+            } else if name.starts_with("BODY[]") && !is_nil(bytes, value) {
+                f.body = .Some(data_of(bytes, value))
+            }
+        }
+    }
+    if has_uid { .Some(f) } else { .None }
+}
+
+priv fn read_flag(flag: str, mut f: Fetched) {
+    match std.text.ascii_lower_str(flag) {
+        "\\seen" => f.seen = true
+        "\\flagged" => f.flagged = true
+        "\\answered" => f.answered = true
+        "\\draft" => f.draft = true
+        _ => {}
+    }
+}
+
+priv fn read_folder(bytes: [u8], mut s: Scanner, mut answer: Answer) fails { ProtocolError } {
+    let attributes = s.list(bytes)?
+    let delimiter = s.next(bytes)?
+    let path = text_of(bytes, s.next(bytes)?)
+    answer.folders.push(Folder { path, delimiter: if is_nil(bytes, delimiter) { "" } else { text_of(bytes, delimiter) }, attributes })
+}
+
+priv fn read_uids(bytes: [u8], mut s: Scanner, mut answer: Answer) fails { ProtocolError } {
+    loop {
+        let token = s.next(bytes)?
+        // A list such as `(MODSEQ 917)` may follow the numbers.
+        if token.kind != .Atom { return }
+        answer.uids.push(number_of(bytes, token).to_u32())
+    }
+}
+
+/// `[UIDVALIDITY 3857529045] UIDs valid`
+priv fn read_code(text: str, mut answer: Answer) {
+    if !text.starts_with("[") { return }
+    let end = text.find("]") ?? text.len()
+    let words = text[1..end].clone().split(" ")
+    if words.len() < 2 { return }
+    let value = std.num.parse_u64(words[1]) ?? 0
+    match std.text.ascii_upper_str(words[0]) {
+        "UIDVALIDITY" => answer.uid_validity = value.to_u32()
+        "UIDNEXT" => answer.uid_next = value.to_u32()
+        "HIGHESTMODSEQ" => answer.mod_seq = value
+        _ => {}
+    }
+}
+
+priv fn without_code(text: str) -> str {
+    if !text.starts_with("[") { return text.clone() }
+    let end = text.find("]") ?? 0
+    text[end + 1..].trim()
+}
+
+priv fn unexpected(bytes: [u8]) -> ProtocolError {
+    let shown = if bytes.len() > 160 { 160 } else { bytes.len() }
+    ProtocolError { message: std.text.from_utf8_lossy(bytes[0..shown]).trim() }
+}
+
+priv fn Scanner.rest(mut s: Scanner, bytes: [u8]) -> str {
+    let text = poscar.mail.decode_header_bytes(bytes[s.at..s.end])
+    s.at = s.end
+    text.trim()
+}
+
+/// The texts of a flat list; lists inside it are skipped. Anything but a list counts as empty.
+priv fn Scanner.list(mut s: Scanner, bytes: [u8]) -> Vec<str> fails { ProtocolError } {
+    let out: Vec<str> = []
+    if s.next(bytes)?.kind != .Open { return out }
+    loop {
+        let token = s.next(bytes)?
+        match token.kind {
+            .Close => return out
+            .End => fail unexpected(bytes)
+            .Open => s.skip_list(bytes)?
+            _ => out.push(text_of(bytes, token))
+        }
+    }
+}
+
+/// Skips to the end of a list that was just opened.
+priv fn Scanner.skip_list(mut s: Scanner, bytes: [u8]) fails { ProtocolError } {
+    let depth: u64 = 1
+    while depth > 0 {
+        match s.next(bytes)?.kind {
+            .Open => depth += 1
+            .Close => depth -= 1
+            .End => fail unexpected(bytes)
+            _ => {}
+        }
+    }
+}
+
+priv fn Scanner.next(mut s: Scanner, bytes: [u8]) -> Token fails { ProtocolError } {
+    while s.at < s.end && (bytes[s.at] == ' ' || bytes[s.at] == '\r' || bytes[s.at] == '\n') { s.at += 1 }
+    if s.at == s.end { return Token { kind: .End, from: s.end, to: s.end } }
+    let from = s.at
+    let c = bytes[from]
+    if c == '(' || c == ')' {
+        s.at += 1
+        return Token { kind: if c == '(' { .Open } else { .Close }, from, to: s.at }
+    }
+    if c == '"' {
+        s.at += 1
+        while s.at < s.end && bytes[s.at] != '"' { s.at += if bytes[s.at] == '\\' { 2 } else { 1 } }
+        if s.at >= s.end { fail unexpected(bytes) }
+        s.at += 1
+        return Token { kind: .Quoted, from: from + 1, to: s.at - 1 }
+    }
+    if c == '{' {
+        let newline = std.bytes.find_byte(bytes, from, s.end, '\n')
+        if newline == s.end { fail unexpected(bytes) }
+        let .Some(length) = literal_length(bytes[from..newline].trim_ascii_end())? else { fail unexpected(bytes) }
+        if newline + 1 + length > s.end { fail unexpected(bytes) }
+        s.at = newline + 1 + length
+        return Token { kind: .Literal, from: newline + 1, to: s.at }
+    }
+    // Sections such as `BODY[HEADER.FIELDS (FROM)]` may hold spaces and parentheses.
+    let depth: u64 = 0
+    while s.at < s.end {
+        let b = bytes[s.at]
+        if b == '[' {
+            depth += 1
+        } else if b == ']' && depth > 0 {
+            depth -= 1
+        } else if depth == 0 && (b == ' ' || b == '(' || b == ')' || b == '\r' || b == '\n' || b == '"') {
+            break
+        }
+        s.at += 1
+    }
+    Token { kind: .Atom, from, to: s.at }
+}
+
+priv fn text_of(bytes: [u8], token: Token) -> str {
+    let text = poscar.mail.decode_header_bytes(bytes[token.from..token.to])
+    if token.kind != .Quoted || !text.contains("\\") { return text }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '\\' && i + 1 < text.len() { i += 1 }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn data_of(bytes: [u8], token: Token) -> Vec<u8> {
+    if is_nil(bytes, token) { return [] }
+    if token.kind == .Quoted { return std.bytes.of_str(text_of(bytes, token)) }
+    bytes[token.from..token.to].to_vec()
+}
+
+priv fn is_nil(bytes: [u8], token: Token) -> bool { token.kind == .Atom && text_of(bytes, token).eq_ignore_ascii_case("NIL") }
+
+priv fn number_of(bytes: [u8], token: Token) -> u64 { std.num.parse_u64(text_of(bytes, token)) ?? 0 }

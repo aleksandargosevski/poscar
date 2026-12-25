@@ -1,0 +1,248 @@
+/// One IMAP connection. A command is sent, then its whole answer is read.
+namespace poscar.imap
+
+/// The server answered and will not do it, so trying again would not help.
+pub struct Refused { pub message: str }
+
+/// The server does not accept the password or token.
+pub struct LoginFailed { pub message: str }
+
+pub enum Credential { Password { text: str }, Token { text: str } }
+
+/// A command in pieces: the server has to agree before each piece after the first is sent.
+pub struct Command { priv pieces: Vec<std.bytes.Bytes> }
+
+pub struct Client {
+    priv connection: poscar.net.Connection
+    priv tag: u64 = 0
+    priv capabilities: Vec<str> = []
+    pub selected: str = ""
+    /// What the server said when `selected` was selected.
+    pub uid_validity: u32 = 0
+}
+
+priv const CONNECT_MS: u64 = 25_000
+priv const ANSWER_MS: u64 = 90_000
+/// Big messages and long mailboxes take servers a while.
+priv const LONG_ANSWER_MS: u64 = 300_000
+
+pub fn Command.new(text: str) -> Command {
+    let first = std.bytes.Bytes.new()
+    first.push_str(text)
+    Command { pieces: [move first] }
+}
+
+pub fn Command.text(mut c: Command, text: str) { c.pieces[c.pieces.len() - 1].push_str(text) }
+
+/// A string argument: quoted when possible, otherwise sent as a literal.
+pub fn Command.string(mut c: Command, value: str) {
+    let is_plain = true
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b >= 127 || b < 32 { is_plain = false }
+    }
+    if is_plain { return c.text("\"${value.replace("\\", "\\\\").replace("\"", "\\\"")}\"") }
+    c.text("{${value.len()}}\r\n")
+    let literal = std.bytes.Bytes.new()
+    literal.push_str(value)
+    c.pieces.push(move literal)
+}
+
+pub fn Client.connect(host: str, endpoint: poscar.net.Endpoint, username: str, credential: Credential) -> Client needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, ProtocolError, Refused, LoginFailed } {
+    let c = Client { connection: poscar.net.Connection.open(host, endpoint, CONNECT_MS)? }
+    try { c.greet(username, credential)? } catch {
+        e => {
+            c.close()
+            fail e
+        }
+    }
+    c
+}
+
+priv fn Client.greet(mut c: Client, username: str, credential: Credential) needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, ProtocolError, Refused, LoginFailed } {
+    let greeting = Answer {}
+    let _ = c.read_line(mut greeting, deadline_after(CONNECT_MS))?
+    c.check_bye(greeting)?
+    c.login(username, credential)?
+    c.capabilities = c.run(Command.new("CAPABILITY"))?.capabilities
+}
+
+pub fn Client.close(c: Client) needs { poscar.net.Sockets } { c.connection.close() }
+
+pub fn Client.fd(c: Client) -> i32 needs { poscar.net.Sockets } { c.connection.fd() }
+
+pub fn Client.can(c: Client, capability: str) -> bool { c.capabilities.contains(capability) }
+
+/// Runs a command that must succeed and returns what the server said.
+pub fn Client.run(mut c: Client, command: Command) -> Answer needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, ProtocolError, Refused } {
+    c.run_for(command, ANSWER_MS)?
+}
+
+pub fn Client.select(mut c: Client, path: str) -> Answer needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, ProtocolError, Refused } {
+    let command = Command.new("SELECT ")
+    command.string(path)
+    if c.can("CONDSTORE") { command.text(" (CONDSTORE)") }
+    // A failed SELECT leaves no mailbox selected.
+    c.selected = ""
+    let answer = c.run(command)?
+    c.selected = path.clone()
+    c.uid_validity = answer.uid_validity
+    answer
+}
+
+pub fn Client.fetch(mut c: Client, uids: str, items: str, changed_since: u64) -> Vec<Fetched> needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, ProtocolError, Refused } {
+    let changed = if changed_since > 0 { " (CHANGEDSINCE $changed_since)" } else { "" }
+    let answer = c.run_for(Command.new("UID FETCH $uids ($items)$changed"), LONG_ANSWER_MS)?
+    move answer.fetched
+}
+
+pub fn Client.search(mut c: Client, criteria: str) -> Vec<u32> needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, ProtocolError, Refused } {
+    let answer = c.run_for(Command.new("UID SEARCH $criteria"), LONG_ANSWER_MS)?
+    move answer.uids
+}
+
+pub fn Client.move_messages(mut c: Client, uids: str, destination: str) needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, ProtocolError, Refused } {
+    let has_move = c.can("MOVE")
+    let command = Command.new(if has_move { "UID MOVE $uids " } else { "UID COPY $uids " })
+    command.string(destination)
+    let _ = c.run(command)?
+    if !has_move { c.expunge(uids)? }
+}
+
+/// Deletes the messages for good.
+pub fn Client.expunge(mut c: Client, uids: str) needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, ProtocolError, Refused } {
+    let _ = c.run(Command.new("UID STORE $uids +FLAGS.SILENT (\\Deleted)"))?
+    let _ = c.run(Command.new(if c.can("UIDPLUS") { "UID EXPUNGE $uids" } else { "EXPUNGE" }))?
+}
+
+/// Waits in IDLE until the mailbox changes, `other` becomes readable or the deadline passes.
+/// Returns whether the mailbox changed.
+pub fn Client.idle(mut c: Client, other: i32, deadline: u64) -> bool needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, ProtocolError, Refused } {
+    let tag = c.next_tag()
+    c.connection.send("$tag IDLE\r\n")
+    let answer = Answer {}
+    let is_idling = false
+    while !is_idling {
+        match c.read_line(mut answer, deadline_after(ANSWER_MS))? {
+            .Continue => is_idling = true
+            .Tagged { text, .. } => fail Refused { message: text }
+            .Untagged => {}
+        }
+    }
+    while !answer.has_changes {
+        c.check_bye(answer)?
+        if response_end(c.connection.inbox)? is .None && !c.connection.fill()? {
+            let ready = poscar.net.wait_any([c.connection.fd(), other], deadline)?
+            if ready is .None || ready == .Some(1) { break }
+            continue
+        }
+        if response_end(c.connection.inbox)? is .Some(_) { let _ = c.read_line(mut answer, deadline)? }
+    }
+    c.connection.send("DONE\r\n")
+    let _ = c.read_answer(tag, mut answer, ANSWER_MS)?
+    answer.has_changes
+}
+
+priv fn Client.login(mut c: Client, username: str, credential: Credential) needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, ProtocolError, LoginFailed } {
+    try {
+        match credential {
+            .Password(text) => {
+                let command = Command.new("LOGIN ")
+                command.string(username)
+                command.text(" ")
+                command.string(text)
+                let _ = c.run(command)?
+            }
+            .Token(text) => c.authenticate("user=$username\u{1}auth=Bearer $text\u{1}\u{1}")?
+        }
+    } catch {
+        Refused { message } => fail LoginFailed { message }
+        _ => ?
+    }
+}
+
+/// SASL XOAUTH2. A refusal starts with a continuation, which wants an empty line before the final NO.
+priv fn Client.authenticate(mut c: Client, payload: str) needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, ProtocolError, Refused } {
+    let tag = c.next_tag()
+    c.connection.send("$tag AUTHENTICATE XOAUTH2 ${std.enc.base64_str(payload, .Standard)}\r\n")
+    let answer = Answer {}
+    loop {
+        match c.read_line(mut answer, deadline_after(ANSWER_MS))? {
+            .Continue => c.connection.send("\r\n")
+            .Tagged { is_ok, text, .. } => if is_ok { return } else { fail Refused { message: text } }
+            .Untagged => c.check_bye(answer)?
+        }
+    }
+}
+
+priv fn Client.next_tag(mut c: Client) -> str {
+    c.tag += 1
+    "P${c.tag}"
+}
+
+priv fn Client.run_for(mut c: Client, command: Command, timeout_ms: u64) -> Answer needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, ProtocolError, Refused } {
+    let tag = c.next_tag()
+    let answer = Answer {}
+    c.connection.send("$tag ")
+    for i in 0..command.pieces.len() {
+        if i > 0 { c.wait_for_consent(mut answer)? }
+        c.connection.send(command.pieces[i])
+    }
+    c.connection.send("\r\n")
+    c.read_answer(tag, mut answer, timeout_ms)?
+    answer
+}
+
+priv fn Client.wait_for_consent(mut c: Client, mut answer: Answer) needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, ProtocolError, Refused } {
+    loop {
+        match c.read_line(mut answer, deadline_after(ANSWER_MS))? {
+            .Continue => return
+            .Tagged { text, .. } => fail Refused { message: text }
+            .Untagged => c.check_bye(answer)?
+        }
+    }
+}
+
+priv fn Client.read_answer(mut c: Client, tag: str, mut answer: Answer, timeout_ms: u64) needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, ProtocolError, Refused } {
+    let deadline = deadline_after(timeout_ms)
+    loop {
+        if c.read_line(mut answer, deadline)? is .Tagged { tag: answered, is_ok, text } && answered == tag {
+            if is_ok { return }
+            fail Refused { message: if text.is_empty() { "The server refused the command" } else { text } }
+        }
+        c.check_bye(answer)?
+    }
+}
+
+priv fn Client.read_line(mut c: Client, mut answer: Answer, deadline: u64) -> Line needs { poscar.net.Sockets, std.sys.Poll, std.sys.Clock } fails { poscar.net.ConnectionError, ProtocolError } {
+    loop {
+        if response_end(c.connection.inbox)? is .Some(end) {
+            let line = read_response(c.connection.inbox.view_range(0, end), mut answer)?
+            c.connection.inbox.consume(end)
+            return line
+        }
+        c.connection.fill_by(deadline)?
+    }
+}
+
+priv fn Client.check_bye(c: Client, answer: Answer) fails { poscar.net.ConnectionError } {
+    if answer.bye is .Some(text) { fail poscar.net.ConnectionError { message: text.clone() } }
+}
+
+priv fn deadline_after(ms: u64) -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + ms * 1_000_000 }
+
+/// Compresses UIDs into ranges: 1, 2, 3, 7 becomes `1:3,7`.
+pub fn uid_set(uids: Vec<u32>) -> str {
+    let sorted = uids.clone()
+    sorted.sort()
+    let out = ""
+    let i: u64 = 0
+    while i < sorted.len() {
+        let last = i
+        while last + 1 < sorted.len() && sorted[last + 1] <= sorted[last] + 1 { last += 1 }
+        if !out.is_empty() { out.push(",") }
+        out.push(if sorted[i] == sorted[last] { "${sorted[i]}" } else { "${sorted[i]}:${sorted[last]}" })
+        i = last + 1
+    }
+    out
+}

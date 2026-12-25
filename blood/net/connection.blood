@@ -1,0 +1,108 @@
+/// TLS connections, encrypted and verified by Apple's Network.framework, and the queues that
+/// carry orders between threads.
+namespace poscar.net
+
+priv const CONNECTING: i32 = 0
+priv const READY: i32 = 1
+priv const MAX_FAILURE_BYTES: u64 = 512
+
+pub shareable extern service Sockets {
+    fn open(host: [u8], port: u16, tls: i32) -> u64 = "poscar_net_open"
+    fn fd(handle: u64) -> i32 = "poscar_net_fd"
+    fn state(handle: u64) -> i32 = "poscar_net_state"
+    fn failure(handle: u64, mut out: [u8]) -> u64 = "poscar_net_failure"
+    fn send(handle: u64, data: [u8]) = "poscar_net_send"
+    fn available(handle: u64) -> u64 = "poscar_net_available"
+    fn take(handle: u64, mut out: [u8]) -> u64 = "poscar_net_take"
+    fn close(handle: u64) = "poscar_net_close"
+}
+
+pub shareable extern service Queues {
+    fn start() -> i32 = "poscar_queues_start"
+    fn fd(queue: u32) -> i32 = "poscar_queue_fd"
+    fn push(queue: u32, item: i64) = "poscar_queue_push"
+    fn pop(queue: u32, mut item: i64) -> i32 = "poscar_queue_pop"
+}
+
+/// The connection broke or stopped answering; trying again later may help.
+pub struct ConnectionError { pub message: str }
+
+pub struct Connection {
+    priv handle: u64
+    priv host: str
+    /// Received and not yet consumed.
+    pub inbox: std.bytes.Bytes
+}
+
+@derive(Copy)
+pub struct Endpoint { pub port: u16, pub is_encrypted: bool }
+
+pub fn Connection.open(host: str, endpoint: Endpoint, timeout_ms: u64) -> Connection needs { Sockets, std.sys.Poll, std.sys.Clock } fails { ConnectionError } {
+    let handle = Sockets.open(host, endpoint.port, if endpoint.is_encrypted { 1 } else { 0 })
+    let c = Connection { handle, host: host.clone(), inbox: std.bytes.Bytes.new() }
+    let is_open = false
+    defer { if !is_open { Sockets.close(handle) } }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    while Sockets.state(handle) == CONNECTING {
+        let _ = Sockets.available(handle)
+        if Sockets.state(handle) != CONNECTING { break }
+        if wait_any([Sockets.fd(handle)], deadline)? is .None { fail c.timeout() }
+    }
+    if Sockets.state(handle) != READY { fail c.lost() }
+    is_open = true
+    c
+}
+
+pub fn Connection.close(c: Connection) needs { Sockets } { Sockets.close(c.handle) }
+
+pub fn Connection.fd(c: Connection) -> i32 needs { Sockets } { Sockets.fd(c.handle) }
+
+pub fn Connection.send(c: Connection, data: [u8]) needs { Sockets } { Sockets.send(c.handle, data) }
+
+/// Moves what has arrived into `inbox`. Returns whether there was anything.
+pub fn Connection.fill(mut c: Connection) -> bool needs { Sockets } fails { ConnectionError } {
+    let waiting = Sockets.available(c.handle)
+    if waiting == 0 {
+        if Sockets.state(c.handle) != READY { fail c.lost() }
+        return false
+    }
+    let from = c.inbox.len()
+    c.inbox.resize(from + waiting, 0)
+    let taken = Sockets.take(c.handle, mut c.inbox.slice_mut(from, from + waiting))
+    c.inbox.truncate(from + taken)
+    true
+}
+
+/// Waits until more has arrived in `inbox`; `deadline` is a `Clock.now()` time.
+pub fn Connection.fill_by(mut c: Connection, deadline: u64) needs { Sockets, std.sys.Poll, std.sys.Clock } fails { ConnectionError } {
+    while !c.fill()? {
+        if wait_any([Sockets.fd(c.handle)], deadline)? is .None { fail c.timeout() }
+    }
+}
+
+priv fn Connection.lost(c: Connection) -> ConnectionError needs { Sockets } {
+    let buffer = std.bytes.Bytes.zeroed(MAX_FAILURE_BYTES)
+    let len = Sockets.failure(c.handle, mut buffer.slice_mut(0, MAX_FAILURE_BYTES))
+    ConnectionError { message: "${c.host}: ${std.text.from_utf8_lossy(buffer.view_range(0, len))}" }
+}
+
+priv fn Connection.timeout(c: Connection) -> ConnectionError { ConnectionError { message: "${c.host} did not answer in time" } }
+
+/// Waits for one of the descriptors to become readable and returns its position, or `.None` at the deadline.
+pub fn wait_any(fds: [i32], deadline: u64) -> Option<u64> needs { std.sys.Poll, std.sys.Clock } fails { ConnectionError } {
+    try {
+        let poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        for i in 0..fds.len() {
+            std.sys.Poll.register(mut poller, fds[i], std.sys.Token { raw: i }, std.sys.Interest.of(.Readable))?
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= deadline { return .None }
+            if std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))? > 0 { return .Some(events[0].token.raw) }
+        }
+    } catch {
+        std.sys.IoError { .. } => fail ConnectionError { message: "Could not wait for the network" }
+    }
+}

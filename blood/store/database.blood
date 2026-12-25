@@ -1,0 +1,144 @@
+/// The local mail cache, on the system SQLite. A `Database` belongs to one thread at a time;
+/// each thread opens its own.
+namespace poscar.store
+
+priv const SQLITE_OK: i32 = 0
+priv const SQLITE_ROW: i32 = 100
+priv const SQLITE_DONE: i32 = 101
+priv const MAX_ERROR_BYTES: u64 = 512
+
+pub shareable extern service SQLite {
+    fn open(path: [u8], read_only: i32, mut out: u64) -> i32 = "poscar_db_open"
+    fn close(db: u64) = "poscar_db_close"
+    fn error(db: u64, mut out: [u8]) -> u64 = "poscar_db_error"
+    fn prepare(db: u64, sql: [u8], mut out: u64) -> i32 = "poscar_db_prepare"
+    fn changes(db: u64) -> i64 = "poscar_db_changes"
+    fn total_changes(db: u64) -> i64 = "poscar_db_total_changes"
+    fn last_id(db: u64) -> i64 = "poscar_db_last_id"
+    fn bind_int(stmt: u64, index: i32, value: i64) -> i32 = "poscar_db_bind_int"
+    fn bind_text(stmt: u64, index: i32, text: [u8]) -> i32 = "poscar_db_bind_text"
+    fn bind_blob(stmt: u64, index: i32, data: [u8]) -> i32 = "poscar_db_bind_blob"
+    fn bind_null(stmt: u64, index: i32) -> i32 = "poscar_db_bind_null"
+    fn step(stmt: u64) -> i32 = "poscar_db_step"
+    fn int(stmt: u64, column: i32) -> i64 = "poscar_db_int"
+    fn size(stmt: u64, column: i32) -> u64 = "poscar_db_size"
+    fn copy(stmt: u64, column: i32, mut out: [u8]) = "poscar_db_copy"
+    fn finish(stmt: u64) = "poscar_db_finish"
+}
+
+pub struct StorageError { pub message: str }
+
+@derive(Copy)
+pub struct Database { priv handle: u64 }
+
+@derive(Copy)
+pub struct Query { priv db: u64, priv stmt: u64 }
+
+pub enum Value { Null, Int(i64), Text(str), Blob(Vec<u8>) }
+
+pub fn Value.bool(value: bool) -> Value { .Int(if value { 1 } else { 0 }) }
+
+/// Empty text counts as missing.
+pub fn Value.optional(text: str) -> Value { if text.is_empty() { .Null } else { .Text(text.clone()) } }
+
+pub fn Database.open(path: str, read_only: bool) -> Database needs { SQLite } fails { StorageError } {
+    let handle: u64 = 0
+    let code = SQLite.open(path, if read_only { 1 } else { 0 }, mut handle)
+    if code != SQLITE_OK { fail StorageError { message: "Could not open the mail database (SQLite error $code)" } }
+    Database { handle }
+}
+
+pub fn Database.close(db: Database) needs { SQLite } { SQLite.close(db.handle) }
+
+/// Finish the query with `Query.finish` once its rows are read.
+pub fn Database.prepare(db: Database, sql: str) -> Query needs { SQLite } fails { StorageError } {
+    let stmt: u64 = 0
+    if SQLite.prepare(db.handle, sql, mut stmt) != SQLITE_OK { fail last_error(db.handle) }
+    Query { db: db.handle, stmt }
+}
+
+/// Like `prepare`, with the `?` in order.
+pub fn Database.query(db: Database, sql: str, values: Vec<Value>) -> Query needs { SQLite } fails { StorageError } {
+    let query = db.prepare(sql)?
+    let is_bound = false
+    defer { if !is_bound { query.finish() } }
+    for i in 0..values.len() {
+        let index = (i + 1).to_i32()
+        let code = match values[i] {
+            .Null => SQLite.bind_null(query.stmt, index)
+            .Int(value) => SQLite.bind_int(query.stmt, index, value)
+            .Text(text) => SQLite.bind_text(query.stmt, index, text)
+            .Blob(data) => SQLite.bind_blob(query.stmt, index, data)
+        }
+        if code != SQLITE_OK { fail last_error(db.handle) }
+    }
+    is_bound = true
+    query
+}
+
+/// Runs one statement and returns how many rows it changed.
+pub fn Database.execute(db: Database, sql: str, values: Vec<Value>) -> i64 needs { SQLite } fails { StorageError } {
+    let query = db.query(sql, values)?
+    defer query.finish()
+    while query.next()? {}
+    SQLite.changes(db.handle)
+}
+
+/// The first column of the first row, 0 when there is none.
+pub fn Database.number(db: Database, sql: str, values: Vec<Value>) -> i64 needs { SQLite } fails { StorageError } {
+    let query = db.query(sql, values)?
+    defer query.finish()
+    if query.next()? { query.int(0) } else { 0 }
+}
+
+pub fn Database.last_id(db: Database) -> i64 needs { SQLite } { SQLite.last_id(db.handle) }
+
+/// Rows changed since the database was opened, triggers included.
+pub fn Database.total_changes(db: Database) -> i64 needs { SQLite } { SQLite.total_changes(db.handle) }
+
+/// Runs `body` as one transaction, taken back when it fails.
+pub fn Database.write(db: Database, body: () -> () from { body } fails E) needs { SQLite } fails { StorageError, E } {
+    let _ = db.execute("BEGIN IMMEDIATE", [])?
+    let is_done = false
+    defer {
+        if !is_done { let _ = db.execute("ROLLBACK", []) ?? 0 }
+    }
+    body()?
+    let _ = db.execute("COMMIT", [])?
+    is_done = true
+}
+
+pub fn Query.bind_int(q: Query, index: i32, value: i64) needs { SQLite } fails { StorageError } {
+    if SQLite.bind_int(q.stmt, index, value) != SQLITE_OK { fail last_error(q.db) }
+}
+
+/// Moves to the next row; `false` when there are no more.
+pub fn Query.next(q: Query) -> bool needs { SQLite } fails { StorageError } {
+    let code = SQLite.step(q.stmt)
+    if code == SQLITE_ROW { return true }
+    if code == SQLITE_DONE { return false }
+    fail last_error(q.db)
+}
+
+pub fn Query.int(q: Query, column: i32) -> i64 needs { SQLite } { SQLite.int(q.stmt, column) }
+
+pub fn Query.bool(q: Query, column: i32) -> bool needs { SQLite } { SQLite.int(q.stmt, column) != 0 }
+
+pub fn Query.text(q: Query, column: i32) -> str needs { SQLite } {
+    std.text.from_utf8_lossy(q.bytes(column))
+}
+
+pub fn Query.bytes(q: Query, column: i32) -> Vec<u8> needs { SQLite } {
+    let size = SQLite.size(q.stmt, column)
+    let out = Vec.filled<u8>(size, 0)
+    if size > 0 { SQLite.copy(q.stmt, column, mut out.items.slice_mut(0, size)) }
+    out
+}
+
+pub fn Query.finish(q: Query) needs { SQLite } { SQLite.finish(q.stmt) }
+
+priv fn last_error(db: u64) -> StorageError needs { SQLite } {
+    let buffer = Vec.filled<u8>(MAX_ERROR_BYTES, 0)
+    let len = SQLite.error(db, mut buffer.items.slice_mut(0, MAX_ERROR_BYTES))
+    StorageError { message: std.text.from_utf8_lossy(buffer.view_of()[0..len]) }
+}

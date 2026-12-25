@@ -1,0 +1,100 @@
+namespace poscar.store
+
+priv const INBOX: str = "\u{1F}\\Inbox\u{1F}"
+
+priv fn places() -> Places { Places { is_gmail: true, all: "All", trash: "Bin", junk: "Spam" } }
+
+priv fn seeded() -> Database needs { SQLite } fails { StorageError } {
+    let db = open_mail(":memory:")?
+    add_folder(db, "g", "All", "all")?
+    add_folder(db, "g", "Bin", "trash")?
+    add_message(db, 1, "g", "All", "t1", "a", 1, true, INBOX, "ana@x.rs")?
+    add_message(db, 2, "g", "All", "t1", "b", 2, false, INBOX, "ana@x.rs")?
+    add_message(db, 4, "g", "All", "t3", "c", 3, true, "\u{1F}\\Inbox\u{1F}Posao\u{1F}", "ana@x.rs")?
+    db
+}
+
+/// Row ids are 1, 2 and 3; a conversation's messages come newest first.
+priv fn plan(db: Database, action: Action, ids: Vec<i64>) -> Plan needs { SQLite } fails { StorageError } {
+    Plan.of(action, load_targets(db, ids)?, places(), .Inbox)
+}
+
+priv fn flags(db: Database, id: i64) -> Flags needs { SQLite } fails { StorageError } { load_targets(db, [id])?[0].flags.clone() }
+
+test "plans what Gmail has to do" {
+    provide { SQLite } {
+        let db = seeded()?
+        defer db.close()
+        assert plan(db, .Archive, [2, 1])?.operations == [.GmailLabels { folder: "All", uids: [1, 2], add: false, labels: ["\\Inbox"] }]
+        assert plan(db, .Trash, [3])?.operations == [.Move { folder: "All", uids: [4], destination: "Bin" }]
+        assert plan(db, .Star, [2, 1])?.operations == [.Store { folder: "All", uids: [2], operation: "+FLAGS.SILENT (\\Flagged)" }]
+        assert plan(db, .MarkUnread, [2, 1])?.operations == [.Store { folder: "All", uids: [1], operation: "-FLAGS.SILENT (\\Seen)" }]
+        assert plan(db, .MarkRead, [3])?.operations.is_empty()
+        assert plan(db, .Archive, [3])?.changes[0].after.labels == "\u{1F}Posao\u{1F}"
+    }
+}
+
+test "plans moves between folders on other servers" {
+    let places = Places { is_gmail: false, trash: "Trash", sent: "Sent" }
+    let flags = Flags { seen: true, flagged: false, hidden: false, labels: "" }
+    let messages: Vec<Target> = [Target { id: 1, uid: 5, folder: "INBOX", flags: flags.clone() }, Target { id: 2, uid: 9, folder: "Sent", flags: flags.clone() }]
+    assert Plan.of(.Trash, messages, places, .Inbox).operations == [.Move { folder: "INBOX", uids: [5], destination: "Trash" }]
+    assert Plan.of(.Archive, messages, places, .Inbox).operations == [.CreateFolder("Archive"), .Move { folder: "INBOX", uids: [5], destination: "Archive" }]
+    let trashed: Vec<Target> = [Target { id: 1, uid: 3, folder: "Trash", flags }]
+    assert Plan.of(.MoveToInbox, trashed, places, .Trash).operations == [.Move { folder: "Trash", uids: [3], destination: "INBOX" }]
+    assert Plan.of(.Trash, trashed, places, .Trash).operations == [.Expunge { folder: "Trash", uids: [3] }]
+}
+
+test "undo restores the messages, until the action is being sent" {
+    provide { SQLite } {
+        let db = seeded()?
+        defer db.close()
+        let before = flags(db, 2)?
+        let first = add_action(db, "A", "g", plan(db, .Trash, [2, 1])?, "", 0)?
+        assert flags(db, 2)?.hidden
+        assert protected_messages(db, "g")?.len() == 2
+        assert undo_action(db, "A")? is .Some(_)
+        assert flags(db, 2)? == before
+        assert revision(db)? == first + 1
+        assert claim_action(db, "g", 0)? is .None
+
+        let _ = add_action(db, "B", "g", plan(db, .Trash, [2, 1])?, "", 0)?
+        let claimed = claim_action(db, "g", 0)? ?? PendingAction { id: 0, failure_text: "", changes: [], operations: [], uid_validities: Map.new() }
+        assert claimed.uid_validities.get_cloned("All") == .Some(7)
+        assert undo_action(db, "B")? is .None
+        // Without a connection it goes back in line, and can be undone again.
+        release_action(db, claimed.id)?
+        assert undo_action(db, "B")? is .Some(_)
+    }
+}
+
+test "a refusal keeps later actions on the same message" {
+    provide { SQLite } {
+        let db = seeded()?
+        defer db.close()
+        let _ = add_action(db, "A", "g", plan(db, .MarkRead, [2])?, "", 0)?
+        let _ = add_action(db, "B", "g", plan(db, .Archive, [2])?, "", 0)?
+        let _ = add_action(db, "C", "g", plan(db, .Star, [2])?, "", 0)?
+        if claim_action(db, "g", 0)? is .Some(refused) { refuse_action(db, refused)? }
+        assert flags(db, 2)? == Flags { seen: false, flagged: true, hidden: false, labels: "" }
+    }
+}
+
+test "later actions wait for earlier ones" {
+    provide { SQLite } {
+        let db = seeded()?
+        defer db.close()
+        let _ = add_action(db, "A", "g", plan(db, .MarkUnread, [3])?, "", 5000)?
+        let _ = add_action(db, "B", "g", plan(db, .Star, [3])?, "", 0)?
+        assert claim_action(db, "g", 4999)? is .None
+        assert next_action_in(db, "g", 4000)? == .Some(1000)
+        assert claim_action(db, "g", 5000)? is .Some(_)
+    }
+}
+
+test "queued actions are written the way the Swift app reads them" {
+    let operations: Vec<Operation> = [.Move { folder: "All", uids: [4], destination: "Bin" }, .CreateFolder("Archive"), .GmailLabels { folder: "All", uids: [1], add: true, labels: ["Posao"] }]
+    assert std.json.encode(operations) == "[{\"move\":{\"folder\":\"All\",\"uids\":[4],\"destination\":\"Bin\"}},{\"createFolder\":{\"_0\":\"Archive\"}},{\"gmailLabels\":{\"folder\":\"All\",\"uids\":[1],\"add\":true,\"labels\":[\"Posao\"]}}]"
+    let same = Flags { seen: true, flagged: false, hidden: false, labels: "" }
+    assert std.json.encode(Change { message_row_id: 3, before: same.clone(), after: same }).starts_with("{\"messageRowId\":3,\"before\":{\"seen\":true,")
+}

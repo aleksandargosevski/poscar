@@ -1,0 +1,77 @@
+namespace poscar
+
+/// Writes what the core makes of every cached body to `directory`, to compare it with the Swift
+/// core's output, and prints how long parsing, text and rendering took.
+priv fn dump(path: str, directory: str) needs { poscar.store.SQLite, poscar.mail.Charsets, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { poscar.store.StorageError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(directory)?
+    let db = poscar.store.Database.open(path, true)?
+    defer db.close()
+    let query = db.prepare("SELECT messageRowId, raw FROM body ORDER BY messageRowId")?
+    defer query.finish()
+    let parsing: u64 = 0
+    let reading: u64 = 0
+    let rendering: u64 = 0
+    let slowest: u64 = 0
+    let count: u64 = 0
+    while query.next()? {
+        let id = query.int(0)
+        let raw = query.bytes(1)
+        let start = std.sys.Clock.now()
+        let message = poscar.mail.Message.parse(raw)
+        let parsed = std.sys.Clock.now()
+        let document = poscar.render.Document.of(message, raw, id)
+        let rendered = std.sys.Clock.now()
+        let text = message.plain_text()
+        let snippet = poscar.mail.snippet(text)
+        let read = std.sys.Clock.now()
+        parsing += parsed - start
+        rendering += rendered - parsed
+        reading += read - rendered
+        if rendered - start > slowest { slowest = rendered - start }
+        count += 1
+        std.sys.write_text(std.path.join(directory, "$id.txt"), report(message, text, snippet, document))?
+    }
+    std.sys.Stdio.eprintln("messages $count parse ${parsing / 1_000_000}ms render ${rendering / 1_000_000}ms text ${reading / 1_000_000}ms slowest open ${slowest / 1_000}us")
+}
+
+priv fn report(message: poscar.mail.Message, text: str, snippet: str, document: poscar.render.Document) -> str needs { poscar.mail.Charsets } {
+    let headers = message.headers
+    let out = std.bytes.Bytes.new()
+    out.push_str("SUBJECT ${headers.decoded("Subject")}\n")
+    out.push_str("FROM ${poscar.mail.format_addresses(headers.addresses("From"))}\n")
+    out.push_str("TO ${poscar.mail.format_addresses(headers.addresses("To"))}\n")
+    out.push_str("IDS ${join(headers.message_ids("Message-ID"))} ${join(headers.message_ids("References"))}\n")
+    out.push_str("SNIPPET $snippet\nVISIBLE ${message.visible_count()}\n")
+    for i in 0..message.attachments.len() {
+        let a = message.attachments[i]
+        if i > 0 { out.push_str("\n") }
+        out.push_str("${a.filename}|${a.mime_type}|${a.size}|${if a.content_id.is_empty() { "-" } else { a.content_id.clone() }}|${a.is_inline}")
+    }
+    out.push_str("\nTEXT\n$text\nDOC\n${document.srcdoc}")
+    out.into_str_lossy()
+}
+
+priv fn join(items: Vec<str>) -> str { std.text.join(items, " ") }
+
+/// Prints every mailbox's conversations as numbers, to compare them with the Swift core's lists.
+priv fn dump_lists(directory: str) needs { poscar.store.SQLite, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { poscar.store.StorageError, std.sys.IoError, std.Malformed, std.json.Bad } {
+    let db = poscar.store.Database.open(std.path.join(directory, "mail.sqlite"), true)?
+    defer db.close()
+    let (accounts, _) = load_accounts(std.path.join(directory, "accounts.json"))?
+    let index = poscar.store.Index.load(db, accounts, .None)?
+    let out = std.bytes.Bytes.new()
+    for scope in 0..index.accounts.len() + 1 {
+        let account: Option<u32> = if scope == 0 { .None } else { .Some((scope - 1).to_u32()) }
+        for i in 0..MAILBOXES.len() {
+            let (kind, name, _, _) = MAILBOXES[i]
+            let from = std.sys.Clock.now()
+            let threads = index.list(poscar.store.Mailbox { account, kind })
+            std.sys.Stdio.eprintln("$scope $name ${threads.len()} ${elapsed(from)}")
+            for t in threads {
+                let latest = index.entries[t.latest.to_u64()]
+                out.push_str("$scope $name ${latest.id} ${t.count} ${t.unread} ${t.flagged} ${t.has_attachments} ${index.messages(t.id, kind).len()}\n")
+            }
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+}
