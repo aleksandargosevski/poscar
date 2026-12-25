@@ -25,4 +25,4 @@ Tick things off as they work. Delete this file when nothing is left.
 - [x] Settings: Shortcuts page, colour well, signature tabs
 
 ## Release
-- [ ] App name, bundle id, data and passwords of the Swift app; Homebrew
+- [x] App name, bundle id, data and passwords of the Swift app; Homebrew

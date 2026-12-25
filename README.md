@@ -21,7 +21,7 @@ No calendar, no contacts app, no AI: mail only.
 
 ## Install
 
-Requires macOS 14+ on Apple silicon.
+Requires macOS 15+ on Apple silicon.
 
 ```sh
 brew tap aleksandargosevski/tap
@@ -31,6 +31,20 @@ ln -sfn "$(brew --prefix)/opt/poscar/Poscar.app" /Applications/Poscar.app
 
 The link makes Poscar visible to Spotlight, Raycast and the Dock, and keeps pointing at the newest
 version after `brew upgrade`.
+
+### The Swift version
+
+Up to 0.2 Poscar was written in Swift; since 0.3 it is written in [Blood](https://github.com/anomalyco/blood).
+Both use the same accounts, mail, passwords and shortcuts, so you can go back and forth. Quit Poscar
+first, then:
+
+```sh
+brew install aleksandargosevski/tap/poscar@0.2
+ln -sfn "$(brew --prefix)/opt/poscar@0.2/Poscar.app" /Applications/Poscar.app   # Swift, also on macOS 14
+ln -sfn "$(brew --prefix)/opt/poscar/Poscar.app" /Applications/Poscar.app       # Blood again
+```
+
+Any other version is in the [releases](https://github.com/aleksandargosevski/poscar/releases) as a zip.
 
 ## Accounts
 
@@ -129,8 +143,7 @@ SMTP and sign-in endpoints) and never sends your mail, contacts or usage data an
 
 Poscar keeps running when its window is closed, so new mail and notifications keep arriving; click
 the Dock icon, the menu bar item or the global shortcut to bring it back, and quit with `⌘Q`.
-Launches, quits (and who asked for them) and window closes are logged to
-`~/Library/Logs/Poscar/poscar.log`. Crash reports are in `~/Library/Logs/DiagnosticReports`.
+Crash reports are in `~/Library/Logs/DiagnosticReports`.
 
 ## Known limits
 
@@ -141,11 +154,12 @@ Launches, quits (and who asked for them) and window closes are logged to
 
 ## Install from source
 
-Requires the Xcode Command Line Tools.
+Requires the Xcode Command Line Tools and Blood 0.0.22.
 
 ```sh
-./scripts/create-cert.sh   # once: self-signed "Poscar Dev" signing certificate
-./scripts/install.sh       # builds and installs into ~/Applications, then starts the app
+./scripts/create-cert.sh                # once: self-signed "Poscar Dev" signing certificate
+(cd blood && blood pkg fetch)           # once: the libraries
+./scripts/build-blood.sh --release      # builds build/Poscar.app
 ```
 
 Every build is signed with the same certificate, so the keychain keeps trusting Poscar with saved
@@ -153,39 +167,11 @@ passwords across rebuilds.
 
 ## Development
 
-```sh
-./scripts/build.sh --run   # build into ./build and restart
-./scripts/test.sh          # run tests
-POSCAR_NETWORK_TESTS=1 ./scripts/test.sh   # also check TLS/STARTTLS against Gmail's servers
-swift scripts/make-icon.swift Resources/AppIcon.icns   # regenerate the app icon
-```
-
-`Sources/PoscarCore` holds everything that is not UI, and is unit tested:
-
-- an IMAP client (`IMAP/`) and an SMTP client (`SMTP/`)
-- MIME parsing and building, and Markdown rendering (`Mail/`)
-- the SQLite cache with full-text search (`Store/`, using GRDB)
-- sync, plus the planner that turns actions into local changes and server commands (`Sync/`)
-- keymaps and key sequences (`Keys/`), and conversation HTML (`Render/`)
-
-`Sources/Poscar` is the SwiftUI/AppKit app. `KeyboardRouter` sends key presses to commands, and
-`ActionQueue` sends actions to the server 5 seconds after they were made, which is what makes `z`
-instant. The list shows an action at once (`ThreadEdit`), before it is even stored. Until the server
-confirms, the action waits in the database (`PendingActions`), so it survives a crash or a lost
-connection; only when the server refuses it are its messages put back.
-
-`BodyLoader` prepares the selected conversation and its neighbors in memory while the list is browsed,
-and `ReaderController` shows every conversation in one web view that is started with the app, so
-opening mail is immediate. Preloading never marks mail as read or loads remote images.
-
-### Blood version
-
-`blood/` is a rewrite in [Blood](https://github.com/anomalyco/blood) that does
-what the Swift app does and looks like it; `blood/PARITY.md` lists what is left before a release.
-It needs macOS 15 and works on its own copy of the mail:
+The app is in `blood/`. A development build is called Poscar Blood and has its own mail and passwords,
+so it can run next to the installed app:
 
 ```sh
-./scripts/build-blood.sh --seed --run   # copy the Swift app's accounts and mail, build and start
+./scripts/build-blood.sh --seed --run   # copy the installed app's accounts and mail, build and start
 ./scripts/build-blood.sh --run          # later builds keep that copy
 cd blood && blood test                  # run tests
 blood/tools/imap_server.py 1143         # a server with made-up mail, for trying things out
@@ -199,19 +185,23 @@ Messages to send wait in the `outbox` table for a thread of their own (`sync/sen
 windows are drawn in Blood, with a native text editor laid over them (`native/poscar_compose.m`).
 
 Closing the window leaves the app running in the menu bar (`native/poscar_system.m`), which also has
-notifications and the global ⌃⌥M. That shortcut stays with the Swift app while both run.
+notifications and the global shortcut. That one stays with the installed app while both run.
 
 Accounts are added, changed and removed while the app runs: threads look theirs up in a shared roster
-(`sync/roster.blood`). New passwords and Google sign-ins go to a keychain item of its own; the Swift
-app's is only read.
+(`sync/roster.blood`). Passwords and Google sign-ins share one keychain item with the Swift version. A
+development build only reads that one and writes its own.
 
 Two tools check the app without opening a window: `tools/pictures.blood` draws its screens into files
 and `tools/rehearsal.blood` presses keys against `tools/imap_server.py`.
 
 `bench/run.py` times both versions on copies of the same mail, without windows or network, and checks
-that they give the same answers.
+that they give the same answers. `Sources/` is kept for that; the Swift version lives on the branch
+`main`.
 
 ## Releasing
+
+Tags from `v0.3.0` on are made on the branch `blood-rewrite` and update `poscar`. Tags `v0.2.*` are made
+on `main` and update `poscar@0.2`, the Swift version.
 
 Pushing a tag like `v1.2.3` runs `.github/workflows/release.yml`, which tests, builds and signs the
 app, publishes `Poscar-1.2.3.zip` as a GitHub release and updates `poscar.rb` in

@@ -8,7 +8,8 @@
 void poscar_post_event(NSString *event);
 NSWindow *poscar_main_window(void);
 
-static NSString *const SWIFT_VERSION = @"io.github.aleksandargosevski.poscar";
+// The Swift versions before 0.3 had this name too, so their settings are found under it.
+static NSString *const RELEASE_ID = @"io.github.aleksandargosevski.poscar";
 enum { HOT_KEY_SIGNATURE = 'PSCB' };
 
 @interface PoscarSystem : NSObject <UNUserNotificationCenterDelegate>
@@ -22,6 +23,9 @@ static PoscarSystem *shared;
 static NSString *text(const uint8_t *bytes, size_t len) {
     return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding] ?: @"";
 }
+
+// Development builds have a name, mail and passwords of their own.
+int32_t poscar_system_is_release(void) { return [NSBundle.mainBundle.bundleIdentifier isEqualToString:RELEASE_ID]; }
 
 static void post(NSString *what) { poscar_post_event([@"poscar://app/" stringByAppendingString:what]); }
 
@@ -53,8 +57,8 @@ static OSStatus on_hot_key(EventHandlerCallRef next, EventRef event, void *conte
     EventHotKeyID key;
     GetEventParameter(event, kEventParamDirectObject, typeEventHotKeyID, NULL, sizeof key, NULL, &key);
     if (key.signature != HOT_KEY_SIGNATURE) return eventNotHandledErr;
-    // The Swift version has the same shortcut; while it runs, the shortcut is its own.
-    if ([NSRunningApplication runningApplicationsWithBundleIdentifier:SWIFT_VERSION].count) return noErr;
+    // While the released app runs next to a development build, the shortcut is its own.
+    if (!poscar_system_is_release() && [NSRunningApplication runningApplicationsWithBundleIdentifier:RELEASE_ID].count) return noErr;
     if (NSApp.isActive && poscar_main_window().isKeyWindow) [NSApp hide:nil];
     else post(@"show");
     return noErr;
@@ -207,9 +211,9 @@ int32_t poscar_system_notifications_allowed(void) {
     return allowed;
 }
 
-// A setting of the Swift app as text, empty when it was never changed.
+// A setting of the Swift versions as text, empty when it was never changed.
 uint64_t poscar_system_swift_setting(const uint8_t *name, size_t name_len, uint8_t *out, size_t cap) {
-    id value = CFBridgingRelease(CFPreferencesCopyAppValue((__bridge CFStringRef)text(name, name_len), (__bridge CFStringRef)SWIFT_VERSION));
+    id value = CFBridgingRelease(CFPreferencesCopyAppValue((__bridge CFStringRef)text(name, name_len), (__bridge CFStringRef)RELEASE_ID));
     if (!value) return 0;
     NSData *data = [[value description] dataUsingEncoding:NSUTF8StringEncoding];
     size_t len = MIN(cap, data.length);

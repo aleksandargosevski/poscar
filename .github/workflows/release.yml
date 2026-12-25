@@ -9,6 +9,8 @@ permissions:
 
 env:
   TAP_REPOSITORY: aleksandargosevski/homebrew-tap
+  # The packages in blood/package.lock belong to this version.
+  BLOOD_VERSION: "0.0.22"
 
 jobs:
   release:
@@ -18,9 +20,14 @@ jobs:
 
       - name: Read version from tag
         run: |
+          # Tags v0.2.* belong to the Swift version, on the branch main.
           VERSION="${GITHUB_REF_NAME#v}"
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Tag must look like v1.2.3, got $GITHUB_REF_NAME"
+            exit 1
+          fi
+          if [[ "$VERSION" == 0.[0-2].* ]]; then
+            echo "::error::$GITHUB_REF_NAME is a tag for the Swift version; this branch starts at v0.3.0"
             exit 1
           fi
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
@@ -50,8 +57,19 @@ jobs:
 
           echo "KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
 
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install-blood.sh" \
+            "https://github.com/anomalyco/blood/raw/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
       - name: Test
-        run: ./scripts/test.sh
+        working-directory: blood
+        run: |
+          blood pkg fetch
+          blood check
+          blood test
 
       - name: Build
         env:
@@ -62,7 +80,7 @@ jobs:
             echo "::error::POSCAR_GOOGLE_CLIENT_ID and POSCAR_GOOGLE_CLIENT_SECRET secrets are required"
             exit 1
           fi
-          POSCAR_VERSION="$VERSION" ./scripts/build.sh --zip
+          POSCAR_VERSION="$VERSION" ./scripts/build-blood.sh --release --zip
 
       - name: Create GitHub release
         env:

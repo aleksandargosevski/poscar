@@ -4,9 +4,13 @@
 
 static NSString *const SERVICE = @"io.github.aleksandargosevski.poscar";
 // All secrets of an app share one item, so macOS asks for access once instead of once per account.
-// This version writes only its own; the Swift app's is read for accounts that came from there.
-static NSString *const OWN_VAULT = @"poscar.blood.secrets";
-static NSString *const SWIFT_VAULT = @"poscar.secrets";
+// The released app shares it with the Swift versions, so either can follow the other. Development
+// builds only read that one and write their own.
+static NSString *const RELEASE_VAULT = @"poscar.secrets";
+static NSString *own_vault;
+
+// In poscar_system.m.
+int32_t poscar_system_is_release(void);
 
 static NSString *text_of(const uint8_t *bytes, size_t len) {
     return [[NSString alloc] initWithBytes:bytes length:len encoding:NSUTF8StringEncoding] ?: @"";
@@ -39,6 +43,7 @@ static NSLock *lock;
 __attribute__((constructor)) static void prepare(void) {
     vaults = [NSMutableDictionary new];
     lock = [NSLock new];
+    own_vault = poscar_system_is_release() ? RELEASE_VAULT : @"poscar.blood.secrets";
 }
 
 // Call with the lock held. A failed read is not remembered, so a later call can ask again.
@@ -60,12 +65,12 @@ static NSDictionary *vault(NSString *name, OSStatus *status) {
 // left alone, since writing would lose what is in it.
 static OSStatus change_own(NSString *account, NSString *secret) {
     OSStatus status;
-    NSMutableDictionary *secrets = [vault(OWN_VAULT, &status) mutableCopy];
+    NSMutableDictionary *secrets = [vault(own_vault, &status) mutableCopy];
     if (status != errSecSuccess) return status;
     if (!secret && !secrets[account]) return errSecSuccess;
     secrets[account] = secret;
     NSData *data = [NSJSONSerialization dataWithJSONObject:secrets options:0 error:NULL];
-    NSDictionary *item = item_named(OWN_VAULT);
+    NSDictionary *item = item_named(own_vault);
     status = SecItemUpdate((CFDictionaryRef)item, (CFDictionaryRef) @{ (id)kSecValueData : data });
     if (status == errSecItemNotFound) {
         NSMutableDictionary *added = [item mutableCopy];
@@ -74,7 +79,7 @@ static OSStatus change_own(NSString *account, NSString *secret) {
         added[(id)kSecAttrLabel] = @"Poscar mail accounts";
         status = SecItemAdd((CFDictionaryRef)added, NULL);
     }
-    if (status == errSecSuccess) vaults[OWN_VAULT] = secrets;
+    if (status == errSecSuccess) vaults[own_vault] = secrets;
     return status;
 }
 
@@ -84,8 +89,8 @@ int32_t poscar_secret(const uint8_t *account, size_t account_len, uint8_t *out, 
         NSString *name = text_of(account, account_len);
         OSStatus status;
         [lock lock];
-        id secret = vault(OWN_VAULT, &status)[name];
-        if (!secret) secret = vault(SWIFT_VAULT, &status)[name];
+        id secret = vault(own_vault, &status)[name];
+        if (!secret) secret = vault(RELEASE_VAULT, &status)[name];
         [lock unlock];
         if (![secret isKindOfClass:NSString.class]) {
             // Accounts from before the shared item had an item each.

@@ -29,7 +29,7 @@ class Poscar < Formula
   sha256 "${SHA256}"
 
   depends_on arch: :arm64
-  depends_on macos: :sonoma
+  depends_on macos: :sequoia
 
   def install
     # Homebrew enters an archive's single top-level directory, which here is Poscar.app itself.
@@ -45,6 +45,9 @@ class Poscar < Formula
       The link keeps pointing at the newest version after brew upgrade.
       Gmail needs an App Password: https://myaccount.google.com/apppasswords
       Shortcuts live in ~/.config/poscar/keybindings.json.
+
+      The Swift version stays available, and uses the same mail and passwords:
+        brew install aleksandargosevski/tap/poscar@0.2
     EOS
   end
 
