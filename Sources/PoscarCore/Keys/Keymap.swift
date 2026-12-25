@@ -27,11 +27,11 @@ public enum KeymapPreset: String, Codable, CaseIterable, Sendable {
         case .vim:
             map[.openThread] = ["o", "enter", "l"]
             map[.backToList] = ["u", "h"]
-            map[.firstThread] = ["g g"]
-            map[.lastThread] = ["G"]
+            map[.firstThread] = ["g g", "home"]
+            map[.lastThread] = ["G", "end"]
             map[.trash] = ["#", "d d"]
-            map[.scrollDown] = ["space", "ctrl+d"]
-            map[.scrollUp] = ["shift+space", "ctrl+u"]
+            map[.scrollDown] = ["space", "ctrl+d", "pagedown"]
+            map[.scrollUp] = ["shift+space", "ctrl+u", "pageup"]
             map[.label] = ["L"]
         }
         return map
@@ -44,10 +44,10 @@ public enum KeymapPreset: String, Codable, CaseIterable, Sendable {
         .backToList: ["u"],
         .nextMessage: ["n"],
         .previousMessage: ["p"],
-        .firstThread: [],
-        .lastThread: [],
-        .scrollDown: ["space"],
-        .scrollUp: ["shift+space"],
+        .firstThread: ["home"],
+        .lastThread: ["end"],
+        .scrollDown: ["space", "pagedown"],
+        .scrollUp: ["shift+space", "pageup"],
         .archive: ["e"],
         .trash: ["#"],
         .spam: ["!"],

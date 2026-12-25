@@ -19,12 +19,36 @@ private struct Scope: Identifiable {
 
 struct SidebarView: View {
     @Environment(AppModel.self) private var model
+    @AppStorage("sidebarWidth") private var width = 240.0
     @State private var hoveredAccountID: String?
 
     private static let unifiedKinds: [MailboxKind] = [.inbox, .starred, .sent, .drafts, .archive]
 
-    /// Only the focused scope lists its mailboxes; the others collapse to one line each.
     var body: some View {
+        VStack(spacing: 0) {
+            mailboxes
+            footer
+        }
+        .background(Theme.sidebarTop)
+    }
+
+    /// In line with the action bar next to it.
+    private var footer: some View {
+        HStack(spacing: 6) {
+            CommandButton(command: .compose, icon: "square.and.pencil")
+            Spacer(minLength: 0)
+            // A narrow sidebar has no room for the words.
+            RefreshButton(showTitle: width >= 290)
+        }
+        .font(.callout)
+        .padding(.horizontal, 12)
+        .frame(height: 48)
+        .overlay(alignment: .top) { Rectangle().fill(Theme.hairline).frame(height: 0.5) }
+    }
+
+    /// Only the focused scope lists its mailboxes; the others collapse to one line each.
+    @ViewBuilder
+    private var mailboxes: some View {
         let scopes = scopes
         let focusedIndex = scopes.firstIndex { isFocused($0) }
         List(selection: selection) {
@@ -47,7 +71,6 @@ struct SidebarView: View {
         }
         .listStyle(.sidebar)
         .scrollContentBackground(.hidden)
-        .background(Theme.sidebarTop)
         // SwiftUI owns the List's scroller style and crashes if it is changed underneath, so the
         // sidebar simply has none; it still scrolls with the trackpad and wheel.
         .scrollIndicators(.never)

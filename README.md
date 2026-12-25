@@ -82,7 +82,8 @@ Press `?` in the app for the full list, or `⌘P` to search commands. The defaul
 | `⌘K`, `⌘P`, `?` | actions for the selection, all commands, shortcut list |
 | `⌘R`, `⌘S` | check for mail, toggle the sidebar |
 | `i`, `⇧O` | load images, open attachments |
-| `space` / `⇧space`, `⌃d` / `⌃u` | scroll the open conversation down / up |
+| `space` / `⇧space`, `⌃d` / `⌃u`, `fn↓` / `fn↑` | scroll the open conversation, or the list, a screen down / up |
+| `gg` / `G`, `fn←` / `fn→` | first / last conversation, or top / end of the open one |
 | `⌘↩`, `⌘⇧↩`, `⌘⇧A` | send, send later, attach (in the composer) |
 | `⌘⇧P` | switch between writing and a preview of the message as it will be sent |
 

@@ -29,12 +29,11 @@ extension AppModel {
         guard chord.modifiers.isEmpty, !attachments.isEmpty else { return false }
         let current = attachments.firstIndex { $0.id == selectedAttachmentID } ?? 0
         let columns = max(1, attachmentColumns)
-        var next = current
         switch chord.key {
-        case "right", "l": next = current + 1
-        case "left", "h": next = current - 1
-        case "down", "j": next = current + columns
-        case "up", "k": next = current - columns
+        case "right", "l": moveAttachmentSelection(by: 1)
+        case "left", "h": moveAttachmentSelection(by: -1)
+        case "down", "j": moveAttachmentSelection(by: columns)
+        case "up", "k": moveAttachmentSelection(by: -columns)
         case "enter":
             openAttachment(attachments[current])
             return true
@@ -44,8 +43,13 @@ extension AppModel {
         default:
             return false
         }
-        selectedAttachmentID = attachments[max(0, min(next, attachments.count - 1))].id
         return true
+    }
+
+    func moveAttachmentSelection(by offset: Int) {
+        guard !attachments.isEmpty else { return }
+        let current = attachments.firstIndex { $0.id == selectedAttachmentID } ?? 0
+        selectedAttachmentID = attachments[max(0, min(current + offset, attachments.count - 1))].id
     }
 
     /// Indexes attachments of mail downloaded before the library existed, in the background.

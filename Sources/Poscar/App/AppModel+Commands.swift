@@ -7,14 +7,14 @@ extension AppModel {
         // Inside a conversation j/k move between its messages, like n/p.
         case .nextThread: focus == .reader ? focusMessage(offset: 1) : moveSelection(by: 1)
         case .previousThread: focus == .reader ? focusMessage(offset: -1) : moveSelection(by: -1)
-        case .firstThread: select(index: 0)
-        case .lastThread: select(index: threads.count - 1)
+        case .firstThread: focus == .reader ? scrollReader(pages: -Self.wholePage) : select(index: 0)
+        case .lastThread: focus == .reader ? scrollReader(pages: Self.wholePage) : select(index: threads.count - 1)
         case .openThread: openSelectedThread()
         case .backToList: closeThread()
         case .nextMessage: focusMessage(offset: 1)
         case .previousMessage: focusMessage(offset: -1)
-        case .scrollDown: reader.run(ThreadRenderer.scrollScript(pages: 1))
-        case .scrollUp: reader.run(ThreadRenderer.scrollScript(pages: -1))
+        case .scrollDown: scrollPage(1)
+        case .scrollUp: scrollPage(-1)
 
         case .archive: apply(.archive)
         case .trash: apply(.trash)
@@ -88,6 +88,26 @@ extension AppModel {
 
     private func go(_ kind: MailboxKind) {
         setMailbox(Mailbox(accountId: mailbox.accountId, kind: kind))
+    }
+
+    /// More screens than any conversation has.
+    private static let wholePage = 10_000.0
+
+    private func scrollReader(pages: Double) {
+        reader.run(ThreadRenderer.scrollScript(pages: pages))
+    }
+
+    /// A screen down or up: the open conversation, or the selection among files or conversations.
+    private func scrollPage(_ step: Int) {
+        guard !showingScheduled else { return }
+        let height = mainWindow?.contentLayoutRect.height ?? 0
+        if showingAttachments {
+            moveAttachmentSelection(by: step * max(1, attachmentColumns) * max(1, Int((height - 156) / 206)))
+        } else if focus == .reader {
+            scrollReader(pages: Double(step))
+        } else {
+            moveSelection(by: step * max(1, Int((height - 108) / 54) - 1))
+        }
     }
 
     private func moveSelection(by offset: Int) {

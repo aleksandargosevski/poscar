@@ -34,12 +34,6 @@ struct MainView: View {
                 CommandButton(command: .toggleSidebar, icon: "sidebar.left", showTitle: false, bordered: false)
             }
             titleItem
-            // Without the system title nothing pushes these right, so a flexible space does.
-            ToolbarItemGroup(placement: .automatic) {
-                Spacer()
-                RefreshButton()
-                CommandButton(command: .compose, icon: "square.and.pencil", bordered: false)
-            }
         }
         .overlay(alignment: .top) {
             if model.overlay == .palette, !model.paletteMode.isPopover {
@@ -226,6 +220,7 @@ struct ContentArea: View {
 
 /// "Check mail" that turns into a spinning, disabled "Checking…" while accounts are checked.
 struct RefreshButton: View {
+    var showTitle = true
     @Environment(AppModel.self) private var model
     @State private var angle = 0.0
 
@@ -236,15 +231,14 @@ struct RefreshButton: View {
             HStack(spacing: 6) {
                 Image(systemName: "arrow.clockwise")
                     .rotationEffect(.degrees(angle))
-                Text(model.isRefreshing ? "Checking…" : "Check mail")
-                    .monospacedDigit()
+                if showTitle { Text(model.isRefreshing ? "Checking…" : "Check mail") }
                 KeyHint(sequence: model.keymap.primary(for: .refresh))
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             .contentShape(Rectangle())
         }
-        .buttonStyle(HintButtonStyle(bordered: false))
+        .buttonStyle(HintButtonStyle())
         .disabled(model.isRefreshing)
         .help("Check for new mail")
         .onChange(of: model.isRefreshing) { _, refreshing in spin(refreshing) }
